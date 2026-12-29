@@ -150,7 +150,7 @@ gmux tab synchronize -t t_1 on
 gmux tab synchronize -t t_1 off
 ```
 
-`tab last` focuses the tab used before this one. Layouts are `even-horizontal`, `even-vertical`, `main-vertical`, and `tiled`. A synchronized tab sends the user's typing and pastes to all of its panes; `send-text`, `send-keys`, and `paste-buffer` still reach only their target.
+`tab last` focuses the tab used before this one. Layouts are `even-horizontal`, `even-vertical`, `main-vertical`, and `tiled`. A synchronized tab sends the user's typing and pastes to all of its panes except popups, or only to the focused pane while one is zoomed or a popup has focus; `send-text`, `send-keys`, and `paste-buffer` still reach only their target.
 
 ## panes
 
@@ -301,7 +301,7 @@ gmux --session work server live-handoff
 gmux server live-handoff --all-sessions
 ```
 
-It moves running panes to a new server. Attached clients restart and reattach on their own, except those of `gmux terminal attach`.
+It moves running panes to a new server. Without `--session`, it upgrades the session you are in. Attached clients restart with the command they were started with and reattach, except those of `gmux terminal attach`.
 
 Back up `config.toml` and remove custom keybindings:
 

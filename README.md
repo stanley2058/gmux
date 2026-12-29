@@ -99,9 +99,9 @@ gmux kill-session -t api
 
 **Copy mode.** Press `ctrl+b [` for keyboard copy mode. Move with `h/j/k/l`, `w/b/e`, and `{`/`}`. With shell integration (OSC 133), `[` and `]` jump to the previous and next prompt. Start selection with `v` or Space, copy with `y` or Enter, open a frozen scrollback snapshot with `o`/`O` for pager/editor, and exit with `q` or Esc. Mouse selection inside panes is supported too. Search with `/` or, towards older output, `?`. `n` repeats a search in its direction and `N` reverses it. Set `copy_search_smart_case = true` under `[ui]` to ignore case in searches without an uppercase letter.
 
-**Paste buffers.** Text copied in gmux, by a pane program, or with `gmux set-buffer` goes to a list in the server's memory. Press `ctrl+b =` to pick an entry to paste, or use the pane's right-click menu. The list holds up to 50 entries and 8 MiB, is never written to disk, and is lost when the server restarts or upgrades.
+**Paste buffers.** Text copied in gmux, by a pane program, or with `gmux set-buffer` goes to a list in the server's memory. Press `ctrl+b =` to pick an entry to paste, or use the pane's right-click menu. The list holds up to 50 entries of at most 1 MiB each and 8 MiB in total, is never written to disk, and is lost when the server restarts or upgrades.
 
-**Synchronized input.** `gmux synchronize-panes on` sends what you type or paste to every pane of the tab. The tab bar marks a synchronized tab. While a pane is zoomed or a popup has focus, only that pane gets the input. `send-text`, `send-keys` and `paste-buffer` always go to one pane. It turns off when the server restarts or upgrades.
+**Synchronized input.** `gmux synchronize-panes on` sends what you type or paste, also from the paste buffer list, to every pane of the tab except popups. The tab bar marks a synchronized tab. While a pane is zoomed or a popup has focus, only that pane gets the input. The commands `send-text`, `send-keys` and `paste-buffer` always go to one pane. It turns off when the server restarts or upgrades.
 
 **Remote attach.** gmux can run on a remote host over SSH while preserving the local terminal experience:
 
@@ -176,7 +176,7 @@ gmux delete-buffer [-b buffer]
 gmux paste-buffer [-b buffer] [-t pane]
 ```
 
-Without `-b`, `set-buffer` adds a new buffer and the other commands use the newest one. `set-buffer -` reads the text from stdin, up to 1 MiB. Use `--` before a text that starts with a dash: `gmux set-buffer -- -v`.
+Without `-b`, `set-buffer` adds a new buffer and the other commands use the newest one. `set-buffer -` reads the text from stdin. Use `--` before a text that starts with a dash: `gmux set-buffer -- -v`.
 
 Scriptable namespaces remain available for lower-level automation:
 
@@ -233,7 +233,7 @@ gmux --default-config
 
 gmux supports theme, terminal, remote, mouse, toast, and keybinding settings. Logs are written under `~/.config/gmux/`; in persistent session mode, `gmux-client.log` and `gmux-server.log` are usually the useful files.
 
-When clients of different sizes share a session, `window_size` under `[ui]` picks the size: `latest` follows the client used last and is the default, `largest` and `smallest` follow the largest or smallest client. With `largest`, a smaller client shows the top left part.
+When clients of different sizes share a session, `window_size` under `[ui]` picks the size: `latest` follows the client used last and is the default, `largest` and `smallest` use the largest or smallest width and height of all clients. With `largest`, a smaller client shows the top left part.
 
 Custom keybindings can run shell commands. For example, bind `prefix+alt+g` to open `lazygit` in a popup over the active pane:
 
@@ -254,18 +254,21 @@ Panes describe gmux, not the terminal it runs in: `TERM_PROGRAM` is `gmux`, and 
 After you install a new version, move the running panes to it without stopping them:
 
 ```bash
-gmux server live-handoff                  # the default session
-gmux --session work server live-handoff   # a named session
+gmux server live-handoff                     # the session you are in, or else the default one
+gmux --session default server live-handoff   # one session by name
 gmux server live-handoff --all-sessions
-gmux --remote workbox --handoff           # the server on a remote host, then attach
 ```
 
-The new server runs the `gmux` that you call, or the one given with `--import-exe`. Attached clients restart and reattach on their own, except those of `gmux terminal attach`, which exit. If the handoff fails, the old server keeps the panes.
+The new server runs the `gmux` that you call, or the one given with `--import-exe`. If the handoff fails, the old server keeps the panes.
+
+Attached clients restart with the command they were started with, and reattach. If that command still runs the old version, start the new `gmux` yourself. Clients of `gmux terminal attach` exit.
+
+`gmux --remote workbox --handoff` does the same for the server on a remote host before it attaches. If the handoff fails there, gmux asks whether to stop the remote server instead, which ends its panes. When the two versions cannot talk to each other, Enter means yes.
 
 - Panes keep their processes, ids, and scrollback, and popups stay open.
-- All panes together can pass on 256 MiB. Each pane gets an equal share, plus what the panes before it did not use. A pane over its share loses its oldest lines, and a full-screen program over its share is blank until it redraws. `gmux-server.log` names the affected panes.
+- The scrollback of all panes together may take 256 MiB. Each pane gets an equal share, plus what the panes before it did not use. A pane over its share loses its oldest lines, and a full-screen program over its share is blank until it redraws. `gmux-server.log` names the affected panes. If the scrollback cannot be written to a temporary file, each pane keeps only its last 8 KB.
 - After a handoff, gmux cannot see the exit status of programs that were already running on macOS, or on Linux before 6.15.
-- A 0.1.5 server passes on only the last 8 KB of scrollback of each pane. Close popups before you upgrade it, and have at most 64 panes open, or the handoff fails.
+- A 0.1.5 server passes on only the last 8 KB of scrollback of each pane, and none for a pane that shows a full-screen program. Close popups before you upgrade it, and have at most 64 panes open, or the handoff fails.
 
 ### Recovering a session
 
@@ -273,9 +276,10 @@ gmux saves the layout of each session in `session.json` in its data directory: `
 
 - `last-good.json` is the version before the most recent save.
 - `<time>-session-before-panic.json` was saved when the server recovered from an internal error.
-- Other numbered files could not be read or restored completely.
+- Other files with `-session-` in the name could not be read or restored completely.
+- Files with `-history-` in the name hold pane contents that could not be read. They are not layouts.
 
-To go back to a copy, stop the server, copy the file over `session.json`, and start gmux again.
+To go back to a layout, stop the server, copy the file over `session.json`, and start gmux again.
 
 ## Socket API
 
