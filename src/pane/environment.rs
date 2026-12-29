@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn pane_environment_replaces_the_host_identity() {
-        let _guard = crate::test_support::env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         std::env::set_var("KITTY_WINDOW_ID", "7");
         let mut cmd = CommandBuilder::new("true");
         apply_pane_terminal_env(&mut cmd, "");

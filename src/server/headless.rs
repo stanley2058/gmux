@@ -38,7 +38,6 @@ use crate::layout::PaneId;
 use crate::pane::PaneAlert;
 use crate::protocol::{
     self, AttachScrollDirection, AttachScrollSource, FrameData, FrameDebugTiming, ServerMessage,
-    MAX_FRAME_GRAPHICS_BYTES,
 };
 use crate::server::client_accept::{ClientAcceptContext, ClientAcceptor};
 use crate::server::client_outbox::{GraphicsBase, OutboxDisconnected, RenderJob};
@@ -168,9 +167,6 @@ const IDLE_WAKE_INTERVAL: Duration = Duration::from_secs(1);
 const FOCUSED_INPUT_LATENCY_WINDOW: Duration = Duration::from_millis(50);
 const LATENCY_BACKGROUND_RENDER_INTERVAL: Duration = Duration::from_millis(100);
 const LATENCY_OPPORTUNISTIC_PATCH_BUDGET: Duration = Duration::from_millis(2);
-/// What a client sends for the Escape key itself. Joined with what follows, it
-/// would turn into an Alt chord.
-const LONE_ESCAPE: &[u8] = b"\x1b";
 /// Keep continuous input bursts from monopolizing the loop and starving render.
 const PRIORITY_INPUT_DRAIN_LIMIT: usize = 64;
 const PRIORITY_INPUT_DRAIN_BYTES: usize = 16 * 1024;
@@ -1381,8 +1377,8 @@ impl HeadlessServer {
                             data: next_data,
                             ..
                         } if next_client_id == client_id
-                            && data != LONE_ESCAPE
-                            && next_data != LONE_ESCAPE =>
+                            && !crate::raw_input::is_key_and_prefix(&data)
+                            && !crate::raw_input::is_key_and_prefix(&next_data) =>
                         {
                             data.extend(next_data)
                         }
@@ -2033,12 +2029,7 @@ impl HeadlessServer {
                     return false;
                 }
                 let events = if let Some(client) = self.clients.get_mut(&client_id) {
-                    let mut events = client.raw_input.push(&data);
-                    // The thin client only forwards a bare ESC after its local input timeout.
-                    if data == LONE_ESCAPE {
-                        events.extend(client.raw_input.flush_timeout());
-                    }
-                    events
+                    client.raw_input.push_client_chunk(&data)
                 } else {
                     Vec::new()
                 };
@@ -2977,6 +2968,13 @@ impl HeadlessServer {
             && self.app.state.copy_mode.is_none()
             && self.app.state.context_menu.is_none()
             && self.app.state.toast.is_none()
+            // A patch would paint over popups that cover its pane.
+            && self
+                .app
+                .state
+                .session()
+                .and_then(|session| session.active_tab())
+                .is_none_or(|tab| tab.popup_panes.is_empty())
             && !self.app.full_redraw_pending
     }
 
@@ -3023,24 +3021,16 @@ impl HeadlessServer {
         let render_duration = debug_render_started.elapsed();
         crate::render_prof::duration_since("full_render.render_virtual", render_started);
         let debug_frame_build_started = Instant::now();
-        let hyperlinks_started = crate::render_prof::timer();
-        let hyperlinks = crate::server::render_stream::visible_hyperlinks(
+        let details = crate::server::render_stream::take_drawn_details(
             &self.app.state,
             &self.app.terminal_runtimes,
         );
-        crate::render_prof::duration_since("full_render.visible_hyperlinks", hyperlinks_started);
-        let decorations_started = crate::render_prof::timer();
-        let decorations = crate::server::render_stream::visible_decorations(
-            &self.app.state,
-            &self.app.terminal_runtimes,
-        );
-        crate::render_prof::duration_since("full_render.visible_decorations", decorations_started);
         let frame_started = crate::render_prof::timer();
         let frame = FrameData::from_ratatui_buffer_with_hyperlinks_and_decorations(
             &buffer,
             cursor,
-            &hyperlinks,
-            &decorations,
+            &details.hyperlinks,
+            &details.decorations,
         );
         crate::render_prof::duration_since("full_render.frame_build", frame_started);
         let frame_build_duration = debug_frame_build_started.elapsed();
@@ -3097,22 +3087,10 @@ impl HeadlessServer {
                     graphics_started.elapsed(),
                 );
             }
-            if graphics.len() > MAX_FRAME_GRAPHICS_BYTES {
-                warn!(
-                    client_id,
-                    graphics_bytes = graphics.len(),
-                    max = MAX_FRAME_GRAPHICS_BYTES,
-                    "dropping oversized graphics payload for client frame"
-                );
-                graphics = Vec::new();
-            } else {
-                graphics_base = Some(GraphicsBase {
-                    cache: std::mem::replace(&mut client.graphics_cache, next_cache),
-                    surface_reset_pending: std::mem::take(
-                        &mut client.graphics_surface_reset_pending,
-                    ),
-                });
-            }
+            graphics_base = Some(GraphicsBase {
+                cache: std::mem::replace(&mut client.graphics_cache, next_cache),
+                surface_reset_pending: std::mem::take(&mut client.graphics_surface_reset_pending),
+            });
         }
 
         let mut debug_timing = client.take_frame_debug_timing(Instant::now());
@@ -3244,24 +3222,13 @@ impl HeadlessServer {
                         render_started,
                     );
                     let debug_frame_build_started = Instant::now();
-                    let hyperlinks_started = crate::render_prof::timer();
-                    let hyperlinks = runtime.visible_hyperlinks(area);
-                    crate::render_prof::duration_since(
-                        "full_render.visible_hyperlinks",
-                        hyperlinks_started,
-                    );
-                    let decorations_started = crate::render_prof::timer();
-                    let decorations = runtime.visible_decorations(area);
-                    crate::render_prof::duration_since(
-                        "full_render.visible_decorations",
-                        decorations_started,
-                    );
+                    let details = runtime.take_drawn_details();
                     let frame_started = crate::render_prof::timer();
                     let frame = FrameData::from_ratatui_buffer_with_hyperlinks_and_decorations(
                         &buffer,
                         cursor,
-                        &hyperlinks,
-                        &decorations,
+                        &details.hyperlinks,
+                        &details.decorations,
                     );
                     crate::render_prof::duration_since("full_render.frame_build", frame_started);
                     debug_context.render = ServerRenderDebug {
@@ -3827,7 +3794,7 @@ mod tests {
     }
 
     fn default_session_env_guard() -> std::sync::MutexGuard<'static, ()> {
-        let guard = crate::test_support::env_lock().lock().unwrap();
+        let guard = crate::test_support::env_lock();
         std::env::remove_var(crate::session::SESSION_ENV_VAR);
         crate::session::clear_explicit_session_for_test();
         guard
@@ -4721,19 +4688,15 @@ mod tests {
         let render_duration = debug_render_started.elapsed();
 
         let debug_frame_build_started = Instant::now();
-        let hyperlinks = crate::server::render_stream::visible_hyperlinks(
-            &server.app.state,
-            &server.app.terminal_runtimes,
-        );
-        let decorations = crate::server::render_stream::visible_decorations(
+        let details = crate::server::render_stream::take_drawn_details(
             &server.app.state,
             &server.app.terminal_runtimes,
         );
         let frame = FrameData::from_ratatui_buffer_with_hyperlinks_and_decorations(
             &buffer,
             cursor,
-            &hyperlinks,
-            &decorations,
+            &details.hyperlinks,
+            &details.decorations,
         );
         let snapshot = server.store_app_frame_snapshot(
             frame,
@@ -5593,7 +5556,7 @@ new_tab = "prefix+t"
                 .unwrap_or(0)
         ));
         std::fs::write(&path, "onboarding = false\n").unwrap();
-        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
         let mut server = test_headless_server();
@@ -5660,7 +5623,7 @@ next_tab = ""
             "onboarding = false\n[keys]\nnew_tab = \"x\"\n[ui.toast]\ndelivery = \"off\"\n",
         )
         .unwrap();
-        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
         let mut server = test_headless_server();
@@ -5996,9 +5959,9 @@ next_tab = ""
     }
 
     #[test]
-    fn escape_key_is_not_joined_with_the_next_key() {
+    fn keys_that_begin_longer_sequences_are_not_joined() {
         let mut server = test_headless_server();
-        for data in [&b"a"[..], b"b", b"\x1b", b"c", b"d"] {
+        for data in [&b"a"[..], b"b", b"\x1b", b"c", b"d", b"\x1b[", b"A"] {
             server
                 .server_input_tx
                 .send(ServerEvent::ClientInput {
@@ -6020,7 +5983,7 @@ next_tab = ""
                 other => panic!("unexpected event {other:?}"),
             }
         }
-        assert_eq!(joined, [&b"ab"[..], b"\x1b", b"cd"]);
+        assert_eq!(joined, [&b"ab"[..], b"\x1b", b"cd", b"\x1b[", b"A"]);
     }
 
     #[test]
@@ -8276,6 +8239,41 @@ next_tab = ""
             full.cells().all(|cell| cell.hyperlink.is_none()),
             "full render should clear overwritten hyperlink cells"
         );
+    }
+
+    #[tokio::test]
+    async fn output_under_a_popup_is_never_patched_over_it() {
+        let (mut server, client_rx, pane_id) = retained_test_server(b"under");
+        let popup = crate::layout::PaneId::alloc();
+        let session = &mut server.app.state.sessions[0];
+        session.tabs[0].popup_panes.insert(
+            popup,
+            crate::workspace::PopupPaneState {
+                geometry: crate::workspace::PopupGeometry::default(),
+                previous_focus: pane_id,
+            },
+        );
+        session.insert_test_runtime(
+            popup,
+            crate::terminal::TerminalRuntime::test_with_screen_bytes(60, 12, b"popup"),
+        );
+        session.tabs[0].panes.insert(
+            popup,
+            crate::pane::PaneState::new(crate::terminal::TerminalId::alloc()),
+        );
+        server.render_and_stream();
+        let _ = client_rx
+            .recv_timeout(Duration::from_millis(100))
+            .expect("initial frame");
+
+        let runtime = server
+            .app
+            .state
+            .runtime_for_pane_in_session_at(&server.app.terminal_runtimes, 0, pane_id)
+            .expect("runtime");
+        runtime.test_process_pty_bytes(b"\x1b[12;1HZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ");
+
+        assert!(!server.render_retained_pty_update_and_stream());
     }
 
     #[tokio::test]

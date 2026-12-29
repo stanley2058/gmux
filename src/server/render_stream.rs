@@ -12,7 +12,7 @@ use crate::app::Mode;
 use crate::protocol::render_ansi::BlitEncoder;
 use crate::protocol::{
     CursorState, FrameData, FrameUpdate, RenderEncoding, ServerMessage, TerminalFrame,
-    MAX_GRAPHICS_FRAME_SIZE,
+    MAX_FRAME_GRAPHICS_BYTES, MAX_GRAPHICS_FRAME_SIZE,
 };
 use crate::server::client_outbox::{frame_server_message_with_max, RenderJob};
 use crate::server::render_snapshot::fit_frame_to_client_size;
@@ -76,6 +76,7 @@ impl ClientRenderState {
         let allow_scroll =
             !std::mem::replace(&mut self.images_shown, images_shown) && !images_shown;
         crate::render_prof::counter("prepare_frame.graphics.bytes", graphics.len() as u64);
+        let (graphics, mut more_graphics) = split_graphics(graphics);
 
         let mut set_prepare_time = || {
             if let Some(timing) = &mut debug_timing {
@@ -93,7 +94,7 @@ impl ClientRenderState {
                 crate::render_prof::event("prepare_frame.semantic.changed");
                 let base = last_frame.as_deref().map(|frame| (self.seq, frame));
                 let mut update = FrameUpdate::new(seq, base, &frame);
-                update.graphics = graphics.clone();
+                update.graphics = graphics.to_vec();
                 update.images_shown = images_shown;
                 update.debug_timing = set_prepare_time();
                 *last_frame = Some(frame);
@@ -130,7 +131,18 @@ impl ClientRenderState {
             panic!("injected encode panic");
         }
         self.seq = seq;
-        match frame_server_message_with_max(&message, MAX_GRAPHICS_FRAME_SIZE) {
+        let mut framed = self.frame_message(&message)?;
+        while !more_graphics.is_empty() {
+            let (part, rest) = split_graphics(more_graphics);
+            let bytes = part.to_vec();
+            framed.extend(self.frame_message(&ServerMessage::Graphics { bytes })?);
+            more_graphics = rest;
+        }
+        Some(framed)
+    }
+
+    fn frame_message(&mut self, message: &ServerMessage) -> Option<Vec<u8>> {
+        match frame_server_message_with_max(message, MAX_GRAPHICS_FRAME_SIZE) {
             Ok(framed) => Some(framed),
             Err(err) => {
                 warn!(err = %err, "failed to serialize frame for client");
@@ -152,6 +164,19 @@ impl ClientRenderState {
 }
 
 const SYNC_OUTPUT_END: &[u8] = b"\x1b[?2026l";
+const GRAPHICS_COMMAND_END: &[u8] = b"\x1b\\";
+
+/// Splits off as many whole commands as one message can carry.
+fn split_graphics(graphics: &[u8]) -> (&[u8], &[u8]) {
+    if graphics.len() <= MAX_FRAME_GRAPHICS_BYTES {
+        return (graphics, &[]);
+    }
+    let end = rfind_subslice(&graphics[..MAX_FRAME_GRAPHICS_BYTES], GRAPHICS_COMMAND_END)
+        .map_or(MAX_FRAME_GRAPHICS_BYTES, |start| {
+            start + GRAPHICS_COMMAND_END.len()
+        });
+    graphics.split_at(end)
+}
 
 fn insert_graphics_before_sync_end(encoded: &mut Vec<u8>, graphics: &[u8]) {
     if graphics.is_empty() {
@@ -186,10 +211,6 @@ impl CursorTrackingBackend {
             inner: TestBackend::new(width, height),
             rendered_cursor: None,
         }
-    }
-
-    fn buffer(&self) -> &ratatui::buffer::Buffer {
-        self.inner.buffer()
     }
 
     fn rendered_cursor(&self) -> Option<CursorState> {
@@ -361,7 +382,7 @@ pub(crate) fn render_virtual_with_runtime_registry_bench_breakdown(
     let terminal_new_us = bench_duration_us(terminal_new_started.elapsed());
 
     let draw_started = std::time::Instant::now();
-    terminal
+    let drawn = terminal
         .draw(|frame| {
             crate::ui::render_with_runtime_registry(app_state, terminal_runtimes, frame);
         })
@@ -369,7 +390,7 @@ pub(crate) fn render_virtual_with_runtime_registry_bench_breakdown(
     let draw_us = bench_duration_us(draw_started.elapsed());
 
     let buffer_clone_started = std::time::Instant::now();
-    let buffer = terminal.backend().buffer().clone();
+    let buffer = drawn.buffer.clone();
     let buffer_clone_us = bench_duration_us(buffer_clone_started.elapsed());
 
     let cursor_started = std::time::Instant::now();
@@ -418,44 +439,23 @@ pub(crate) fn render_terminal_virtual(
     (buffer, cursor)
 }
 
-pub(crate) fn visible_hyperlinks(
+/// Collects what the render of the visible panes left out of its buffer.
+pub(crate) fn take_drawn_details(
     app_state: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
-) -> Vec<((u16, u16), String, String)> {
-    let Some(tab) = app_state.session().and_then(|session| session.active_tab()) else {
-        return Vec::new();
+) -> crate::pane::DrawnDetails {
+    let mut details = crate::pane::DrawnDetails::default();
+    let Some(ws_idx) = app_state.session_index() else {
+        return details;
     };
-
-    let mut links = Vec::new();
     for info in &app_state.view.pane_infos {
-        if let Some(runtime) = tab
-            .terminal_id(info.id)
-            .and_then(|terminal_id| terminal_runtimes.get(terminal_id))
+        if let Some(runtime) =
+            app_state.runtime_for_pane_in_session_at(terminal_runtimes, ws_idx, info.id)
         {
-            links.extend(runtime.visible_hyperlinks(info.inner_rect));
+            details.append(runtime.take_drawn_details());
         }
     }
-    links
-}
-
-pub(crate) fn visible_decorations(
-    app_state: &AppState,
-    terminal_runtimes: &TerminalRuntimeRegistry,
-) -> Vec<((u16, u16), crate::protocol::CellDecorations)> {
-    let Some(tab) = app_state.session().and_then(|session| session.active_tab()) else {
-        return Vec::new();
-    };
-
-    let mut decorations = Vec::new();
-    for info in &app_state.view.pane_infos {
-        if let Some(runtime) = tab
-            .terminal_id(info.id)
-            .and_then(|terminal_id| terminal_runtimes.get(terminal_id))
-        {
-            decorations.extend(runtime.visible_decorations(info.inner_rect));
-        }
-    }
-    decorations
+    details
 }
 
 pub(crate) fn focused_terminal_cursor(

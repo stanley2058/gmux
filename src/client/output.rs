@@ -210,8 +210,7 @@ impl<W: io::Write> TerminalWriter<W> {
                 }
                 Work::Item(Item::Graphics(bytes)) => {
                     if self.kitty_graphics_enabled {
-                        record_received_kitty_graphics(&bytes);
-                        let _ = self.writer.write_all(&bytes);
+                        let _ = write_encoded_frame_with_graphics(&mut self.writer, b"", &bytes);
                         images_shown = true;
                     }
                 }
@@ -411,6 +410,13 @@ mod tests {
         assert!(shown.contains(&format!("{graphics}<last>")), "{shown:?}");
         assert!(shown.contains("XXXXXX"), "{shown:?}");
         assert_eq!(shown.matches("\x1b[?2026h").count(), 1, "{shown:?}");
+    }
+
+    #[test]
+    fn graphics_without_a_frame_leave_the_cursor_alone() {
+        let harness = Harness::new();
+        harness.output.graphics(b"\x1b[5;5H<image>".to_vec());
+        assert_eq!(harness.finish(), "\x1b7\x1b[5;5H<image>\x1b8");
     }
 
     #[test]

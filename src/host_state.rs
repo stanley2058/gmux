@@ -5,25 +5,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostState {
-    /// Report every key as an escape sequence, with the text it types.
-    pub all_keys: bool,
-    pub progress: Option<Progress>,
-    pub cursor_color: Option<[u8; 3]>,
-}
-
-/// A progress bar as OSC 9;4 describes it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Progress {
-    pub state: u8,
-    pub percent: Option<u8>,
-    /// Changes when unchanged progress has to be sent again, because terminals
-    /// drop a progress bar that stopped reporting.
-    pub renewal: u32,
-}
+pub use crate::protocol::{HostState, Progress};
 
 /// Whether the outer terminal has something that [`write_reset`] must undo.
 /// Terminals that don't know a sequence may show it, so none is sent in vain.

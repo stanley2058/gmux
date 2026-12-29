@@ -1364,11 +1364,6 @@ fn init_logging() {
 mod tests {
     use super::*;
     use std::ffi::OsString;
-    use std::sync::Mutex;
-
-    fn env_lock() -> &'static Mutex<()> {
-        crate::test_support::env_lock()
-    }
 
     fn restore_env_var(key: &str, value: Option<OsString>) {
         if let Some(value) = value {
@@ -1767,7 +1762,7 @@ mod tests {
 
     #[test]
     fn client_error_display_detached_default_session_reattach_hint() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         let _env = EnvVarsRemovedGuard::new(&[
             crate::remote::REATTACH_COMMAND_ENV_VAR,
             crate::session::SESSION_ENV_VAR,
@@ -1784,7 +1779,7 @@ mod tests {
 
     #[test]
     fn client_error_display_detached_named_session_reattach_hint() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         let _remote_env = EnvVarsRemovedGuard::new(&[crate::remote::REATTACH_COMMAND_ENV_VAR]);
         let _session_env = EnvVarGuard::set(crate::session::SESSION_ENV_VAR, "work");
         let err = ClientError::ServerShutdown {
@@ -1799,7 +1794,7 @@ mod tests {
 
     #[test]
     fn client_error_display_detached_remote_reattach_hint_takes_precedence() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         let _remote_env = EnvVarGuard::set(
             crate::remote::REATTACH_COMMAND_ENV_VAR,
             "gmux --remote host --session work",
@@ -1828,7 +1823,7 @@ mod tests {
 
     #[test]
     fn reload_local_client_config_refreshes_redraw_on_focus_gained() {
-        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         let path = std::env::temp_dir().join(format!(
             "gmux-client-config-reload-{}-{}.toml",
             std::process::id(),

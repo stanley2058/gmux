@@ -11,11 +11,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use serde::Deserialize;
+use support::protocol::FrameUpdate;
 use support::{
-    cleanup_test_base, client_handshake, read_server_message, register_runtime_dir,
-    register_spawned_gmux_pid, send_input, unregister_spawned_gmux_pid, wait_for_disconnect,
-    wait_for_socket,
+    cleanup_test_base, client_handshake, decode_frame_payload, read_server_message,
+    register_runtime_dir, register_spawned_gmux_pid, send_input, unregister_spawned_gmux_pid,
+    wait_for_disconnect, wait_for_socket,
 };
 
 struct SpawnedGmux {
@@ -26,67 +26,6 @@ struct SpawnedGmux {
 struct RequestError {
     retryable: bool,
     message: String,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct FrameRowWire {
-    y: u16,
-    cells: Vec<CellWire>,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct FrameWire {
-    seq: u64,
-    base_seq: Option<u64>,
-    width: u16,
-    height: u16,
-    rows: Vec<FrameRowWire>,
-    cursor: Option<CursorWire>,
-    hyperlinks: Vec<String>,
-    graphics: Vec<u8>,
-    images_shown: bool,
-    debug_timing: Option<FrameDebugTimingWire>,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct CellWire {
-    symbol: String,
-    fg: u32,
-    bg: u32,
-    modifier: u16,
-    underline_color: u32,
-    underline_style: u8,
-    overline: bool,
-    skip: bool,
-    hyperlink: Option<u32>,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct CursorWire {
-    x: u16,
-    y: u16,
-    visible: bool,
-    shape: u8,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct FrameDebugTimingWire {
-    server_input_queue_us: u64,
-    server_input_to_frame_us: u64,
-    server_pty_dirty_to_frame_us: Option<u64>,
-    server_render_us: Option<u64>,
-    server_frame_build_us: Option<u64>,
-    server_graphics_us: Option<u64>,
-    server_prepare_us: Option<u64>,
-    server_target_count: u16,
-    server_active_only: bool,
-    server_mirror_flush: bool,
-    server_pending_mirror: bool,
 }
 
 impl Drop for SpawnedGmux {
@@ -410,18 +349,39 @@ fn wait_for_file_contains(path: &Path, needle: &str, timeout: Duration) -> Strin
     );
 }
 
-fn decode_frame_payload(payload: &[u8]) -> FrameWire {
-    let (frame, consumed): (FrameWire, usize) =
-        bincode::serde::decode_from_slice(payload, bincode::config::standard())
-            .expect("decode frame payload");
-    assert_eq!(consumed, payload.len(), "frame payload had trailing bytes");
-    frame
+/// Waits until the server has enabled mouse capture for this client and sent it a
+/// frame showing READY, so mouse input sent next reaches the pane application.
+fn wait_for_mouse_app_frame(stream: &mut UnixStream) -> FrameUpdate {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut mouse_capture = None;
+    let mut ready_frame = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match read_server_message(stream) {
+            Ok((8, payload)) => mouse_capture = Some(payload),
+            Ok((1, payload)) => {
+                let frame = decode_frame_payload(&payload).expect("decode frame payload");
+                if find_text_in_frame(&frame, "READY").is_some() {
+                    ready_frame = Some(frame);
+                }
+            }
+            Ok(_) | Err(_) => {}
+        }
+        if mouse_capture.as_deref() == Some(&[1][..]) {
+            if let Some(frame) = ready_frame.take() {
+                return frame;
+            }
+        }
+    }
+    panic!("no READY frame with mouse capture; last mouse capture was {mouse_capture:?}");
 }
 
-fn find_text_in_frame(frame: &FrameWire, needle: &str) -> Option<(u16, u16)> {
+fn find_text_in_frame(frame: &FrameUpdate, needle: &str) -> Option<(u16, u16)> {
     for row in &frame.rows {
         let mut line = String::new();
-        for cell in &row.cells {
+        for cell in row.cells.iter() {
             line.push_str(&cell.symbol);
         }
         if let Some(col_idx) = line.find(needle) {
@@ -801,19 +761,10 @@ fn live_handoff_preserves_pane_process_io() {
         wait_for_disconnect(&mut client_stream, Duration::from_secs(5)).unwrap(),
         "connected clients should disconnect during live handoff"
     );
-    thread::sleep(Duration::from_millis(300));
     wait_for_api(&api_socket, Duration::from_secs(10));
     wait_for_socket(&client_socket, Duration::from_secs(5));
     assert_eq!(unsafe { libc::kill(child_pid as libc::pid_t, 0) }, 0);
     assert_eq!(unsafe { libc::kill(second_child_pid as libc::pid_t, 0) }, 0);
-    assert!(
-        !hup_marker.exists(),
-        "pane process received HUP during handoff"
-    );
-    assert!(
-        !second_hup_marker.exists(),
-        "second pane process received HUP during handoff"
-    );
     wait_for_output(&api_socket, &pane_id, "got:before_replay");
 
     assert_ok(request(
@@ -844,6 +795,14 @@ fn live_handoff_preserves_pane_process_io() {
         Duration::from_secs(5),
     );
     wait_for_output(&api_socket, &second_pane_id, "second:after-handoff-sec");
+    assert!(
+        !hup_marker.exists(),
+        "pane process received HUP during handoff"
+    );
+    assert!(
+        !second_hup_marker.exists(),
+        "second pane process received HUP during handoff"
+    );
 
     let _ = request(
         &api_socket,
@@ -881,8 +840,9 @@ fn live_handoff_preserves_alternate_screen_mouse_forwarding() {
         .unwrap()
         .to_string();
 
+    // READY is split so that the echoed command line cannot match it.
     let command = format!(
-        "python3 -u -c 'import os, sys, tty; tty.setraw(0); sys.stdout.write(\"\\x1b[?1049h\\x1b[2J\\x1b[?1002h\\x1b[?1006hREADY\"); sys.stdout.flush();\nfor path in [{:?}, {:?}]:\n data = os.read(0, 64); open(path, \"wb\").write(data)'",
+        "python3 -u -c 'import os, sys, tty; tty.setraw(0); sys.stdout.write(\"\\x1b[?1049h\\x1b[2J\\x1b[?1002h\\x1b[?1006hREA\" + \"DY\"); sys.stdout.flush();\nfor path in [{:?}, {:?}]:\n data = os.read(0, 64); open(path, \"wb\").write(data)'",
         pre_mouse_marker,
         mouse_marker
     );
@@ -907,7 +867,7 @@ fn live_handoff_preserves_alternate_screen_mouse_forwarding() {
         client_handshake(&mut pre_client_stream, protocol, 80, 24).unwrap();
     assert_eq!(server_protocol, protocol);
     assert!(error.is_none(), "client handshake failed: {error:?}");
-    thread::sleep(Duration::from_millis(300));
+    wait_for_mouse_app_frame(&mut pre_client_stream);
     send_input(&mut pre_client_stream, b"\x1b[<0;1;6M").unwrap();
     let pre_mouse_bytes =
         wait_for_file_contains(&pre_mouse_marker, "\x1b[<0;", Duration::from_secs(5));
@@ -936,31 +896,9 @@ fn live_handoff_preserves_alternate_screen_mouse_forwarding() {
     let (server_protocol, error) = client_handshake(&mut client_stream, protocol, 80, 24).unwrap();
     assert_eq!(server_protocol, protocol);
     assert!(error.is_none(), "client handshake failed: {error:?}");
-    client_stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let mut mouse_capture_payload = None;
-    let mut initial_frame = None;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        match read_server_message(&mut client_stream) {
-            Ok((8, payload)) => {
-                mouse_capture_payload = Some(payload);
-            }
-            Ok((1, payload)) => initial_frame = Some(decode_frame_payload(&payload)),
-            Ok(_) => {}
-            Err(_) => break,
-        }
-        if mouse_capture_payload.is_some() && initial_frame.is_some() {
-            break;
-        }
-    }
-    assert_eq!(mouse_capture_payload.as_deref(), Some(&[1][..]));
-    let initial_frame =
-        initial_frame.expect("client did not receive an initial frame before mouse input");
-    let (ready_col, ready_row) = find_text_in_frame(&initial_frame, "READY")
-        .expect("initial frame should contain READY from the alternate-screen app");
-    thread::sleep(Duration::from_millis(200));
+    let ready_frame = wait_for_mouse_app_frame(&mut client_stream);
+    let (ready_col, ready_row) = find_text_in_frame(&ready_frame, "READY")
+        .expect("frame should contain READY from the alternate-screen app");
 
     let ready_screen_x = ready_col + 1;
     let ready_screen_y = ready_row + 1;

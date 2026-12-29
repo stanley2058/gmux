@@ -1592,11 +1592,12 @@ mod tests {
         let area = ratatui::layout::Rect::new(0, 0, width, height);
         let (buffer, cursor) =
             crate::server::render_stream::render_terminal_virtual(terminal, area);
+        let details = terminal.take_drawn_details();
         let shown = FrameData::from_ratatui_buffer_with_hyperlinks_and_decorations(
             &buffer,
             cursor,
-            &terminal.visible_hyperlinks(area),
-            &terminal.visible_decorations(area),
+            &details.hyperlinks,
+            &details.decorations,
         );
         (visible_columns(&shown), shown.cursor)
     }
@@ -1692,7 +1693,10 @@ mod tests {
         // Unicode gives this two columns and Ghostty one.
         let narrow = CellData::plain("\u{17a4}");
         assert_eq!(
-            (narrow.symbol.width(), Glyph::of(&[narrow.clone()]).width),
+            (
+                narrow.symbol.width(),
+                Glyph::of(std::slice::from_ref(&narrow)).width
+            ),
             (2, 1)
         );
         let cells = |glyph: CellData| vec![glyph, CellData::plain("x"), CellData::plain(" ")];

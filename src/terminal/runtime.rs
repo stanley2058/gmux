@@ -294,11 +294,8 @@ impl TerminalRuntime {
         self.0.visible_hyperlinks(area)
     }
 
-    pub(crate) fn visible_decorations(
-        &self,
-        area: Rect,
-    ) -> Vec<((u16, u16), crate::protocol::CellDecorations)> {
-        self.0.visible_decorations(area)
+    pub(crate) fn take_drawn_details(&self) -> crate::pane::DrawnDetails {
+        self.0.take_drawn_details()
     }
 
     pub fn kitty_image_placements_with_data_filter<F>(

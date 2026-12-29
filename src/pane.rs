@@ -43,8 +43,8 @@ pub(crate) use self::environment::resolve_pane_term;
 use self::environment::{apply_pane_terminal_env, normalized_pane_term};
 use self::render_hold::HoldWatch;
 pub(crate) use self::shutdown::wait_for_pane_shutdowns;
+pub(crate) use self::terminal::{DrawnDetails, TerminalDirtyPatch, TerminalDirtyPatchOutcome};
 use self::terminal::{GhosttyPaneTerminal, PaneTerminal};
-pub(crate) use self::terminal::{TerminalDirtyPatch, TerminalDirtyPatchOutcome};
 pub use self::{
     state::PaneState,
     terminal::{InputState, ScrollMetrics, TerminalCursorState},
@@ -1202,11 +1202,8 @@ impl PaneRuntime {
         self.terminal.visible_hyperlinks(area)
     }
 
-    pub(crate) fn visible_decorations(
-        &self,
-        area: Rect,
-    ) -> Vec<((u16, u16), crate::protocol::CellDecorations)> {
-        self.terminal.visible_decorations(area)
+    pub(crate) fn take_drawn_details(&self) -> DrawnDetails {
+        self.terminal.take_drawn_details()
     }
 
     pub fn kitty_image_placements_with_data_filter<F>(
@@ -1564,12 +1561,7 @@ impl PaneRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard, OnceLock};
-
-    fn path_env_lock() -> MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
-    }
+    use std::sync::Mutex;
 
     fn foreground_process(pid: u32, argv: Option<Vec<&str>>) -> crate::platform::ForegroundProcess {
         crate::platform::ForegroundProcess {
@@ -1947,7 +1939,7 @@ mod tests {
 
     #[test]
     fn login_shell_builder_resolves_bare_shell_names_from_path() {
-        let _lock = path_env_lock();
+        let _lock = crate::test_support::env_lock();
         let base = std::env::temp_dir().join(format!(
             "gmux-login-shell-path-{}-{}",
             std::process::id(),

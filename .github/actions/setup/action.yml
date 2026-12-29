@@ -1,0 +1,57 @@
+name: setup
+description: Install the pinned Rust and Zig toolchains and just, and restore caches
+
+inputs:
+  cache-key:
+    description: Name of the Cargo cache, one per kind of build
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust toolchain
+      shell: bash
+      run: rustup toolchain install
+
+    - name: Install just
+      shell: bash
+      run: |
+        if [ "$RUNNER_OS" = "macOS" ]; then
+          brew install just
+        else
+          sudo apt-get update
+          sudo apt-get install --yes just
+        fi
+
+    - name: Read Zig version
+      id: zig
+      shell: bash
+      run: printf 'version=%s\n' "$(cat vendor/zig-version)" >> "$GITHUB_OUTPUT"
+
+    - name: Cache Zig
+      uses: actions/cache@v5
+      with:
+        path: vendor/zig-${{ steps.zig.outputs.version }}
+        key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vendor/zig-version', 'vendor/zig-checksums.txt') }}
+
+    - name: Bootstrap Zig
+      shell: bash
+      run: scripts/bootstrap_zig.sh
+
+    # The key covers everything the libghostty-vt build reads, so a restored build is current.
+    - name: Cache Cargo
+      uses: actions/cache@v5
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: cargo-${{ inputs.cache-key }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'build.rs', 'vendor/zig-version', 'vendor/libghostty-vt/**', 'vendor/libghostty-vt-deps/**') }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: |
+          cargo-${{ inputs.cache-key }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'build.rs', 'vendor/zig-version', 'vendor/libghostty-vt/**', 'vendor/libghostty-vt-deps/**') }}-
+
+    # A checkout makes every file look new, and Cargo would repeat the library build, which
+    # takes minutes. Zig's own cache does not survive a checkout, because it stores inodes.
+    - name: Let Cargo reuse the restored library build
+      shell: bash
+      run: find build.rs vendor -exec touch -d 2000-01-01T00:00:00 {} +

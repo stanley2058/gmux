@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use crossterm::event::MouseEventKind;
 use crossterm::terminal;
 
 /// How often the visible foreground program name is checked for changes.
@@ -151,12 +152,12 @@ impl App {
             }
             crate::raw_input::RawInputEvent::Mouse(mouse) => {
                 if self.state.mouse_capture {
-                    self.handle_mouse(mouse);
+                    self.handle_mouse_for_view(mouse)
                 } else {
                     self.state
                         .handle_pane_mouse_only(&self.terminal_runtimes, mouse);
+                    mouse.kind != MouseEventKind::Moved
                 }
-                true
             }
             crate::raw_input::RawInputEvent::OuterFocusGained => {
                 if self.state.redraw_on_focus_gained {
