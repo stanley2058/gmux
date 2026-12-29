@@ -8200,6 +8200,14 @@ next_tab = ""
                 previous_focus: pane_id,
             },
         );
+        session.insert_test_runtime(
+            popup,
+            crate::terminal::TerminalRuntime::test_with_screen_bytes(60, 12, b"popup"),
+        );
+        session.tabs[0].panes.insert(
+            popup,
+            crate::pane::PaneState::new(crate::terminal::TerminalId::alloc()),
+        );
         server.render_and_stream();
         let _ = client_rx
             .recv_timeout(Duration::from_millis(100))
@@ -8210,7 +8218,7 @@ next_tab = ""
             .state
             .runtime_for_pane_in_session_at(&server.app.terminal_runtimes, 0, pane_id)
             .expect("runtime");
-        runtime.test_process_pty_bytes(b"\rZ");
+        runtime.test_process_pty_bytes(b"\x1b[12;1HZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ");
 
         assert!(!server.render_retained_pty_update_and_stream());
     }
