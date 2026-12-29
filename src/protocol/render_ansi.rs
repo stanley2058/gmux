@@ -1,35 +1,27 @@
-//! Frame blitting — renders FrameData to the terminal using diff-based updates.
+//! Frame blitting: turns frames into terminal escape sequences.
 //!
-//! The blitting strategy:
-//! 1. On the first frame, write the entire buffer (full redraw).
-//! 2. On subsequent frames, diff against the last frame and only write
-//!    the cells that changed.
-//! 3. Wrap each frame in synchronized output so terminals that support it do
-//!    not expose intermediate cursor positions while the frame is painted.
-//! 4. Before writing any cells, hide the cursor to avoid stray cursor
-//!    artifacts on terminals that render the hardware cursor at intermediate
-//!    `CUP` positions during the frame stream.
-//! 5. After writing all changed cells, restore the final cursor visibility
-//!    and position from `frame.cursor`.
-//! 6. After ending synchronized output, repeat the final cursor anchor so
-//!    external IMEs can place candidate windows at the real input position.
+//! - The first frame, and any frame with another size, clears the screen and
+//!   draws every visible cell. Later frames draw only what changed.
+//! - Rows that moved vertically are moved by the terminal instead of redrawn.
+//! - Each frame is wrapped in synchronized output, and the cursor is hidden
+//!   while cells are painted, so terminals do not show intermediate states.
+//! - After ending synchronized output, the final cursor anchor is repeated so
+//!   external IMEs can place candidate windows at the real input position.
 //!
-//! Escape sequences used:
-//! - `CSI H` (CUP) — move cursor to (row, col)
-//! - `CSI m` (SGR) — set graphic rendition (colors, bold, etc.)
-//! - `CSI ? 2026 h/l` — begin/end synchronized output
-//! - `CSI Ps SP q` — DECSCUSR cursor shape
-//! - `ESC ] 52 ; c ; <base64> BEL` — OSC 52 clipboard write
-//!
-//! The goal is minimal output: skip unchanged cells, batch adjacent changes,
-//! and minimize cursor movement.
+//! The encoder relies on the terminal only where terminals agree. It assumes
+//! the cursor column after printable ASCII, and addresses the column again after
+//! anything whose width terminals may disagree about. It erases only with the
+//! default background, because not every terminal erases with the current one.
 
-use std::cmp;
+mod style;
+
 use std::io::Write;
+use std::sync::Arc;
 
 use unicode_width::UnicodeWidthStr;
 
-use crate::protocol::{CellData, FrameData};
+use self::style::Style;
+use crate::protocol::{CellData, FrameData, FrameRow};
 
 /// Bytes produced by a [`BlitEncoder`] for one terminal frame.
 pub(crate) struct EncodedBlit {
@@ -37,14 +29,12 @@ pub(crate) struct EncodedBlit {
     pub(crate) bytes: Vec<u8>,
     /// Whether this frame was encoded as a full redraw.
     pub(crate) full: bool,
-    next_last_visible_cursor: Option<(u16, u16)>,
-    next_last_cursor_shape: u8,
 }
 
 /// Stateful encoder that diffs semantic frames into terminal ANSI bytes.
 #[derive(Default)]
 pub(crate) struct BlitEncoder {
-    last_frame: Option<FrameData>,
+    last_frame: Option<Arc<FrameData>>,
     last_visible_cursor: Option<(u16, u16)>,
     last_cursor_shape: u8,
 }
@@ -54,404 +44,533 @@ impl BlitEncoder {
         Self::default()
     }
 
-    pub(crate) fn encode(&self, frame: &FrameData, force_full: bool) -> EncodedBlit {
-        let prev = if force_full {
-            None
-        } else {
-            self.last_frame.as_ref()
+    /// Encodes the transition from the previously encoded frame to `frame`.
+    ///
+    /// `allow_scroll` must be false while the terminal shows anything the frames
+    /// do not describe, such as images, because scrolling would move it.
+    pub(crate) fn encode(&mut self, frame: Arc<FrameData>, allow_scroll: bool) -> EncodedBlit {
+        let started = crate::render_prof::timer();
+        let previous = self
+            .last_frame
+            .take()
+            .filter(|last| (last.width, last.height) == (frame.width, frame.height));
+        let full = previous.is_none();
+        let links = sanitized_hyperlinks(&frame);
+        let previous_links = previous.as_deref().map(sanitized_hyperlinks);
+        let mut painter = Painter {
+            out: Vec::new(),
+            frame: &frame,
+            links: &links,
+            previous_links: previous_links.as_deref().unwrap_or_default(),
+            same_links: previous_links.as_ref() == Some(&links),
+            column: None,
+            row: None,
+            style: Style::default(),
+            link: None,
+            widths: Vec::new(),
+            shown_widths: Vec::new(),
+            dirty: Vec::new(),
         };
-        let full = force_full
-            || prev.is_none()
-            || prev.is_some_and(|p| p.width != frame.width || p.height != frame.height);
-        let prof_stats =
-            crate::render_prof::enabled().then(|| compute_prof_blit_stats(frame, prev, full));
-        let prof_started = crate::render_prof::timer();
-        let mut bytes = Vec::new();
-        let mut next_last_visible_cursor = self.last_visible_cursor;
-        let mut next_last_cursor_shape = self.last_cursor_shape;
-        blit_frame_to_with_cursor_memory(
-            &mut bytes,
-            frame,
-            prev,
-            &mut next_last_visible_cursor,
-            &mut next_last_cursor_shape,
-        );
-        if let Some(stats) = prof_stats {
-            crate::render_prof::duration_since("ansi_encode.total", prof_started);
-            crate::render_prof::counter("ansi_encode.bytes", bytes.len() as u64);
-            crate::render_prof::counter("ansi_encode.scanned_cells", stats.scanned_cells);
-            crate::render_prof::counter("ansi_encode.changed_cells", stats.changed_cells);
-            crate::render_prof::counter("ansi_encode.changed_runs", stats.changed_runs);
-            if full {
-                crate::render_prof::event("ansi_encode.full");
-            } else {
-                crate::render_prof::event("ansi_encode.partial");
-            }
+        painter
+            .out
+            .extend_from_slice(b"\x1b[?2026h\x1b[?25l\x1b]8;;\x1b\\");
+        if full {
+            painter.out.extend_from_slice(b"\x1b[r\x1b[m\x1b[2J");
         }
-        EncodedBlit {
-            bytes,
-            full,
-            next_last_visible_cursor,
-            next_last_cursor_shape,
-        }
-    }
+        painter.paint(previous.as_deref(), allow_scroll);
+        let mut bytes = painter.out;
 
-    pub(crate) fn commit(&mut self, frame: FrameData, encoded: EncodedBlit) {
-        self.last_visible_cursor = encoded.next_last_visible_cursor;
-        self.last_cursor_shape = encoded.next_last_cursor_shape;
+        // Position the cursor while it is still hidden, then restore visibility.
+        // Showing before moving makes slow terminals and IMEs briefly observe the
+        // cursor at the last painted cell, which can be an animated sidebar/status
+        // cell rather than the focused pane's input position. When the focused pane
+        // hides its cursor, still park the host cursor intentionally so IMEs do not
+        // anchor to whichever cell happened to be painted last.
+        let host_cursor = resolve_host_cursor_state(&frame, &mut self.last_visible_cursor);
+        write_host_cursor_state(&mut bytes, host_cursor, &mut self.last_cursor_shape);
+        bytes.extend_from_slice(b"\x1b[?2026l");
+
+        // Some native IMEs track candidate-window placement from normal terminal
+        // cursor updates and may not observe cursor moves emitted inside synchronized
+        // output. Re-emit only the resolved final cursor anchor after the sync block;
+        // intermediate paint cursor positions remain hidden and the focused pane's
+        // requested cursor visibility is preserved.
+        write_ime_anchor_cursor_state(&mut bytes, host_cursor);
+
         self.last_frame = Some(frame);
+        crate::render_prof::duration_since("ansi_encode.total", started);
+        crate::render_prof::counter("ansi_encode.bytes", bytes.len() as u64);
+        crate::render_prof::event(if full {
+            "ansi_encode.full"
+        } else {
+            "ansi_encode.partial"
+        });
+        EncodedBlit { bytes, full }
     }
 
-    pub(crate) fn is_current(&self, frame: &FrameData) -> bool {
+    pub(crate) fn is_current(&self, frame: &Arc<FrameData>) -> bool {
         self.last_frame.as_ref() == Some(frame)
     }
-
-    pub(crate) fn last_frame(&self) -> Option<&FrameData> {
-        self.last_frame.as_ref()
-    }
 }
 
-#[derive(Clone, Copy, Default)]
-struct ProfBlitStats {
-    scanned_cells: u64,
-    changed_cells: u64,
-    changed_runs: u64,
+// ---------------------------------------------------------------------------
+// Cells
+// ---------------------------------------------------------------------------
+
+/// Column occupied by the glyph to its left.
+const COVERED: u8 = 0;
+
+/// What one cell puts on the screen.
+#[derive(Clone, Copy)]
+struct Glyph<'a> {
+    text: &'a str,
+    width: u8,
 }
 
-fn compute_prof_blit_stats(
-    frame: &FrameData,
-    prev: Option<&FrameData>,
-    full: bool,
-) -> ProfBlitStats {
-    let Some(prev) = prev.filter(|_| !full) else {
-        let changed_cells = frame.cells.iter().filter(|cell| !cell.skip).count() as u64;
-        return ProfBlitStats {
-            scanned_cells: frame.cells.len() as u64,
-            changed_cells,
-            changed_runs: changed_cells,
-        };
+impl<'a> Glyph<'a> {
+    const BLANK: Glyph<'static> = Glyph {
+        text: " ",
+        width: 1,
     };
-    if prev.width != frame.width || prev.height != frame.height {
-        let changed_cells = frame.cells.iter().filter(|cell| !cell.skip).count() as u64;
-        return ProfBlitStats {
-            scanned_cells: frame.cells.len() as u64,
-            changed_cells,
-            changed_runs: changed_cells,
-        };
-    }
 
-    let sanitized_hyperlinks = sanitized_frame_hyperlinks(frame);
-    let prev_sanitized_hyperlinks = sanitized_frame_hyperlinks(prev);
-    let mut stats = ProfBlitStats {
-        scanned_cells: frame.cells.len() as u64,
-        changed_cells: 0,
-        changed_runs: 0,
-    };
-    for row in 0..frame.height {
-        let mut in_run = false;
-        let mut invalidated = 0usize;
-        let mut to_skip = 0usize;
-        for col in 0..frame.width {
-            let idx = (row as usize) * (frame.width as usize) + (col as usize);
-            let cell = &frame.cells[idx];
-            let prev_cell = &prev.cells[idx];
-            let changed = !cell.skip
-                && (!cells_visually_equal(
-                    &sanitized_hyperlinks,
-                    cell,
-                    &prev_sanitized_hyperlinks,
-                    prev_cell,
-                ) || invalidated > 0)
-                && to_skip == 0;
-            if changed {
-                stats.changed_cells += 1;
-                if !in_run {
-                    stats.changed_runs += 1;
-                    in_run = true;
-                }
+    fn of(cell: &'a CellData, available_columns: usize) -> Self {
+        let text = cell.symbol.as_str();
+        if let [byte] = text.as_bytes() {
+            return if (0x20..0x7F).contains(byte) {
+                Self { text, width: 1 }
             } else {
-                in_run = false;
+                Self::BLANK
+            };
+        }
+        let width = text.width();
+        // A wide glyph clipped by the edge shows nothing. Writing it would make
+        // the terminal wrap or shift it.
+        if width == 0 || width > available_columns || text.chars().any(char::is_control) {
+            return Self::BLANK;
+        }
+        Self {
+            text,
+            width: width.min(usize::from(u8::MAX)) as u8,
+        }
+    }
+
+    /// Whether every terminal advances the cursor by exactly one column.
+    fn is_ascii(&self) -> bool {
+        self.text.len() == 1
+    }
+
+    fn is_blank(&self) -> bool {
+        self.text == " "
+    }
+}
+
+/// Fills `widths` with each column's glyph width, or [`COVERED`].
+fn layout_row(row: Option<&FrameRow>, columns: usize, widths: &mut Vec<u8>) {
+    widths.clear();
+    let Some(row) = row else {
+        widths.resize(columns, 1);
+        return;
+    };
+    while widths.len() < columns {
+        let column = widths.len();
+        let width = Glyph::of(&row[column], columns - column).width;
+        widths.push(width);
+        widths.resize(column + usize::from(width), COVERED);
+    }
+}
+
+fn sanitized_hyperlink_uri(uri: &str) -> Option<String> {
+    let sanitized: String = uri.chars().filter(|ch| !ch.is_control()).collect();
+    (!sanitized.is_empty()).then_some(sanitized)
+}
+
+fn sanitized_hyperlinks(frame: &FrameData) -> Vec<Option<String>> {
+    frame
+        .hyperlinks
+        .iter()
+        .map(|uri| sanitized_hyperlink_uri(uri))
+        .collect()
+}
+
+fn cell_link<'a>(links: &'a [Option<String>], cell: &CellData) -> Option<&'a str> {
+    links.get(cell.hyperlink? as usize)?.as_deref()
+}
+
+// ---------------------------------------------------------------------------
+// Painting
+// ---------------------------------------------------------------------------
+
+/// Unchanged cells up to this many columns are rewritten instead of skipped,
+/// because a cursor move is at least as long.
+const MAX_REWRITTEN_GAP: usize = 4;
+/// Shortest blank run worth an erase and a cursor move.
+const MIN_ERASED_RUN: usize = 12;
+/// Rough cost in bytes of moving rows with the terminal.
+const SCROLL_COST: isize = 40;
+
+/// Paints one frame over the previous one, tracking the terminal's state.
+struct Painter<'a> {
+    out: Vec<u8>,
+    frame: &'a FrameData,
+    links: &'a [Option<String>],
+    previous_links: &'a [Option<String>],
+    /// Whether hyperlink indices mean the same in both frames.
+    same_links: bool,
+    /// Cursor position, where known. The column is unknown after a glyph whose
+    /// width terminals may disagree about.
+    column: Option<usize>,
+    row: Option<usize>,
+    style: Style,
+    link: Option<&'a str>,
+    // Per-column scratch space reused between rows.
+    widths: Vec<u8>,
+    shown_widths: Vec<u8>,
+    dirty: Vec<bool>,
+}
+
+impl<'a> Painter<'a> {
+    fn paint(&mut self, previous: Option<&FrameData>, allow_scroll: bool) {
+        // Rows currently on the terminal. `None` is an erased row.
+        let mut shown: Vec<Option<&FrameRow>> = match previous {
+            Some(previous) => previous.rows.iter().map(Some).collect(),
+            None => vec![None; self.frame.rows.len()],
+        };
+        if allow_scroll {
+            if let Some(scroll) = self.find_scroll(&shown) {
+                self.write_scroll(scroll);
+                scroll.apply(&mut shown);
             }
-            to_skip = cell_width(cell).saturating_sub(1);
-            let affected_width = cmp::max(cell_width(cell), cell_width(prev_cell));
-            invalidated = cmp::max(affected_width, invalidated).saturating_sub(1);
+        }
+        for (y, (row, shown)) in self.frame.rows.iter().zip(shown).enumerate() {
+            if !self.shows_row(shown, row) {
+                self.paint_row(y, row, shown);
+            }
+        }
+        self.set_link(None);
+        self.set_style(Style::default());
+    }
+
+    fn paint_row(&mut self, y: usize, row: &'a FrameRow, shown: Option<&FrameRow>) {
+        let columns = row.len();
+        layout_row(Some(row), columns, &mut self.widths);
+        layout_row(shown, columns, &mut self.shown_widths);
+        self.dirty.clear();
+        for (x, cell) in row.iter().enumerate() {
+            // Writing over part of a wide glyph erases the rest of it, and the
+            // layouts differ in every column that can be affected.
+            let dirty = self.widths[x] != COVERED
+                && !cell.skip
+                && !(self.widths[x] == self.shown_widths[x]
+                    && self.shows_cell(shown.map(|shown| &shown[x]), cell, columns - x));
+            self.dirty.push(dirty);
+        }
+        let Some(last_dirty) = self.dirty.iter().rposition(|dirty| *dirty) else {
+            return;
+        };
+        let blank_from = (0..columns)
+            .rev()
+            .take_while(|x| self.is_erased(&row[*x], columns - x))
+            .last()
+            .unwrap_or(columns);
+
+        let mut x = 0;
+        while x <= last_dirty {
+            if !self.dirty[x] {
+                x += 1;
+                continue;
+            }
+            // An erase is three bytes, like three spaces.
+            if x >= blank_from && last_dirty - x >= 3 {
+                self.prepare_erase(x, y, row);
+                self.out.extend_from_slice(b"\x1b[K");
+                return;
+            }
+            let run = (x..=last_dirty)
+                .take_while(|x| self.is_erased(&row[*x], columns - x))
+                .count();
+            if run >= MIN_ERASED_RUN {
+                self.prepare_erase(x, y, row);
+                let _ = write!(self.out, "\x1b[{run}X");
+                x += run;
+                continue;
+            }
+            self.move_to(x, y, row);
+            self.draw_cell(x, y, &row[x], columns);
+            x += 1;
         }
     }
-    stats
-}
 
-// ---------------------------------------------------------------------------
-// Color → escape sequence
-// ---------------------------------------------------------------------------
-
-/// Converts a packed u32 color to an SGR escape sequence fragment.
-///
-/// Returns a string like `38;5;123` (indexed) or `38;2;255;128;64` (RGB)
-/// or `39` (reset), without the leading `\x1b[` or trailing `m`.
-fn color_to_sgr_fg(val: u32) -> String {
-    match val >> 24 {
-        0x00 => match val & 0xFF {
-            0x00 => "39".to_owned(), // Reset
-            0x01 => "30".to_owned(), // Black
-            0x02 => "31".to_owned(), // Red
-            0x03 => "32".to_owned(), // Green
-            0x04 => "33".to_owned(), // Yellow
-            0x05 => "34".to_owned(), // Blue
-            0x06 => "35".to_owned(), // Magenta
-            0x07 => "36".to_owned(), // Cyan
-            0x08 => "37".to_owned(), // Gray (light gray)
-            0x09 => "90".to_owned(), // DarkGray
-            0x0A => "91".to_owned(), // LightRed
-            0x0B => "92".to_owned(), // LightGreen
-            0x0C => "93".to_owned(), // LightYellow
-            0x0D => "94".to_owned(), // LightBlue
-            0x0E => "95".to_owned(), // LightMagenta
-            0x0F => "96".to_owned(), // LightCyan
-            0x10 => "97".to_owned(), // White
-            _ => "39".to_owned(),    // Unknown → Reset
-        },
-        0x01 => format!("38;5;{}", val & 0xFF), // Indexed
-        0x02 => {
-            // RGB
-            let r = (val >> 16) & 0xFF;
-            let g = (val >> 8) & 0xFF;
-            let b = val & 0xFF;
-            format!("38;2;{r};{g};{b}")
+    fn draw_cell(&mut self, x: usize, y: usize, cell: &CellData, columns: usize) {
+        let glyph = Glyph::of(cell, columns - x);
+        let link = cell_link(self.links, cell);
+        self.set_link(link);
+        let style = Style::of(cell);
+        if !(glyph.is_blank() && self.style.leaves_blanks_plain() && style.leaves_blanks_plain()) {
+            self.set_style(style);
         }
-        _ => "39".to_owned(), // Unknown → Reset
-    }
-}
+        self.out.extend_from_slice(glyph.text.as_bytes());
 
-/// Converts a packed u32 color to a background SGR fragment.
-fn color_to_sgr_bg(val: u32) -> String {
-    match val >> 24 {
-        0x00 => match val & 0xFF {
-            0x00 => "49".to_owned(),  // Reset
-            0x01 => "40".to_owned(),  // Black
-            0x02 => "41".to_owned(),  // Red
-            0x03 => "42".to_owned(),  // Green
-            0x04 => "43".to_owned(),  // Yellow
-            0x05 => "44".to_owned(),  // Blue
-            0x06 => "45".to_owned(),  // Magenta
-            0x07 => "46".to_owned(),  // Cyan
-            0x08 => "47".to_owned(),  // Gray (light gray)
-            0x09 => "100".to_owned(), // DarkGray
-            0x0A => "101".to_owned(), // LightRed
-            0x0B => "102".to_owned(), // LightGreen
-            0x0C => "103".to_owned(), // LightYellow
-            0x0D => "104".to_owned(), // LightBlue
-            0x0E => "105".to_owned(), // LightMagenta
-            0x0F => "106".to_owned(), // LightCyan
-            0x10 => "107".to_owned(), // White
-            _ => "49".to_owned(),     // Unknown → Reset
-        },
-        0x01 => format!("48;5;{}", val & 0xFF), // Indexed
-        0x02 => {
-            let r = (val >> 16) & 0xFF;
-            let g = (val >> 8) & 0xFF;
-            let b = val & 0xFF;
-            format!("48;2;{r};{g};{b}")
+        let end = x + usize::from(glyph.width);
+        self.column = (glyph.is_ascii() && end < columns).then_some(end);
+        // A misjudged width this close to the edge could even change the row.
+        self.row = (end + 1 < columns || self.column.is_some()).then_some(y);
+    }
+
+    fn prepare_erase(&mut self, x: usize, y: usize, row: &'a FrameRow) {
+        self.move_to(x, y, row);
+        self.set_link(None);
+        self.set_style(Style::default());
+    }
+
+    fn move_to(&mut self, x: usize, y: usize, row: &'a FrameRow) {
+        if self.row != Some(y) {
+            if x == 0 {
+                let _ = write!(self.out, "\x1b[{}H", y + 1);
+            } else {
+                let _ = write!(self.out, "\x1b[{};{}H", y + 1, x + 1);
+            }
+        } else if let Some(column) = self.column.filter(|column| *column <= x) {
+            let gap = column..x;
+            if gap.len() <= MAX_REWRITTEN_GAP && gap.clone().all(|x| self.can_rewrite(x, row)) {
+                for cell in &row[gap] {
+                    self.out.extend_from_slice(cell.symbol.as_bytes());
+                }
+            } else if gap.len() == 1 {
+                self.out.extend_from_slice(b"\x1b[C");
+            } else if gap.len() < x + 1 {
+                let _ = write!(self.out, "\x1b[{}C", gap.len());
+            } else {
+                let _ = write!(self.out, "\x1b[{}G", x + 1);
+            }
+        } else {
+            let _ = write!(self.out, "\x1b[{}G", x + 1);
         }
-        _ => "49".to_owned(),
+        self.column = Some(x);
+        self.row = Some(y);
     }
-}
 
-fn color_to_sgr_underline(val: u32) -> String {
-    match val >> 24 {
-        0x00 => "59".to_owned(),
-        0x01 => format!("58;5;{}", val & 0xFF),
-        0x02 => {
-            let r = (val >> 16) & 0xFF;
-            let g = (val >> 8) & 0xFF;
-            let b = val & 0xFF;
-            format!("58;2;{r};{g};{b}")
+    /// Whether writing the unchanged cell at `x` needs nothing but its text.
+    fn can_rewrite(&self, x: usize, row: &FrameRow) -> bool {
+        let cell = &row[x];
+        let glyph = Glyph::of(cell, row.len() - x);
+        let style = Style::of(cell);
+        self.widths[x] == 1
+            && !cell.skip
+            && glyph.is_ascii()
+            && glyph.text.len() == cell.symbol.as_bytes().len()
+            && glyph.text == cell.symbol.as_str()
+            && cell_link(self.links, cell) == self.link
+            && (style == self.style
+                || glyph.is_blank()
+                    && style.leaves_blanks_plain()
+                    && self.style.leaves_blanks_plain())
+    }
+
+    fn set_style(&mut self, style: Style) {
+        self.style.write_transition(style, &mut self.out);
+        self.style = style;
+    }
+
+    fn set_link(&mut self, link: Option<&'a str>) {
+        if self.link == link {
+            return;
         }
-        _ => "59".to_owned(),
+        let _ = write!(self.out, "\x1b]8;;{}\x1b\\", link.unwrap_or_default());
+        self.link = link;
+    }
+
+    /// Whether an erased default cell looks like `cell`.
+    fn is_erased(&self, cell: &CellData, available_columns: usize) -> bool {
+        Glyph::of(cell, available_columns).is_blank()
+            && cell_link(self.links, cell).is_none()
+            && Style::of(cell).leaves_blanks_plain()
+    }
+
+    fn shows_row(&self, shown: Option<&FrameRow>, row: &FrameRow) -> bool {
+        shown == Some(row) && (self.same_links || row.iter().all(|cell| cell.hyperlink.is_none()))
+    }
+
+    fn shows_cell(
+        &self,
+        shown: Option<&CellData>,
+        cell: &CellData,
+        available_columns: usize,
+    ) -> bool {
+        let Some(shown) = shown else {
+            return self.is_erased(cell, available_columns);
+        };
+        if self.same_links && shown == cell {
+            return true;
+        }
+        let glyph = Glyph::of(cell, available_columns);
+        if glyph.text != Glyph::of(shown, available_columns).text
+            || cell_link(self.links, cell) != cell_link(self.previous_links, shown)
+        {
+            return false;
+        }
+        let (style, shown_style) = (Style::of(cell), Style::of(shown));
+        style == shown_style
+            || glyph.is_blank()
+                && cell_link(self.links, cell).is_none()
+                && style.leaves_blanks_plain()
+                && shown_style.leaves_blanks_plain()
     }
 }
 
 // ---------------------------------------------------------------------------
-// Modifier → SGR
+// Scrolling
 // ---------------------------------------------------------------------------
 
-/// Converts a u16 modifier bitmask to SGR escape sequence fragments.
-///
-/// Returns a Vec of SGR parameter strings (e.g., "1" for bold, "3" for italic).
-fn modifier_to_sgr_parts(
-    val: u16,
-    underline_style: crate::protocol::UnderlineStyle,
-    overline: bool,
-) -> Vec<String> {
-    let mut parts = Vec::new();
-
-    // ratatui::Modifier bits (from bitflags)
-    const BOLD: u16 = 1 << 0; // 0x01
-    const DIM: u16 = 1 << 1; // 0x02
-    const ITALIC: u16 = 1 << 2; // 0x04
-    const UNDERLINED: u16 = 1 << 3; // 0x08
-    const SLOW_BLINK: u16 = 1 << 4; // 0x10
-    const RAPID_BLINK: u16 = 1 << 5; // 0x20
-    const REVERSED: u16 = 1 << 6; // 0x40
-    const HIDDEN: u16 = 1 << 7; // 0x80
-    const CROSSED_OUT: u16 = 1 << 8; // 0x100
-
-    if val & BOLD != 0 {
-        parts.push("1".to_owned());
-    }
-    if val & DIM != 0 {
-        parts.push("2".to_owned());
-    }
-    if val & ITALIC != 0 {
-        parts.push("3".to_owned());
-    }
-    match crate::protocol::normalize_underline_style(underline_style) {
-        crate::protocol::UNDERLINE_NONE if val & UNDERLINED != 0 => parts.push("4".to_owned()),
-        crate::protocol::UNDERLINE_NONE => {}
-        crate::protocol::UNDERLINE_SINGLE => parts.push("4".to_owned()),
-        crate::protocol::UNDERLINE_DOUBLE => parts.push("4:2".to_owned()),
-        crate::protocol::UNDERLINE_CURLY => parts.push("4:3".to_owned()),
-        crate::protocol::UNDERLINE_DOTTED => parts.push("4:4".to_owned()),
-        crate::protocol::UNDERLINE_DASHED => parts.push("4:5".to_owned()),
-        _ => {}
-    }
-    if val & SLOW_BLINK != 0 {
-        parts.push("5".to_owned());
-    }
-    if val & RAPID_BLINK != 0 {
-        parts.push("6".to_owned());
-    }
-    if val & REVERSED != 0 {
-        parts.push("7".to_owned());
-    }
-    if val & HIDDEN != 0 {
-        parts.push("8".to_owned());
-    }
-    if val & CROSSED_OUT != 0 {
-        parts.push("9".to_owned());
-    }
-    if overline {
-        parts.push("53".to_owned());
-    }
-
-    parts
+/// Full-width rows `top..=bottom` moved up by `lines`, or down when negative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Scroll {
+    top: usize,
+    bottom: usize,
+    lines: isize,
 }
 
-/// Builds a complete SGR escape sequence for a cell's style.
-fn build_sgr(
-    fg: u32,
-    bg: u32,
-    modifier: u16,
-    underline_color: u32,
-    underline_style: crate::protocol::UnderlineStyle,
-    overline: bool,
-) -> String {
-    let mut parts = vec!["0".to_owned()];
-    parts.extend(modifier_to_sgr_parts(modifier, underline_style, overline));
-    parts.push(color_to_sgr_fg(fg));
-    parts.push(color_to_sgr_bg(bg));
-    if underline_color != 0 {
-        parts.push(color_to_sgr_underline(underline_color));
+impl Scroll {
+    fn apply(self, rows: &mut [Option<&FrameRow>]) {
+        let region = &mut rows[self.top..=self.bottom];
+        let lines = self.lines.unsigned_abs();
+        if self.lines > 0 {
+            region.rotate_left(lines);
+            let kept = region.len() - lines;
+            region[kept..].fill(None);
+        } else {
+            region.rotate_right(lines);
+            region[..lines].fill(None);
+        }
     }
-    format!("\x1b[{}m", parts.join(";"))
+}
+
+impl Painter<'_> {
+    fn write_scroll(&mut self, scroll: Scroll) {
+        let Scroll { top, bottom, lines } = scroll;
+        // Deleting or inserting lines moves everything down to the bottom margin.
+        let needs_margin = bottom + 1 < self.frame.rows.len();
+        if needs_margin {
+            let _ = write!(self.out, "\x1b[{};{}r", top + 1, bottom + 1);
+        }
+        let _ = write!(self.out, "\x1b[{}H", top + 1);
+        let command = if lines > 0 { 'M' } else { 'L' };
+        let _ = write!(self.out, "\x1b[{}{command}", lines.unsigned_abs());
+        if needs_margin {
+            self.out.extend_from_slice(b"\x1b[r");
+        }
+        self.column = None;
+        self.row = None;
+    }
+
+    /// Finds the vertical move that saves the most redrawing, if any does.
+    fn find_scroll(&self, shown: &[Option<&FrameRow>]) -> Option<Scroll> {
+        let rows = &self.frame.rows;
+        let changed: Vec<usize> = (0..rows.len())
+            .filter(|y| !self.shows_row(shown[*y], &rows[*y]))
+            .collect();
+        let (first, last) = match changed.as_slice() {
+            [first, _, .., last] => (*first, *last),
+            _ => return None,
+        };
+
+        let mut shown_at = std::collections::HashMap::new();
+        for (y, row) in shown.iter().enumerate().take(last + 1).skip(first) {
+            if let Some(hash) = row.and_then(content_hash) {
+                shown_at.insert(hash, y);
+            }
+        }
+        let mut votes = std::collections::HashMap::new();
+        for y in &changed {
+            let moved_from = content_hash(&rows[*y]).and_then(|hash| shown_at.get(&hash));
+            if let Some(from) = moved_from {
+                *votes.entry(*from as isize - *y as isize).or_insert(0usize) += 1;
+            }
+        }
+        votes.remove(&0);
+        let (lines, _) = votes.into_iter().max_by_key(|(lines, votes)| {
+            (*votes, std::cmp::Reverse(lines.unsigned_abs()), *lines)
+        })?;
+
+        let redrawn_cells = |shown: Option<&FrameRow>, y: usize| -> isize {
+            if self.shows_row(shown, &rows[y]) {
+                return 0;
+            }
+            let columns = rows[y].len();
+            let redrawn = rows[y].iter().enumerate().filter(|(x, cell)| {
+                !self.shows_cell(shown.map(|shown| &shown[*x]), cell, columns - x)
+            });
+            redrawn.count() as isize
+        };
+        // The run of rows that gains most from the move. Rows may still need
+        // some redrawing after it, for example next to a scrollbar.
+        let (mut run_start, mut run_gain) = (first, 0);
+        let mut best = (first..first, 0);
+        for y in first..=last {
+            let from = y
+                .checked_add_signed(lines)
+                .filter(|from| (first..=last).contains(from));
+            let Some(from) = from else {
+                run_gain = 0;
+                continue;
+            };
+            if run_gain <= 0 {
+                (run_start, run_gain) = (y, 0);
+            }
+            run_gain += redrawn_cells(shown[y], y) - redrawn_cells(shown[from], y);
+            if run_gain > best.1 {
+                best = (run_start..y + 1, run_gain);
+            }
+        }
+        let (moved, gain) = best;
+        if moved.is_empty() {
+            return None;
+        }
+        let distance = lines.unsigned_abs();
+        let (scroll, revealed) = if lines > 0 {
+            let bottom = moved.end - 1 + distance;
+            let scroll = Scroll {
+                top: moved.start,
+                bottom,
+                lines,
+            };
+            (scroll, moved.end..bottom + 1)
+        } else {
+            let top = moved.start - distance;
+            let scroll = Scroll {
+                top,
+                bottom: moved.end - 1,
+                lines,
+            };
+            (scroll, top..moved.start)
+        };
+        let loss: isize = revealed
+            .map(|y| redrawn_cells(None, y) - redrawn_cells(shown[y], y))
+            .sum();
+        (gain - loss > SCROLL_COST).then_some(scroll)
+    }
+}
+
+/// Hash of a row's text and colors. `None` for blank rows, which match anywhere.
+fn content_hash(row: &FrameRow) -> Option<u64> {
+    let mut hash = 0u64;
+    let mut blank = true;
+    let mut mix = |value: u64| {
+        hash = (hash.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    };
+    for cell in row.iter() {
+        let symbol = cell.symbol.as_bytes();
+        blank &= symbol == b" " && cell.bg == 0;
+        for byte in symbol {
+            mix(u64::from(*byte));
+        }
+        mix(u64::from(cell.fg) << 32 | u64::from(cell.bg));
+    }
+    (!blank).then_some(hash)
 }
 
 // ---------------------------------------------------------------------------
-// Cell comparison
+// Cursor
 // ---------------------------------------------------------------------------
-
-/// Checks if two cells are visually identical.
-#[cfg(test)]
-fn cells_equal(a: &CellData, b: &CellData) -> bool {
-    a.symbol == b.symbol
-        && a.fg == b.fg
-        && a.bg == b.bg
-        && a.modifier == b.modifier
-        && a.underline_color == b.underline_color
-        && a.underline_style == b.underline_style
-        && a.overline == b.overline
-        && a.hyperlink == b.hyperlink
-    // Skip flag is only for ratatui internal use, not visual.
-}
-
-// ---------------------------------------------------------------------------
-// Blitting
-// ---------------------------------------------------------------------------
-
-/// Blits a frame to a writer, diffing against the previous frame.
-#[cfg(test)]
-fn blit_frame_to(writer: impl Write, frame: &FrameData, prev: Option<&FrameData>) {
-    let mut last_visible_cursor = None;
-    let mut last_cursor_shape = 0;
-    blit_frame_to_with_cursor_memory(
-        writer,
-        frame,
-        prev,
-        &mut last_visible_cursor,
-        &mut last_cursor_shape,
-    );
-}
-
-fn blit_frame_to_with_cursor_memory(
-    mut writer: impl Write,
-    frame: &FrameData,
-    prev: Option<&FrameData>,
-    last_visible_cursor: &mut Option<(u16, u16)>,
-    last_cursor_shape: &mut u8,
-) {
-    // On first frame or size change, do a full redraw.
-    let full_redraw =
-        prev.is_none() || prev.is_some_and(|p| p.width != frame.width || p.height != frame.height);
-
-    // Ask terminals that support synchronized output to apply the whole frame
-    // atomically. This keeps IMEs and cursor trackers from observing the
-    // intermediate CUP positions used while painting changed cells.
-    let _ = writer.write_all(b"\x1b[?2026h");
-
-    // Hide cursor before any cell writes to avoid stray cursor artifacts
-    // on terminals that render the hardware cursor at intermediate CUP positions.
-    let _ = writer.write_all(b"\x1b[?25l");
-
-    // Start each frame from a known OSC 8 state. If a previous write was
-    // interrupted or the outer terminal had an active hyperlink, unlinked cells
-    // must not inherit it.
-    let _ = writer.write_all(b"\x1b]8;;\x1b\\");
-
-    if full_redraw {
-        // Clear the screen and write all cells.
-        let _ = writer.write_all(b"\x1b[2J\x1b[H");
-        write_all_cells(&mut writer, frame);
-    } else {
-        // Diff-based update: only write changed cells.
-        let prev = prev.unwrap();
-        write_changed_cells(&mut writer, frame, prev);
-    }
-
-    // Position the cursor while it is still hidden, then restore visibility.
-    // Showing before moving makes slow terminals and IMEs briefly observe the
-    // cursor at the last painted cell, which can be an animated sidebar/status
-    // cell rather than the focused pane's input position. When the focused pane
-    // hides its cursor, still park the host cursor intentionally so IMEs do not
-    // anchor to whichever cell happened to be painted last.
-    let host_cursor = resolve_host_cursor_state(frame, last_visible_cursor);
-    write_host_cursor_state(&mut writer, host_cursor, last_cursor_shape);
-
-    // End the synchronized output block immediately after the final cursor
-    // state is emitted so supporting terminals can present the frame atomically.
-    let _ = writer.write_all(b"\x1b[?2026l");
-
-    // Some native IMEs track candidate-window placement from normal terminal
-    // cursor updates and may not observe cursor moves emitted inside synchronized
-    // output. Re-emit only the resolved final cursor anchor after the sync block;
-    // intermediate paint cursor positions remain hidden and the focused pane's
-    // requested cursor visibility is preserved.
-    write_ime_anchor_cursor_state(&mut writer, host_cursor);
-    let _ = writer.flush();
-}
-
-/// Writes all cells in the frame (full redraw).
-fn cell_width(cell: &CellData) -> usize {
-    cell.symbol.width()
-}
 
 #[derive(Clone, Copy)]
 struct HostCursorState {
@@ -544,209 +663,6 @@ fn write_ime_anchor_cursor_state(writer: &mut impl Write, cursor: HostCursorStat
     }
 }
 
-fn write_all_cells(writer: &mut impl Write, frame: &FrameData) {
-    let mut active_hyperlink = None;
-    for row in 0..frame.height {
-        let mut to_skip = 0usize;
-        for col in 0..frame.width {
-            if to_skip > 0 {
-                to_skip -= 1;
-                continue;
-            }
-
-            let idx = (row as usize) * (frame.width as usize) + (col as usize);
-            let cell = &frame.cells[idx];
-
-            if cell.skip {
-                continue;
-            }
-
-            // Move cursor to position (1-based).
-            let _ = write!(writer, "\x1b[{};{}H", row + 1, col + 1);
-
-            // Set style.
-            let sgr = build_sgr(
-                cell.fg,
-                cell.bg,
-                cell.modifier,
-                cell.underline_color,
-                cell.underline_style,
-                cell.overline,
-            );
-            let _ = writer.write_all(sgr.as_bytes());
-
-            write_hyperlink_if_changed(
-                writer,
-                &mut active_hyperlink,
-                cell_hyperlink_uri(frame, cell),
-            );
-
-            // Write the symbol.
-            let _ = writer.write_all(cell.symbol.as_bytes());
-            to_skip = cell_width(cell).saturating_sub(1);
-        }
-    }
-
-    close_hyperlink(writer, &mut active_hyperlink);
-
-    // Reset style at the end.
-    let _ = writer.write_all(b"\x1b[0m");
-}
-
-fn cell_hyperlink_uri<'a>(frame: &'a FrameData, cell: &CellData) -> Option<&'a str> {
-    let index = cell.hyperlink? as usize;
-    frame.hyperlinks.get(index).map(String::as_str)
-}
-
-fn sanitized_hyperlink_uri(uri: &str) -> Option<String> {
-    let sanitized: String = uri
-        .chars()
-        .filter(|ch| *ch != '\x1b' && *ch != '\x07' && !ch.is_control())
-        .collect();
-    (!sanitized.is_empty()).then_some(sanitized)
-}
-
-fn sanitized_frame_hyperlinks(frame: &FrameData) -> Vec<Option<String>> {
-    frame
-        .hyperlinks
-        .iter()
-        .map(|uri| sanitized_hyperlink_uri(uri))
-        .collect()
-}
-
-fn sanitized_cell_hyperlink_uri<'a>(
-    sanitized_hyperlinks: &'a [Option<String>],
-    cell: &CellData,
-) -> Option<&'a str> {
-    let index = cell.hyperlink? as usize;
-    sanitized_hyperlinks.get(index)?.as_deref()
-}
-
-fn write_hyperlink_if_changed(
-    writer: &mut impl Write,
-    active: &mut Option<String>,
-    requested: Option<&str>,
-) {
-    let requested = requested.and_then(sanitized_hyperlink_uri);
-    if active.as_deref() == requested.as_deref() {
-        return;
-    }
-
-    if active.is_some() {
-        let _ = writer.write_all(b"\x1b]8;;\x1b\\");
-    }
-    *active = requested;
-    if let Some(uri) = active.as_deref() {
-        let _ = write!(writer, "\x1b]8;;{uri}\x1b\\");
-    }
-}
-
-fn close_hyperlink(writer: &mut impl Write, active: &mut Option<String>) {
-    if active.take().is_some() {
-        let _ = writer.write_all(b"\x1b]8;;\x1b\\");
-    }
-}
-
-fn write_cell(
-    writer: &mut impl Write,
-    row: u16,
-    col: u16,
-    cell: &CellData,
-    last_sgr: &mut String,
-    active_hyperlink: &mut Option<String>,
-    frame: &FrameData,
-) {
-    if cell.skip {
-        return;
-    }
-
-    let _ = write!(writer, "\x1b[{};{}H", row + 1, col + 1);
-
-    let sgr = build_sgr(
-        cell.fg,
-        cell.bg,
-        cell.modifier,
-        cell.underline_color,
-        cell.underline_style,
-        cell.overline,
-    );
-    if sgr != *last_sgr {
-        let _ = writer.write_all(sgr.as_bytes());
-        *last_sgr = sgr;
-    }
-
-    write_hyperlink_if_changed(writer, active_hyperlink, cell_hyperlink_uri(frame, cell));
-    let _ = writer.write_all(cell.symbol.as_bytes());
-}
-
-/// Writes only the cells that changed between the previous and current frame.
-fn cells_visually_equal(
-    sanitized_hyperlinks: &[Option<String>],
-    cell: &CellData,
-    prev_sanitized_hyperlinks: &[Option<String>],
-    prev_cell: &CellData,
-) -> bool {
-    cell.symbol == prev_cell.symbol
-        && cell.fg == prev_cell.fg
-        && cell.bg == prev_cell.bg
-        && cell.modifier == prev_cell.modifier
-        && cell.underline_color == prev_cell.underline_color
-        && cell.underline_style == prev_cell.underline_style
-        && cell.overline == prev_cell.overline
-        && sanitized_cell_hyperlink_uri(sanitized_hyperlinks, cell)
-            == sanitized_cell_hyperlink_uri(prev_sanitized_hyperlinks, prev_cell)
-    // Skip flag is only for ratatui internal use, not visual.
-}
-
-fn write_changed_cells(writer: &mut impl Write, frame: &FrameData, prev: &FrameData) {
-    let mut last_sgr = String::new(); // Track last SGR to avoid redundant style changes.
-    let mut active_hyperlink = None;
-    let sanitized_hyperlinks = sanitized_frame_hyperlinks(frame);
-    let prev_sanitized_hyperlinks = sanitized_frame_hyperlinks(prev);
-
-    for row in 0..frame.height {
-        let mut invalidated = 0usize;
-        let mut to_skip = 0usize;
-
-        for col in 0..frame.width {
-            let idx = (row as usize) * (frame.width as usize) + (col as usize);
-            let cell = &frame.cells[idx];
-            let prev_cell = &prev.cells[idx];
-
-            if !cell.skip
-                && (!cells_visually_equal(
-                    &sanitized_hyperlinks,
-                    cell,
-                    &prev_sanitized_hyperlinks,
-                    prev_cell,
-                ) || invalidated > 0)
-                && to_skip == 0
-            {
-                write_cell(
-                    writer,
-                    row,
-                    col,
-                    cell,
-                    &mut last_sgr,
-                    &mut active_hyperlink,
-                    frame,
-                );
-            }
-
-            to_skip = cell_width(cell).saturating_sub(1);
-            let affected_width = cmp::max(cell_width(cell), cell_width(prev_cell));
-            invalidated = cmp::max(affected_width, invalidated).saturating_sub(1);
-        }
-    }
-
-    close_hyperlink(writer, &mut active_hyperlink);
-
-    // Reset style if we wrote anything.
-    if !last_sgr.is_empty() {
-        let _ = writer.write_all(b"\x1b[0m");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -760,7 +676,7 @@ mod tests {
 
     fn make_cell(symbol: &str, fg: u32, bg: u32, modifier: u16) -> CellData {
         CellData {
-            symbol: symbol.to_owned(),
+            symbol: symbol.into(),
             fg,
             bg,
             modifier,
@@ -773,15 +689,7 @@ mod tests {
     }
 
     fn make_frame(width: u16, height: u16, cells: Vec<CellData>) -> FrameData {
-        FrameData {
-            cells,
-            width,
-            height,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        }
+        FrameData::from_cells(cells, width, height)
     }
 
     fn linked_cell(symbol: &str, index: u32) -> CellData {
@@ -790,125 +698,13 @@ mod tests {
         cell
     }
 
-    #[test]
-    fn color_to_sgr_fg_named_colors() {
-        assert_eq!(color_to_sgr_fg(0x00_00_00_00), "39"); // Reset
-        assert_eq!(color_to_sgr_fg(0x00_00_00_01), "30"); // Black
-        assert_eq!(color_to_sgr_fg(0x00_00_00_02), "31"); // Red
-        assert_eq!(color_to_sgr_fg(0x00_00_00_10), "97"); // White
-    }
-
-    #[test]
-    fn color_to_sgr_fg_indexed() {
-        assert_eq!(color_to_sgr_fg(0x01_00_00_AB), "38;5;171");
-    }
-
-    #[test]
-    fn color_to_sgr_fg_rgb() {
-        assert_eq!(color_to_sgr_fg(0x02_FF_80_40), "38;2;255;128;64");
-    }
-
-    #[test]
-    fn color_to_sgr_bg_named_colors() {
-        assert_eq!(color_to_sgr_bg(0x00_00_00_00), "49"); // Reset
-        assert_eq!(color_to_sgr_bg(0x00_00_00_01), "40"); // Black
-        assert_eq!(color_to_sgr_bg(0x00_00_00_10), "107"); // White
-    }
-
-    #[test]
-    fn color_to_sgr_bg_rgb() {
-        assert_eq!(color_to_sgr_bg(0x02_FF_80_40), "48;2;255;128;64");
-    }
-
-    #[test]
-    fn modifier_to_sgr_parts_bold() {
-        let parts = modifier_to_sgr_parts(1, crate::protocol::UNDERLINE_NONE, false); // BOLD
-        assert!(parts.contains(&"1".to_owned()));
-    }
-
-    #[test]
-    fn modifier_to_sgr_parts_italic() {
-        let parts = modifier_to_sgr_parts(4, crate::protocol::UNDERLINE_NONE, false); // ITALIC
-        assert!(parts.contains(&"3".to_owned()));
-    }
-
-    #[test]
-    fn modifier_to_sgr_parts_empty() {
-        let parts = modifier_to_sgr_parts(0, crate::protocol::UNDERLINE_NONE, false);
-        assert!(parts.is_empty());
-    }
-
-    #[test]
-    fn build_sgr_produces_valid_sequence() {
-        let sgr = build_sgr(
-            0x00_00_00_02,
-            0x00_00_00_01,
-            1,
-            0,
-            crate::protocol::UNDERLINE_NONE,
-            false,
-        ); // fg=Red, bg=Black, bold
-        assert!(sgr.starts_with("\x1b["));
-        assert!(sgr.ends_with("m"));
-        assert!(sgr.contains("0")); // reset existing style first
-        assert!(sgr.contains("1")); // bold
-        assert!(sgr.contains("31")); // fg red
-        assert!(sgr.contains("40")); // bg black
-    }
-
-    #[test]
-    fn build_sgr_resets_previous_modifiers_when_cell_is_plain() {
-        assert_eq!(
-            build_sgr(
-                0x00_00_00_00,
-                0x00_00_00_00,
-                0,
-                0,
-                crate::protocol::UNDERLINE_NONE,
-                false,
-            ),
-            "\x1b[0;39;49m"
-        );
-    }
-
-    #[test]
-    fn build_sgr_emits_underline_shape_color_and_overline() {
-        assert_eq!(
-            build_sgr(
-                0,
-                0,
-                0,
-                0x02_11_22_33,
-                crate::protocol::UNDERLINE_CURLY,
-                true,
-            ),
-            "\x1b[0;4:3;53;39;49;58;2;17;34;51m"
-        );
-        assert_eq!(
-            build_sgr(0, 0, 0, 0, crate::protocol::UNDERLINE_DOTTED, false,),
-            "\x1b[0;4:4;39;49m"
-        );
-    }
-
-    #[test]
-    fn cells_equal_identical() {
-        let a = make_cell("A", 2, 1, 0);
-        let b = make_cell("A", 2, 1, 0);
-        assert!(cells_equal(&a, &b));
-    }
-
-    #[test]
-    fn cells_equal_different_symbol() {
-        let a = make_cell("A", 2, 1, 0);
-        let b = make_cell("B", 2, 1, 0);
-        assert!(!cells_equal(&a, &b));
-    }
-
-    #[test]
-    fn cells_equal_different_color() {
-        let a = make_cell("A", 2, 1, 0);
-        let b = make_cell("A", 3, 1, 0);
-        assert!(!cells_equal(&a, &b));
+    /// Encodes `frame` for a terminal that shows `prev`.
+    fn blit_frame_to(output: &mut Vec<u8>, frame: &FrameData, prev: Option<&FrameData>) {
+        let mut encoder = BlitEncoder::new();
+        if let Some(prev) = prev {
+            encoder.encode(Arc::new(prev.clone()), true);
+        }
+        output.extend(encoder.encode(Arc::new(frame.clone()), true).bytes);
     }
 
     #[test]
@@ -991,20 +787,14 @@ mod tests {
 
     #[test]
     fn blit_frame_repeats_final_cursor_state_after_synchronized_output() {
-        let frame = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0); 9],
-            width: 3,
-            height: 3,
-            cursor: Some(CursorState {
+        let frame = FrameData::from_cells(vec![make_cell("A", 0, 0, 0); 9], 3, 3).with_cursor(
+            CursorState {
                 x: 2,
                 y: 1,
                 visible: true,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            },
+        );
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &frame, None);
@@ -1022,20 +812,13 @@ mod tests {
 
     #[test]
     fn blit_frame_emits_cursor_shape_before_visibility_without_touching_ime_anchor() {
-        let frame = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0)],
-            width: 1,
-            height: 1,
-            cursor: Some(CursorState {
+        let frame =
+            FrameData::from_cells(vec![make_cell("A", 0, 0, 0)], 1, 1).with_cursor(CursorState {
                 x: 0,
                 y: 0,
                 visible: true,
                 shape: 6,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            });
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &frame, None);
@@ -1060,53 +843,25 @@ mod tests {
 
     #[test]
     fn blit_frame_repeats_explicit_hidden_cursor_anchor_after_synchronized_output() {
-        let visible = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0); 9],
-            width: 3,
-            height: 3,
-            cursor: Some(CursorState {
+        let visible = FrameData::from_cells(vec![make_cell("A", 0, 0, 0); 9], 3, 3).with_cursor(
+            CursorState {
                 x: 0,
                 y: 0,
                 visible: true,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
-        let hidden = FrameData {
-            cells: vec![make_cell("B", 0, 0, 0); 9],
-            width: 3,
-            height: 3,
-            cursor: Some(CursorState {
+            },
+        );
+        let hidden = FrameData::from_cells(vec![make_cell("B", 0, 0, 0); 9], 3, 3).with_cursor(
+            CursorState {
                 x: 2,
                 y: 1,
                 visible: false,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
-        let mut last_visible_cursor = None;
-        let mut last_cursor_shape = 0;
+            },
+        );
         let mut output = Vec::new();
 
-        blit_frame_to_with_cursor_memory(
-            &mut output,
-            &visible,
-            None,
-            &mut last_visible_cursor,
-            &mut last_cursor_shape,
-        );
-        output.clear();
-        blit_frame_to_with_cursor_memory(
-            &mut output,
-            &hidden,
-            Some(&visible),
-            &mut last_visible_cursor,
-            &mut last_cursor_shape,
-        );
+        blit_frame_to(&mut output, &hidden, Some(&visible));
 
         let output_str = String::from_utf8(output).unwrap();
         let sync_end = output_str
@@ -1239,20 +994,13 @@ mod tests {
 
     #[test]
     fn blit_frame_positions_cursor() {
-        let frame = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0)],
-            width: 1,
-            height: 1,
-            cursor: Some(CursorState {
+        let frame =
+            FrameData::from_cells(vec![make_cell("A", 0, 0, 0)], 1, 1).with_cursor(CursorState {
                 x: 0,
                 y: 0,
                 visible: true,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            });
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &frame, None);
@@ -1266,20 +1014,13 @@ mod tests {
 
     #[test]
     fn blit_frame_hides_cursor_when_invisible() {
-        let frame = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0)],
-            width: 1,
-            height: 1,
-            cursor: Some(CursorState {
+        let frame =
+            FrameData::from_cells(vec![make_cell("A", 0, 0, 0)], 1, 1).with_cursor(CursorState {
                 x: 0,
                 y: 0,
                 visible: false,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            });
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &frame, None);
@@ -1293,15 +1034,7 @@ mod tests {
 
     #[test]
     fn blit_frame_no_cursor_hides_cursor() {
-        let frame = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0)],
-            width: 1,
-            height: 1,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+        let frame = FrameData::from_cells(vec![make_cell("A", 0, 0, 0)], 1, 1);
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &frame, None);
@@ -1316,20 +1049,13 @@ mod tests {
     #[test]
     fn blit_frame_restores_cursor_visibility() {
         // First frame: cursor hidden.
-        let prev = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0)],
-            width: 1,
-            height: 1,
-            cursor: Some(CursorState {
+        let prev =
+            FrameData::from_cells(vec![make_cell("A", 0, 0, 0)], 1, 1).with_cursor(CursorState {
                 x: 0,
                 y: 0,
                 visible: false,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            });
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &prev, None);
@@ -1339,20 +1065,13 @@ mod tests {
         );
 
         // Second frame: cursor visible — should restore visibility.
-        let curr = FrameData {
-            cells: vec![make_cell("B", 0, 0, 0)],
-            width: 1,
-            height: 1,
-            cursor: Some(CursorState {
+        let curr =
+            FrameData::from_cells(vec![make_cell("B", 0, 0, 0)], 1, 1).with_cursor(CursorState {
                 x: 0,
                 y: 0,
                 visible: true,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            });
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &curr, Some(&prev));
@@ -1369,22 +1088,16 @@ mod tests {
 
     #[test]
     fn blit_frame_positions_cursor_before_showing_it() {
-        let prev = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0); 9],
-            width: 3,
-            height: 3,
-            cursor: Some(CursorState {
+        let prev = FrameData::from_cells(vec![make_cell("A", 0, 0, 0); 9], 3, 3).with_cursor(
+            CursorState {
                 x: 0,
                 y: 0,
                 visible: true,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            },
+        );
         let mut curr = prev.clone();
-        curr.cells[0] = make_cell("B", 0, 0, 0);
+        *curr.cell_mut(0, 0) = make_cell("B", 0, 0, 0);
         curr.cursor = Some(CursorState {
             x: 2,
             y: 2,
@@ -1410,48 +1123,18 @@ mod tests {
 
     #[test]
     fn blit_frame_parks_hidden_cursor_at_last_visible_position() {
-        let visible = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0); 9],
-            width: 3,
-            height: 3,
-            cursor: Some(CursorState {
+        let visible = FrameData::from_cells(vec![make_cell("A", 0, 0, 0); 9], 3, 3).with_cursor(
+            CursorState {
                 x: 1,
                 y: 1,
                 visible: true,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
-        let hidden = FrameData {
-            cells: vec![make_cell("B", 0, 0, 0); 9],
-            width: 3,
-            height: 3,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
-        let mut last_visible_cursor = None;
-        let mut last_cursor_shape = 0;
+            },
+        );
+        let hidden = FrameData::from_cells(vec![make_cell("B", 0, 0, 0); 9], 3, 3);
         let mut output = Vec::new();
 
-        blit_frame_to_with_cursor_memory(
-            &mut output,
-            &visible,
-            None,
-            &mut last_visible_cursor,
-            &mut last_cursor_shape,
-        );
-        output.clear();
-        blit_frame_to_with_cursor_memory(
-            &mut output,
-            &hidden,
-            Some(&visible),
-            &mut last_visible_cursor,
-            &mut last_cursor_shape,
-        );
+        blit_frame_to(&mut output, &hidden, Some(&visible));
 
         let output_str = String::from_utf8(output).unwrap();
         let park = output_str
@@ -1465,26 +1148,10 @@ mod tests {
 
     #[test]
     fn blit_frame_parks_hidden_cursor_at_bottom_right_without_history() {
-        let frame = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0); 6],
-            width: 3,
-            height: 2,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
-        let mut last_visible_cursor = None;
-        let mut last_cursor_shape = 0;
+        let frame = FrameData::from_cells(vec![make_cell("A", 0, 0, 0); 6], 3, 2);
         let mut output = Vec::new();
 
-        blit_frame_to_with_cursor_memory(
-            &mut output,
-            &frame,
-            None,
-            &mut last_visible_cursor,
-            &mut last_cursor_shape,
-        );
+        blit_frame_to(&mut output, &frame, None);
 
         let output_str = String::from_utf8(output).unwrap();
         assert!(
@@ -1495,29 +1162,14 @@ mod tests {
 
     #[test]
     fn blit_frame_hides_previous_visible_cursor_when_next_frame_has_none() {
-        let prev = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0)],
-            width: 1,
-            height: 1,
-            cursor: Some(CursorState {
+        let prev =
+            FrameData::from_cells(vec![make_cell("A", 0, 0, 0)], 1, 1).with_cursor(CursorState {
                 x: 0,
                 y: 0,
                 visible: true,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
-        let curr = FrameData {
-            cells: vec![make_cell("B", 0, 0, 0)],
-            width: 1,
-            height: 1,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            });
+        let curr = FrameData::from_cells(vec![make_cell("B", 0, 0, 0)], 1, 1);
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &curr, Some(&prev));
@@ -1530,103 +1182,398 @@ mod tests {
 
     #[test]
     fn full_redraw_skips_trailing_cells_covered_by_wide_graphemes() {
-        let frame = FrameData {
-            cells: vec![
+        let frame = FrameData::from_cells(
+            vec![
                 make_cell(WIDE_GRAPHEME, 0, 0, 0),
                 make_cell(" ", 0, 0, 0),
                 make_cell("Z", 0, 0, 0),
             ],
-            width: 3,
-            height: 1,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            3,
+            1,
+        );
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &frame, None);
         let output_str = String::from_utf8(output).unwrap();
 
-        assert!(output_str.contains("\x1b[1;1H"));
-        assert!(!output_str.contains("\x1b[1;2H"));
-        assert!(output_str.contains("\x1b[1;3H"));
+        assert!(
+            output_str.contains("\x1b[1H\u{1f4a1}\x1b[1;3HZ"),
+            "{output_str:?}"
+        );
     }
 
     #[test]
     fn diff_redraw_reveals_cells_hidden_by_previous_wide_graphemes() {
-        let prev = FrameData {
-            cells: vec![
+        let prev = FrameData::from_cells(
+            vec![
                 make_cell(WIDE_GRAPHEME, 0, 0, 0),
                 make_cell(" ", 0, 0, 0),
                 make_cell("Z", 0, 0, 0),
             ],
-            width: 3,
-            height: 1,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
-        let curr = FrameData {
-            cells: vec![
+            3,
+            1,
+        );
+        let curr = FrameData::from_cells(
+            vec![
                 make_cell("A", 0, 0, 0),
                 make_cell(" ", 0, 0, 0),
                 make_cell("Z", 0, 0, 0),
             ],
-            width: 3,
-            height: 1,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            3,
+            1,
+        );
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &curr, Some(&prev));
         let output_str = String::from_utf8(output).unwrap();
 
-        assert!(output_str.contains("\x1b[1;1H"));
         assert!(
-            output_str.contains("\x1b[1;2H"),
+            output_str.contains("\x1b[1HA \x1b["),
             "cells hidden by a previous wide grapheme must be redrawn when they become visible"
         );
     }
 
     #[test]
     fn diff_redraw_skips_new_trailing_cells_covered_by_wide_graphemes() {
-        let prev = FrameData {
-            cells: vec![
+        let prev = FrameData::from_cells(
+            vec![
                 make_cell("A", 0, 0, 0),
                 make_cell("B", 0, 0, 0),
                 make_cell("Z", 0, 0, 0),
             ],
-            width: 3,
-            height: 1,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
-        let curr = FrameData {
-            cells: vec![
+            3,
+            1,
+        );
+        let curr = FrameData::from_cells(
+            vec![
                 make_cell(WIDE_GRAPHEME, 0, 0, 0),
                 make_cell(" ", 0, 0, 0),
                 make_cell("Z", 0, 0, 0),
             ],
-            width: 3,
-            height: 1,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            3,
+            1,
+        );
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &curr, Some(&prev));
         let output_str = String::from_utf8(output).unwrap();
 
-        assert!(output_str.contains("\x1b[1;1H"));
-        assert!(!output_str.contains("\x1b[1;2H"));
+        assert!(
+            output_str.contains("\x1b[1H\u{1f4a1}\x1b["),
+            "{output_str:?}"
+        );
+    }
+
+    #[test]
+    fn contiguous_text_is_written_without_moves_or_repeated_styles() {
+        let text = |symbols: &str, color| -> Vec<CellData> {
+            symbols
+                .chars()
+                .map(|ch| make_cell(&ch.to_string(), color, 0, 0))
+                .collect()
+        };
+        let prev = make_frame(12, 1, vec![make_cell(" ", 0, 0, 0); 12]);
+        let mut cells = text("red", 2);
+        cells.extend(text(" words", 2));
+        cells.extend(text("   ", 0));
+        let curr = make_frame(12, 1, cells);
+
+        let mut output = Vec::new();
+        blit_frame_to(&mut output, &curr, Some(&prev));
+
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .contains("\x1b[1H\x1b[31mred words\x1b[m"));
+    }
+
+    #[test]
+    fn blank_tail_is_erased() {
+        let prev = make_frame(40, 1, vec![make_cell("x", 2, 3, 0); 40]);
+        let mut curr = make_frame(40, 1, vec![make_cell(" ", 0, 0, 0); 40]);
+        *curr.cell_mut(0, 0) = make_cell("x", 2, 3, 0);
+
+        let mut output = Vec::new();
+        blit_frame_to(&mut output, &curr, Some(&prev));
+
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .contains("\x1b[1;2H\x1b[K"));
+    }
+
+    /// Rows of dissimilar text, so moving them is cheaper than redrawing them.
+    fn log_frame(first_line: usize, width: u16, height: u16) -> FrameData {
+        let mut random = Random(1);
+        let lines: Vec<Vec<CellData>> = (0..first_line + usize::from(height))
+            .map(|_| {
+                (0..width)
+                    .map(|_| {
+                        let letter = b'a' + random.below(26) as u8;
+                        make_cell(&char::from(letter).to_string(), 0, 0, 0)
+                    })
+                    .collect()
+            })
+            .collect();
+        make_frame(width, height, lines[first_line..].concat())
+    }
+
+    #[test]
+    fn scrolled_rows_are_moved_by_the_terminal() {
+        let prev = log_frame(0, 80, 20);
+        let next = log_frame(1, 80, 20);
+
+        let mut output = Vec::new();
+        blit_frame_to(&mut output, &next, Some(&prev));
+        assert!(output.len() < 200, "{} bytes", output.len());
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .contains("\x1b[1H\x1b[1M"));
+
+        let mut output = Vec::new();
+        blit_frame_to(&mut output, &prev, Some(&next));
+        assert!(output.len() < 200, "{} bytes", output.len());
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .contains("\x1b[1H\x1b[1L"));
+    }
+
+    #[test]
+    fn a_scrollbar_beside_moved_rows_does_not_prevent_the_move() {
+        let with_scrollbar = |first_line| {
+            let mut frame = log_frame(first_line, 60, 20);
+            for row in &mut frame.rows[9..14] {
+                row.cells_mut()[59] = make_cell("▐", 0, 0, 0);
+            }
+            frame
+        };
+        let mut encoder = BlitEncoder::new();
+        encoder.encode(Arc::new(with_scrollbar(0)), true);
+        let encoded = encoder.encode(Arc::new(with_scrollbar(1)), true);
+        let text = String::from_utf8(encoded.bytes).expect("utf8");
+        assert!(text.contains("\x1b[1H\x1b[1M"), "{text:?}");
+        assert!(text.len() < 200, "{text:?}");
+    }
+
+    #[test]
+    fn rows_are_not_moved_while_scrolling_is_disallowed() {
+        let mut encoder = BlitEncoder::new();
+        encoder.encode(Arc::new(log_frame(0, 80, 20)), false);
+        let output = encoder.encode(Arc::new(log_frame(1, 80, 20)), false).bytes;
+        assert!(output.len() > 80 * 19);
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as usize % limit
+        }
+
+        fn pick<T: Clone>(&mut self, options: &[T]) -> T {
+            options[self.below(options.len())].clone()
+        }
+
+        fn cell(&mut self) -> CellData {
+            const SYMBOLS: [&str; 14] = [
+                " ",
+                " ",
+                " ",
+                "a",
+                "b",
+                "Z",
+                "~",
+                "é",
+                "─",
+                "漢",
+                "💡",
+                "👨‍👩‍👧",
+                "e\u{301}",
+                "ｱ",
+            ];
+            const COLORS: [u32; 6] = [0, 0, 0, 2, 0x01_00_00_AB, 0x02_10_20_30];
+            let modifier = if self.below(4) == 0 {
+                1 << self.below(9)
+            } else {
+                0
+            };
+            let mut cell = make_cell(self.pick(&SYMBOLS), 0, self.pick(&COLORS), modifier);
+            cell.fg = self.pick(&COLORS);
+            if self.below(8) == 0 {
+                cell.underline_style = self.below(6) as u8;
+                cell.underline_color = self.pick(&[0, 0x01_00_00_03, 0x02_01_02_03]);
+                cell.overline = self.below(2) == 0;
+            }
+            if self.below(10) == 0 {
+                cell.hyperlink = Some(self.below(2) as u32);
+            }
+            cell
+        }
+
+        /// Changes `frame` the way panes do: edits, cleared areas, and scrolls.
+        fn mutate(&mut self, frame: &mut FrameData) {
+            let (width, height) = (usize::from(frame.width), usize::from(frame.height));
+            let style = self.cell();
+            for _ in 0..self.below(4) {
+                let y = self.below(height);
+                let start = self.below(width);
+                let end = start + 1 + self.below(width - start);
+                let same_style = self.below(2) == 0;
+                let blank = self.below(3) == 0;
+                for cell in &mut frame.rows[y].cells_mut()[start..end] {
+                    *cell = self.cell();
+                    if same_style {
+                        let symbol = cell.symbol.clone();
+                        *cell = style.clone();
+                        cell.symbol = symbol;
+                    }
+                    if blank {
+                        *cell = make_cell(" ", 0, 0, 0);
+                    }
+                }
+            }
+            if self.below(3) == 0 {
+                let top = self.below(height - 1);
+                let bottom = top + 1 + self.below(height - top - 1);
+                let distance = 1 + self.below(bottom - top);
+                let region = &mut frame.rows[top..=bottom];
+                if self.below(2) == 0 {
+                    region.rotate_left(distance);
+                } else {
+                    region.rotate_right(distance);
+                }
+                let y = self.below(height);
+                for cell in frame.rows[y].cells_mut() {
+                    *cell = self.cell();
+                }
+            }
+            frame.hyperlinks = self.pick(&[
+                vec![
+                    "https://a.example".to_owned(),
+                    "https://b.example".to_owned(),
+                ],
+                vec![
+                    "https://b.example".to_owned(),
+                    "https://a.example".to_owned(),
+                ],
+            ]);
+            frame.cursor = (self.below(4) != 0).then(|| CursorState {
+                x: self.below(width) as u16,
+                y: self.below(height) as u16,
+                visible: self.below(2) == 0,
+                shape: self.below(7) as u8,
+            });
+        }
+    }
+
+    /// Draws `frame` the slow, obvious way: every glyph is positioned and styled
+    /// on its own.
+    fn draw_naively(frame: &FrameData) -> Vec<u8> {
+        let links = sanitized_hyperlinks(frame);
+        let mut widths = Vec::new();
+        let mut out = b"\x1b[2J".to_vec();
+        for (y, row) in frame.rows.iter().enumerate() {
+            layout_row(Some(row), row.len(), &mut widths);
+            for (x, cell) in row
+                .iter()
+                .enumerate()
+                .filter(|(x, _)| widths[*x] != COVERED)
+            {
+                let _ = write!(out, "\x1b[{};{}H\x1b[m", y + 1, x + 1);
+                Style::default().write_transition(Style::of(cell), &mut out);
+                let link = cell_link(&links, cell).unwrap_or_default();
+                let text = Glyph::of(cell, row.len() - x).text;
+                let _ = write!(out, "\x1b]8;;{link}\x1b\\{text}\x1b]8;;\x1b\\");
+            }
+        }
+        out
+    }
+
+    /// What a person sees in each column.
+    fn visible_columns(frame: &FrameData) -> Vec<Vec<String>> {
+        let links = sanitized_hyperlinks(frame);
+        let mut widths = Vec::new();
+        frame
+            .rows
+            .iter()
+            .map(|row| {
+                layout_row(Some(row), row.len(), &mut widths);
+                row.iter()
+                    .enumerate()
+                    .map(|(x, cell)| {
+                        if widths[x] == COVERED {
+                            return String::new();
+                        }
+                        let text = Glyph::of(cell, row.len() - x).text;
+                        describe(text, Style::of(cell), cell_link(&links, cell))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn describe(text: &str, style: Style, link: Option<&str>) -> String {
+        if text == " " && style.leaves_blanks_plain() {
+            return format!("blank {link:?}");
+        }
+        format!("{text} {style:?} {link:?}")
+    }
+
+    fn terminal_screen(
+        terminal: &crate::terminal::TerminalRuntime,
+        width: u16,
+        height: u16,
+    ) -> (Vec<Vec<String>>, Option<CursorState>) {
+        let area = ratatui::layout::Rect::new(0, 0, width, height);
+        let (buffer, cursor) =
+            crate::server::render_stream::render_terminal_virtual(terminal, area);
+        let details = terminal.take_drawn_details();
+        let shown = FrameData::from_ratatui_buffer_with_hyperlinks_and_decorations(
+            &buffer,
+            cursor,
+            &details.hyperlinks,
+            &details.decorations,
+        );
+        (visible_columns(&shown), shown.cursor)
+    }
+
+    #[tokio::test]
+    async fn random_frame_sequences_reproduce_every_frame_in_a_real_terminal() {
+        for seed in 1..=60u64 {
+            let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let (width, height) = (2 + random.below(40) as u16, 2 + random.below(12) as u16);
+            let terminal =
+                crate::terminal::TerminalRuntime::test_with_screen_bytes(width, height, b"old");
+            let mut encoder = BlitEncoder::new();
+            let cells = usize::from(width) * usize::from(height);
+            let mut frame = make_frame(width, height, vec![make_cell(" ", 0, 0, 0); cells]);
+            for step in 0..60 {
+                random.mutate(&mut frame);
+                let encoded = encoder.encode(Arc::new(frame.clone()), random.below(4) != 0);
+                terminal.test_process_pty_bytes(&encoded.bytes);
+
+                let reference = crate::terminal::TerminalRuntime::test_with_screen_bytes(
+                    width,
+                    height,
+                    &draw_naively(&frame),
+                );
+                let (screen, cursor) = terminal_screen(&terminal, width, height);
+                let (expected_screen, _) = terminal_screen(&reference, width, height);
+                for (y, (shown, expected)) in screen.iter().zip(&expected_screen).enumerate() {
+                    assert_eq!(
+                        shown,
+                        expected,
+                        "seed {seed} step {step} row {y}: {:?}",
+                        String::from_utf8_lossy(&encoded.bytes)
+                    );
+                }
+                if let Some(expected) = &frame.cursor {
+                    let cursor = cursor.expect("cursor");
+                    assert_eq!((cursor.x, cursor.y), (expected.x, expected.y));
+                    assert_eq!(cursor.visible, expected.visible);
+                }
+            }
+        }
     }
 }

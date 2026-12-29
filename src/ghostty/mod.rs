@@ -12,6 +12,7 @@ mod abi_tests;
 )]
 pub mod bindings;
 mod effects;
+mod kitty_pixels;
 mod memory;
 mod search;
 mod unicode;
@@ -37,7 +38,7 @@ use std::ops::RangeInclusive;
 use std::panic::catch_unwind;
 use std::ptr;
 use std::slice;
-use std::sync::{Once, OnceLock};
+use std::sync::{Arc, Once, OnceLock};
 
 pub use bindings as ffi;
 
@@ -184,10 +185,6 @@ pub const MODE_GRAPHEME_CLUSTER: u16 = 2027;
 const KITTY_IMAGE_STORAGE_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 const APC_MAX_BYTES: usize = 16 * 1024 * 1024;
 const APC_MAX_BYTES_KITTY: usize = 16 * 1024 * 1024;
-// Kitty image fingerprints are used as a display cache key, not a
-// cryptographic identity. Sampling keeps redraws cheap for multi-megabyte
-// images while still distinguishing normal screenshots/photos/diagrams.
-const KITTY_FINGERPRINT_SAMPLE_BYTES: usize = 4096;
 pub(crate) const KITTY_UNICODE_PLACEHOLDER: u32 = 0x10EEEE;
 
 static INSTALL_PNG_DECODER: Once = Once::new();
@@ -212,7 +209,7 @@ pub struct KittyImagePlacement {
     pub format: KittyImageFormat,
     pub data_len: usize,
     pub data_fingerprint: u64,
-    pub data: Vec<u8>,
+    pub data: Arc<Vec<u8>>,
     pub render: KittyPlacementRenderInfo,
 }
 
@@ -580,6 +577,7 @@ pub fn encode_focus(event: FocusEvent) -> Result<Vec<u8>, Error> {
 pub struct Terminal {
     raw: ffi::GhosttyTerminal,
     callbacks: *mut effects::CallbackState,
+    kitty_fingerprints: kitty_pixels::KittyFingerprints,
 }
 
 impl Terminal {
@@ -593,6 +591,7 @@ impl Terminal {
         let mut terminal = Self {
             raw,
             callbacks: Box::into_raw(Box::default()),
+            kitty_fingerprints: Default::default(),
         };
         // SAFETY: USERDATA takes the pointer itself, which lives until drop.
         unsafe {
@@ -660,11 +659,13 @@ impl Terminal {
         install_png_decoder_once();
         self.set_kitty_image_storage_limit(KITTY_IMAGE_STORAGE_LIMIT_BYTES)?;
         self.set_option(
-            ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
-            &false,
-        )?;
-        self.set_option(
             ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM,
+            &true,
+        )?;
+        // Files stay off: opening a FIFO that a program names blocks for good,
+        // and that would freeze every pane of the server.
+        self.set_option(
+            ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
             &false,
         )?;
         // SAFETY: this option takes the allowed directory, and null disables the medium.
@@ -1189,23 +1190,58 @@ impl Terminal {
         }
         let _guard = KittyPlacementIteratorGuard { raw: iterator };
 
+        let mut pixels = self.kitty_fingerprints.listing();
         let mut placements = Vec::new();
         while unsafe { ffi::ghostty_kitty_graphics_placement_next(iterator) } {
             if let Some(placement) =
-                self.kitty_image_placement(graphics, iterator, &mut needs_data)?
+                self.kitty_image_placement(graphics, iterator, &mut pixels, &mut needs_data)?
             {
                 placements.push(placement);
             }
         }
-        placements.extend(self.kitty_virtual_image_placements(graphics, &mut needs_data)?);
+        placements.extend(self.kitty_virtual_image_placements(
+            graphics,
+            &mut pixels,
+            &mut needs_data,
+        )?);
+        pixels.finish();
         placements.sort_by_key(|placement| placement.z);
         Ok(placements)
+    }
+
+    /// Returns `None` while the program is still sending the image.
+    fn kitty_image_pixels(
+        &self,
+        image: ffi::GhosttyKittyGraphicsImage,
+    ) -> Result<Option<&[u8]>, Error> {
+        let mut pixels = ffi::GhosttyString::default();
+        // SAFETY: the image is live and this value is documented as a GhosttyString.
+        let result = unsafe {
+            ffi::ghostty_kitty_graphics_image_get(
+                image,
+                ffi::GhosttyKittyGraphicsImageData_GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,
+                (&mut pixels as *mut ffi::GhosttyString).cast(),
+            )
+        };
+        if result == ffi::GhosttyResult_GHOSTTY_NO_VALUE {
+            return Ok(None);
+        }
+        result.into_result()?;
+        if pixels.ptr.is_null() {
+            return Ok(Some(&[]));
+        }
+        // SAFETY: the pixels stay valid until the terminal is written to, which
+        // needs it mutably.
+        Ok(Some(unsafe {
+            slice::from_raw_parts(pixels.ptr, pixels.len)
+        }))
     }
 
     fn kitty_image_placement<F>(
         &self,
         graphics: ffi::GhosttyKittyGraphics,
         iterator: ffi::GhosttyKittyGraphicsPlacementIterator,
+        pixels: &mut kitty_pixels::KittyPixels<'_>,
         needs_data: &mut F,
     ) -> Result<Option<KittyImagePlacement>, Error>
     where
@@ -1260,11 +1296,12 @@ impl Terminal {
             iterator,
             ffi::GhosttyKittyGraphicsPlacementData_GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID,
         )?;
-        let Some((data_ptr, data_len)) = kitty_image_data_ptr_len(image)? else {
+        let Some(data) = self.kitty_image_pixels(image)? else {
             return Ok(None);
         };
+        let data_len = data.len();
         let data_fingerprint =
-            kitty_image_fingerprint(data_ptr, data_len, image_width, image_height, format);
+            pixels.fingerprint(image, image_id, data, (image_width, image_height), format)?;
         let descriptor = KittyImageDescriptor {
             image_id,
             placement_id,
@@ -1275,9 +1312,9 @@ impl Terminal {
             data_fingerprint,
         };
         let data = if needs_data(descriptor) {
-            kitty_image_data_from_ptr(data_ptr, data_len)
+            pixels.copy(image_id, data)
         } else {
-            Vec::new()
+            Arc::default()
         };
         let x_offset = kitty_placement_u32(
             iterator,
@@ -1322,6 +1359,7 @@ impl Terminal {
     fn kitty_virtual_image_placements<F>(
         &self,
         graphics: ffi::GhosttyKittyGraphics,
+        pixels: &mut kitty_pixels::KittyPixels<'_>,
         needs_data: &mut F,
     ) -> Result<Vec<KittyImagePlacement>, Error>
     where
@@ -1400,11 +1438,12 @@ impl Terminal {
                 continue;
             };
             let placement_id = run.synthetic_placement_id();
-            let Some((data_ptr, data_len)) = kitty_image_data_ptr_len(image)? else {
+            let Some(data) = self.kitty_image_pixels(image)? else {
                 continue;
             };
+            let data_len = data.len();
             let data_fingerprint =
-                kitty_image_fingerprint(data_ptr, data_len, image_width, image_height, format);
+                pixels.fingerprint(image, image_id, data, (image_width, image_height), format)?;
             let descriptor = KittyImageDescriptor {
                 image_id,
                 placement_id,
@@ -1415,9 +1454,9 @@ impl Terminal {
                 data_fingerprint,
             };
             let data = if needs_data(descriptor) {
-                kitty_image_data_from_ptr(data_ptr, data_len)
+                pixels.copy(image_id, data)
             } else {
-                Vec::new()
+                Arc::default()
             };
             placements.push(KittyImagePlacement {
                 image_id,
@@ -1838,65 +1877,6 @@ fn kitty_image_compression(
 }
 
 /// `None` until the pixels have arrived.
-fn kitty_image_data_ptr_len(
-    image: ffi::GhosttyKittyGraphicsImage,
-) -> Result<Option<(*const u8, usize)>, Error> {
-    let mut pixels = ffi::GhosttyString::default();
-    let result = unsafe {
-        ffi::ghostty_kitty_graphics_image_get(
-            image,
-            ffi::GhosttyKittyGraphicsImageData_GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,
-            (&mut pixels as *mut ffi::GhosttyString).cast(),
-        )
-    };
-    if result == ffi::GhosttyResult_GHOSTTY_NO_VALUE {
-        return Ok(None);
-    }
-    result.into_result()?;
-    Ok(Some((pixels.ptr, pixels.len)))
-}
-
-fn kitty_image_data_from_ptr(ptr_out: *const u8, len: usize) -> Vec<u8> {
-    if ptr_out.is_null() || len == 0 {
-        return Vec::new();
-    }
-    unsafe { slice::from_raw_parts(ptr_out, len) }.to_vec()
-}
-
-fn kitty_image_fingerprint(
-    ptr_out: *const u8,
-    len: usize,
-    image_width: u32,
-    image_height: u32,
-    format: KittyImageFormat,
-) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    len.hash(&mut hasher);
-    image_width.hash(&mut hasher);
-    image_height.hash(&mut hasher);
-    format.hash(&mut hasher);
-    if ptr_out.is_null() || len == 0 {
-        return hasher.finish();
-    }
-
-    let data = unsafe { slice::from_raw_parts(ptr_out, len) };
-    hash_kitty_image_data_sample(&mut hasher, data);
-    hasher.finish()
-}
-
-fn hash_kitty_image_data_sample(hasher: &mut impl Hasher, data: &[u8]) {
-    let sample = KITTY_FINGERPRINT_SAMPLE_BYTES;
-    if data.len() <= sample * 3 {
-        data.hash(hasher);
-        return;
-    }
-
-    data[..sample].hash(hasher);
-    let middle_start = (data.len() / 2).saturating_sub(sample / 2);
-    data[middle_start..middle_start + sample].hash(hasher);
-    data[data.len() - sample..].hash(hasher);
-}
-
 fn grid_ref_hyperlink_uri(grid_ref: &ffi::GhosttyGridRef) -> Result<Option<String>, Error> {
     let mut required = 0usize;
     let result =
@@ -1933,6 +1913,10 @@ impl RenderState {
             ffi::ghostty_render_state_new(ptr::null(), &mut raw).into_result()?;
         }
         Ok(Self { raw })
+    }
+
+    fn raw(&mut self) -> ffi::GhosttyRenderState {
+        self.raw
     }
 
     pub fn update(&mut self, terminal: &Terminal) -> Result<(), Error> {
@@ -2777,32 +2761,6 @@ mod tests {
     }
 
     #[test]
-    fn kitty_image_fingerprint_samples_large_payloads() {
-        let mut data = vec![1u8; KITTY_FINGERPRINT_SAMPLE_BYTES * 4];
-        let original =
-            kitty_image_fingerprint(data.as_ptr(), data.len(), 100, 50, KittyImageFormat::Png);
-
-        data[KITTY_FINGERPRINT_SAMPLE_BYTES / 2] = 2;
-        let changed_prefix =
-            kitty_image_fingerprint(data.as_ptr(), data.len(), 100, 50, KittyImageFormat::Png);
-        assert_ne!(original, changed_prefix);
-
-        data[KITTY_FINGERPRINT_SAMPLE_BYTES / 2] = 1;
-        let middle = data.len() / 2;
-        data[middle] = 3;
-        let changed_middle =
-            kitty_image_fingerprint(data.as_ptr(), data.len(), 100, 50, KittyImageFormat::Png);
-        assert_ne!(original, changed_middle);
-
-        data[middle] = 1;
-        let last = data.len() - 1;
-        data[last] = 4;
-        let changed_suffix =
-            kitty_image_fingerprint(data.as_ptr(), data.len(), 100, 50, KittyImageFormat::Png);
-        assert_ne!(original, changed_suffix);
-    }
-
-    #[test]
     fn build_info_contract_matches_expected_vendored_features() {
         let _simd = build_info_bool(ffi::GhosttyBuildInfo_GHOSTTY_BUILD_INFO_SIMD);
         let _tmux_control_mode =
@@ -2834,7 +2792,7 @@ mod tests {
         assert_eq!(placements[0].image_width, 1);
         assert_eq!(placements[0].image_height, 1);
         assert_eq!(placements[0].format, KittyImageFormat::Rgba);
-        assert_eq!(placements[0].data, [255, 0, 0, 255]);
+        assert_eq!(*placements[0].data, [255, 0, 0, 255]);
         assert_eq!(placements[0].render.grid_cols, 10);
         assert_eq!(placements[0].render.grid_rows, 5);
     }
@@ -2855,7 +2813,7 @@ mod tests {
         assert_eq!(placements[0].image_width, 1);
         assert_eq!(placements[0].image_height, 1);
         assert_eq!(placements[0].format, KittyImageFormat::Rgba);
-        assert_eq!(placements[0].data, [255, 0, 0, 255]);
+        assert_eq!(*placements[0].data, [255, 0, 0, 255]);
         assert_eq!(placements[0].render.viewport_col, 2);
         assert_eq!(placements[0].render.viewport_row, 1);
         assert_eq!(placements[0].render.grid_cols, 2);

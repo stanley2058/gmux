@@ -4,8 +4,12 @@
 // listed here can use each other through `super`, but not the rest of the crate.
 #[path = "../../src/protocol"]
 pub mod protocol {
+    mod cell_symbol;
+    mod frame;
     mod wire;
 
+    pub use cell_symbol::CellSymbol;
+    pub use frame::*;
     pub use wire::*;
 }
 
@@ -327,9 +331,9 @@ pub fn read_server_message(stream: &mut UnixStream) -> Result<(u32, Vec<u8>), St
     Ok((variant, payload[consumed..].to_vec()))
 }
 
-pub fn decode_frame_payload(payload: &[u8]) -> std::io::Result<protocol::FrameData> {
+pub fn decode_frame_payload(payload: &[u8]) -> std::io::Result<protocol::FrameUpdate> {
     let invalid = |message: String| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
-    let (frame, consumed): (protocol::FrameData, usize) =
+    let (frame, consumed): (protocol::FrameUpdate, usize) =
         bincode::serde::decode_from_slice(payload, bincode::config::standard())
             .map_err(|err| invalid(err.to_string()))?;
     if consumed != payload.len() {

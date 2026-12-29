@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
-use super::{ffi, Error, GhosttyResultExt, Terminal};
+use super::{ffi, Error, GhosttyResultExt, RenderState, Terminal};
 
 /// Something a program asked for that isn't part of the screen contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +71,9 @@ pub(super) struct CallbackState {
     write_pty: Option<Box<WritePtyCallback>>,
     effect: Option<Box<EffectCallback>>,
     clipboard_write: Option<Box<ClipboardWriteCallback>>,
+    /// Set during a write that captures the frame a render hold keeps on screen.
+    held_frame: Option<ffi::GhosttyRenderState>,
+    captured_frame: bool,
 }
 
 impl CallbackState {
@@ -160,11 +163,17 @@ unsafe extern "C" fn progress_trampoline(
 }
 
 unsafe extern "C" fn render_hold_trampoline(
-    _terminal: ffi::GhosttyTerminal,
+    terminal: ffi::GhosttyTerminal,
     userdata: *mut c_void,
     held: bool,
 ) {
     if let Some(state) = unsafe { callback_state(userdata) } {
+        if let (true, Some(frame)) = (held, state.held_frame) {
+            // SAFETY: `write_capturing_hold` borrows the frame for the whole write,
+            // and the library allows this call from this callback.
+            let result = unsafe { ffi::ghostty_render_state_update(frame, terminal) };
+            state.captured_frame = result.into_result().is_ok();
+        }
         state.emit(TerminalEffect::RenderHold(held));
     }
 }
@@ -264,6 +273,27 @@ impl Terminal {
             self.set_callback(option, function)?;
         }
         Ok(())
+    }
+
+    /// Writes program output. If it begins a render hold, `frame` receives the
+    /// screen from just before the last one, and this returns true.
+    pub fn write_capturing_hold(&mut self, bytes: &[u8], frame: &mut RenderState) -> bool {
+        let trampoline: ffi::GhosttyTerminalRenderHoldFn = Some(render_hold_trampoline);
+        let registered = self.set_callback(
+            ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_RENDER_HOLD,
+            trampoline.map_or(std::ptr::null(), |f| f as *const c_void),
+        );
+        // SAFETY: as in `set_write_pty_callback`; callbacks cannot run in between.
+        unsafe {
+            (*self.callbacks).captured_frame = false;
+            (*self.callbacks).held_frame = registered.is_ok().then(|| frame.raw());
+        }
+        self.write(bytes);
+        // SAFETY: as above.
+        unsafe {
+            (*self.callbacks).held_frame = None;
+            (*self.callbacks).captured_frame
+        }
     }
 
     /// Pass text a program copies (OSC 52, OSC 5522 or OSC 1337 Copy) to

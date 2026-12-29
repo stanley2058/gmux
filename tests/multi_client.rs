@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde_json::Value;
-use support::protocol::FrameData;
+use support::protocol::FrameUpdate;
 use support::{
     app_config_dir, cleanup_test_base, count_log_occurrences, decode_frame_payload,
     register_runtime_dir, register_spawned_gmux_pid, server_log_path, unregister_spawned_gmux_pid,
@@ -610,7 +610,7 @@ fn wait_for_frame(stream: &mut UnixStream, timeout: Duration) -> bool {
 fn wait_for_frame_matching_with_snapshots(
     stream: &mut UnixStream,
     timeout: Duration,
-    predicate: impl Fn(&FrameData) -> bool,
+    predicate: impl Fn(&FrameUpdate) -> bool,
 ) -> io::Result<(bool, Vec<String>)> {
     let deadline = Instant::now() + timeout;
     let mut snapshots = VecDeque::with_capacity(5);
@@ -638,23 +638,22 @@ fn wait_for_frame_matching_with_snapshots(
     Ok((false, snapshots.into_iter().collect()))
 }
 
-fn frame_text(frame: &FrameData) -> String {
-    if frame.cells.is_empty() {
+fn frame_text(frame: &FrameUpdate) -> String {
+    if frame.rows.is_empty() {
         return String::new();
     }
 
-    let row_width = frame.width.max(1) as usize;
     let mut full_text = String::new();
 
-    for row in frame.cells.chunks(row_width) {
-        for cell in row {
+    for row in &frame.rows {
+        for cell in row.cells.iter() {
             let _ = (cell.fg, cell.bg, cell.modifier, cell.skip);
             full_text.push_str(&cell.symbol);
         }
         full_text.push('\n');
     }
 
-    let _ = (frame.height, frame.graphics.len());
+    let _ = (frame.height, frame.graphics.len(), frame.images_shown);
     if let Some(cursor) = frame.cursor.as_ref() {
         let _ = (cursor.x, cursor.y, cursor.visible, cursor.shape);
     }
@@ -662,7 +661,7 @@ fn frame_text(frame: &FrameData) -> String {
     full_text
 }
 
-fn frame_contains_text(frame: &FrameData, needle: &str) -> bool {
+fn frame_contains_text(frame: &FrameUpdate, needle: &str) -> bool {
     frame_text(frame).contains(needle)
 }
 

@@ -22,7 +22,6 @@ use std::future::pending;
 use std::io::Read as _;
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,6 +51,7 @@ use tracing::info;
 
 use crate::config::Config;
 use crate::events::AppEvent;
+use crate::render_signal::RenderSignal;
 
 pub use state::{AppState, Mode, ToastKind, ViewState};
 
@@ -256,9 +256,9 @@ pub struct App {
     pub(crate) suppressed_repeat_keys:
         HashSet<(crossterm::event::KeyCode, crossterm::event::KeyModifiers)>,
     pub render_notify: Arc<Notify>,
-    pub render_dirty: Arc<AtomicBool>,
+    pub render_dirty: Arc<RenderSignal>,
     pub(crate) full_redraw_pending: bool,
-    pub(crate) input_render_bypass_pending: bool,
+    pub(crate) input_render_bypass: Option<crate::layout::PaneId>,
     pub(crate) overlay_panes: HashMap<crate::layout::PaneId, OverlayPaneState>,
     pub(crate) local_terminal_notifications: bool,
     pub(crate) config_reloaded_from_disk: bool,
@@ -379,7 +379,7 @@ impl App {
         crate::kitty_graphics::set_enabled(config.experimental.kitty_graphics);
         let (event_tx, event_rx) = mpsc::channel::<AppEvent>(APP_EVENT_CHANNEL_CAPACITY);
         let render_notify = Arc::new(Notify::new());
-        let render_dirty = Arc::new(AtomicBool::new(false));
+        let render_dirty = Arc::<RenderSignal>::default();
 
         // Try to restore previous session
         let mut restored_terminals = std::collections::HashMap::new();
@@ -619,7 +619,7 @@ impl App {
             render_notify,
             render_dirty,
             full_redraw_pending: false,
-            input_render_bypass_pending: false,
+            input_render_bypass: None,
             overlay_panes: HashMap::new(),
             local_terminal_notifications: true,
             config_reloaded_from_disk: false,
@@ -816,7 +816,7 @@ impl App {
         let mut host_mouse_capture_active = self.state.mouse_capture;
 
         while !self.state.should_quit {
-            if self.render_dirty.load(Ordering::Acquire) {
+            if self.render_dirty.is_pending() {
                 needs_render = true;
             }
 
@@ -878,13 +878,8 @@ impl App {
             self.sync_animation_timer(now);
             self.sync_host_mouse_capture(&mut host_mouse_capture_active)?;
 
-            let input_bypass =
-                self.input_render_bypass_pending && self.render_dirty.load(Ordering::Acquire);
-            if needs_render && (self.can_render_now(now) || input_bypass) {
-                let pty_dirty = self.render_dirty.swap(false, Ordering::AcqRel);
-                if pty_dirty {
-                    self.clear_input_render_bypass_after_pty_dirty();
-                }
+            if needs_render && (self.can_render_now(now) || self.input_render_bypass_due()) {
+                let _ = self.take_render_request();
                 let _sync_output = SyncOutputGuard::begin()?;
                 let kitty_graphics_enabled = self.state.kitty_graphics_enabled;
                 if self.full_redraw_pending {
@@ -971,7 +966,7 @@ impl App {
                     self.input_rx = None;
                 }
                 LoopEvent::RenderRequested => {
-                    if self.render_dirty.load(Ordering::Acquire) {
+                    if self.render_dirty.is_pending() {
                         needs_render = true;
                     }
                 }
@@ -1309,9 +1304,10 @@ impl App {
                         continue;
                     }
 
+                    let mut visual_change = mouse.kind != crossterm::event::MouseEventKind::Moved;
                     let forwarded_terminal_id = if self.state.mouse_capture {
                         let forwarded_terminal_id = self.mouse_event_forwarded_terminal_id(mouse);
-                        self.handle_mouse_event_headless(mouse);
+                        visual_change = self.handle_mouse_for_view(mouse);
                         forwarded_terminal_id
                     } else {
                         self.state
@@ -1320,10 +1316,10 @@ impl App {
                             .flatten()
                     };
                     if let Some(terminal_id) = forwarded_terminal_id {
-                        self.arm_input_render_bypass();
+                        self.arm_input_render_bypass_for_terminal(&terminal_id);
                         result.record_forwarded_terminal(terminal_id);
                     } else {
-                        result.visual_change = true;
+                        result.visual_change |= visual_change;
                     }
                 }
                 crate::raw_input::RawInputEvent::Paste(text) => {
@@ -1345,13 +1341,20 @@ impl App {
                                     text
                                 },
                             ));
-                            if sent.is_ok() {
-                                self.arm_input_render_bypass();
-                                if let Some(terminal_id) = self.focused_terminal_id_string() {
-                                    result.record_forwarded_terminal(terminal_id);
-                                } else {
-                                    result.forwarded_to_pty = true;
+                            match sent {
+                                Ok(()) => {
+                                    if let Some(terminal_id) = self.focused_terminal_id_string() {
+                                        self.arm_input_render_bypass_for_terminal(&terminal_id);
+                                        result.record_forwarded_terminal(terminal_id);
+                                    } else {
+                                        result.forwarded_to_pty = true;
+                                    }
                                 }
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    self.show_refused_input_feedback();
+                                    result.visual_change = true;
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {}
                             }
                         }
                     }
@@ -1482,10 +1485,6 @@ impl App {
     /// Delegates to the same mouse handling logic used in the monolithic
     /// mode (hit-testing against the rendered UI), which works because
     /// the server's AppState maintains view geometry from virtual rendering.
-    fn handle_mouse_event_headless(&mut self, mouse: crossterm::event::MouseEvent) {
-        self.handle_mouse(mouse);
-    }
-
     fn focused_terminal_id_string(&self) -> Option<String> {
         let pane_id = self.state.session().and_then(|ws| ws.focused_pane_id())?;
         self.state
@@ -1514,7 +1513,7 @@ impl App {
         runtime
             .try_send_bytes(bytes::Bytes::from(translated))
             .ok()?;
-        self.arm_input_render_bypass();
+        self.arm_input_render_bypass(pane_id);
         Some(terminal_id)
     }
 
@@ -3601,7 +3600,7 @@ last_pane = "prefix+tab"
             .await;
 
         assert!(changed);
-        assert!(app.input_render_bypass_pending);
+        assert!(app.input_render_bypass.is_some());
         assert_eq!(pane_rx.try_recv().unwrap(), bytes::Bytes::from_static(b"a"));
         assert_eq!(pane_rx.try_recv().unwrap(), bytes::Bytes::from_static(b"b"));
         assert!(pane_rx.try_recv().is_err());
