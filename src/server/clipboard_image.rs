@@ -18,7 +18,8 @@ pub(crate) fn stage(
     use std::os::unix::fs::OpenOptionsExt;
 
     let extension = sanitize_extension(extension);
-    let dir = ensure_staging_dir()?;
+    let dir = staging_dir();
+    ensure_staging_dir(&dir)?;
     cleanup_stale(&dir);
 
     let unique = SystemTime::now()
@@ -80,20 +81,28 @@ fn staging_dir() -> PathBuf {
     std::env::temp_dir().join(format!("gmux-clipboard-images-{user_id}"))
 }
 
-fn ensure_staging_dir() -> io::Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
+/// The parent can be shared with other users, so what is there may not be ours.
+fn ensure_staging_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
-    let dir = staging_dir();
-    fs::create_dir_all(&dir)?;
-    let metadata = fs::metadata(&dir)?;
-    if !metadata.is_dir() {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(err) if err.kind() != io::ErrorKind::AlreadyExists => return Err(err),
+        _ => {}
+    }
+    let metadata = fs::symlink_metadata(dir)?;
+    // SAFETY: the call has no preconditions.
+    if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
         return Err(io::Error::other(format!(
-            "clipboard image staging path is not a directory: {}",
+            "clipboard image staging path is not a directory of this user: {}",
             dir.display()
         )));
     }
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-    Ok(dir)
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+}
+
+fn is_staged_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| name.starts_with("client-") && name.contains("-clipboard-"))
 }
 
 fn cleanup_stale(dir: &Path) {
@@ -101,6 +110,9 @@ fn cleanup_stale(dir: &Path) {
         return;
     };
     for entry in entries.flatten() {
+        if !is_staged_name(&entry.file_name()) {
+            continue;
+        }
         let path = entry.path();
         let Ok(metadata) = entry.metadata() else {
             continue;
@@ -124,5 +136,32 @@ mod tests {
         assert_eq!(sanitize_extension("jpeg"), "jpg");
         assert_eq!(sanitize_extension("webp"), "webp");
         assert_eq!(sanitize_extension("sh"), "png");
+    }
+
+    #[test]
+    fn staging_leaves_directories_and_files_of_others_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("gmux-staging-test-{}", std::process::id()));
+        let target = base.join("target");
+        let link = base.join("link");
+        fs::create_dir_all(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(ensure_staging_dir(&link).is_err());
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+
+        let old = SystemTime::now() - 2 * STAGED_CLIPBOARD_IMAGE_MAX_AGE;
+        let [unrelated, staged] =
+            ["notes.txt", "client-1-clipboard-5-0.png"].map(|name| target.join(name));
+        for path in [&unrelated, &staged] {
+            let file = fs::File::create(path).unwrap();
+            file.set_modified(old).unwrap();
+        }
+        cleanup_stale(&target);
+        assert!(unrelated.exists());
+        assert!(!staged.exists());
+        fs::remove_dir_all(&base).unwrap();
     }
 }
