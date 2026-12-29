@@ -1,0 +1,2 @@
+vendor/libghostty-vt-deps/** -text linguist-vendored
+vendor/libghostty-vt/** linguist-vendored

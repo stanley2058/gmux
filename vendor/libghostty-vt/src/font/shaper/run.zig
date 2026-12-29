@@ -44,21 +44,30 @@ pub const RunIterator = struct {
     opts: shape.RunOptions,
     i: usize = 0,
 
+    /// The end of the cells to shape. Trailing blank cells are skipped even
+    /// with a background color, since the renderer draws backgrounds itself.
+    max: usize,
+
+    pub fn init(
+        hooks: font.Shaper.RunIteratorHook,
+        opts: shape.RunOptions,
+    ) RunIterator {
+        const cells = opts.cells.items(.raw);
+        var max = cells.len;
+        // A spacer head is only ever in the last column and has nothing to
+        // shape, but isBlank keeps it because isEmpty counts it as content.
+        if (max > 0 and cells[max - 1].wide == .spacer_head) max -= 1;
+        while (max > 0 and cells[max - 1].isBlank()) max -= 1;
+        return .{ .hooks = hooks, .opts = opts, .max = max };
+    }
+
     pub fn next(self: *RunIterator, alloc: Allocator) !?TextRun {
         const slice = &self.opts.cells;
         const cells: []const terminal.page.Cell = slice.items(.raw);
         const graphemes: []const []const u21 = slice.items(.grapheme);
         const styles: []const terminal.Style = slice.items(.style);
 
-        // Trim the right side of a row that might be empty
-        const max: usize = max: {
-            for (0..cells.len) |i| {
-                const rev_i = cells.len - i - 1;
-                if (!cells[rev_i].isEmpty()) break :max rev_i + 1;
-            }
-
-            break :max 0;
-        };
+        const max = self.max;
 
         // Invisible cells don't have any glyphs rendered,
         // so we explicitly skip them in the shaping process.
@@ -166,6 +175,10 @@ pub const RunIterator = struct {
                 assert(cps.len > 0);
                 if (cps[0] == 0xFE0E) break :p .text;
                 if (cps[0] == 0xFE0F) break :p .emoji;
+
+                // A skin tone modifier implies emoji presentation for its
+                // base (UTS #51, section 2.4).
+                if (cps[0] >= 0x1F3FB and cps[0] <= 0x1F3FF) break :p .emoji;
                 break :p null;
             } else emoji: {
                 // If we're not a grapheme, our individual char could be
@@ -315,6 +328,9 @@ pub const RunIterator = struct {
     /// This is used to find a font that supports the entire grapheme.
     /// We look for fonts that support each individual codepoint and then
     /// find the common font amongst all candidates.
+    ///
+    /// Emoji presentation implied by a skin tone modifier is only a
+    /// preference: if no font supports it, we search again without one.
     fn indexForCell(
         self: *RunIterator,
         alloc: Allocator,
@@ -348,50 +364,52 @@ pub const RunIterator = struct {
         // we just return whatever index for the cell codepoint.
         if (!cell.hasGrapheme()) return primary;
 
-        // If this is a grapheme, we need to find a font that supports
-        // all of the codepoints in the grapheme.
-        var candidates: std.ArrayList(font.Collection.Index) = try .initCapacity(
-            alloc,
-            graphemes.len + 1,
-        );
-        defer candidates.deinit(alloc);
-        candidates.appendAssumeCapacity(primary);
+        // Try the primary font followed by the font selected for each
+        // additional codepoint until one supports the entire grapheme.
+        var search_presentation = presentation;
+        var search_primary = primary;
+        search: while (true) {
+            candidate: for (0..graphemes.len + 1) |i| {
+                const idx = if (i == 0) search_primary else idx: {
+                    const cp = graphemes[i - 1];
 
-        for (graphemes) |cp| {
-            // Ignore Emoji ZWJs
-            if (cp == 0xFE0E or cp == 0xFE0F or cp == 0x200D) continue;
+                    // Ignore Emoji ZWJs
+                    if (cp == 0xFE0E or cp == 0xFE0F or cp == 0x200D) continue :candidate;
 
-            // Find a font that supports this codepoint. If none support this
-            // then the whole grapheme can't be rendered so we return null.
-            //
-            // We explicitly do not require the additional grapheme components
-            // to support the base presentation, since it is common for emoji
-            // fonts to support the base emoji with emoji presentation but not
-            // certain ZWJ-combined characters like the male and female signs.
-            const idx = try self.opts.grid.getIndex(
+                    // We explicitly do not require the additional grapheme components
+                    // to support the base presentation, since it is common for emoji
+                    // fonts to support the base emoji with emoji presentation but not
+                    // certain ZWJ-combined characters like the male and female signs.
+                    break :idx try self.opts.grid.getIndex(
+                        alloc,
+                        cp,
+                        style,
+                        null,
+                    ) orelse return null;
+                };
+
+                if (!self.opts.grid.hasCodepoint(idx, primary_cp, search_presentation)) continue;
+                for (graphemes) |cp| {
+                    // Ignore Emoji ZWJs
+                    if (cp == 0xFE0E or cp == 0xFE0F or cp == 0x200D) continue;
+                    if (!self.opts.grid.hasCodepoint(idx, cp, null)) continue :candidate;
+                }
+                return idx;
+            }
+
+            // Retry a modifier's implied emoji presentation with no
+            // preference. This is a loop, not a second call, so that
+            // indexForCell stays inlined into next.
+            if (search_presentation != .emoji or graphemes[0] == 0xFE0F) return null;
+            search_presentation = null;
+            search_primary = try self.opts.grid.getIndex(
                 alloc,
-                cp,
+                primary_cp,
                 style,
                 null,
             ) orelse return null;
-            candidates.appendAssumeCapacity(idx);
+            continue :search;
         }
-
-        // We need to find a candidate that has ALL of our codepoints
-        for (candidates.items) |idx| {
-            if (!self.opts.grid.hasCodepoint(idx, primary_cp, presentation)) continue;
-            for (graphemes) |cp| {
-                // Ignore Emoji ZWJs
-                if (cp == 0xFE0E or cp == 0xFE0F or cp == 0x200D) continue;
-                if (!self.opts.grid.hasCodepoint(idx, cp, null)) break;
-            } else {
-                // If the while completed, then we have a candidate that
-                // supports all of our codepoints.
-                return idx;
-            }
-        }
-
-        return null;
     }
 };
 
@@ -406,4 +424,56 @@ fn comparableStyle(style: terminal.Style) terminal.Style {
     s.bg_color = .none;
 
     return s;
+}
+
+test "run iterator: row erased with background" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var t = try terminal.Terminal.init(io, alloc, .{ .cols = 5, .rows = 3 });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("\x1b[48;2;255;0;0m\x1b[2K");
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    // The hooks and grid are only used once there is something to shape.
+    const it: RunIterator = .init(undefined, .{
+        .grid = undefined,
+        .cells = state.row_data.get(0).cells.slice(),
+    });
+    try testing.expectEqual(0, it.max);
+}
+
+test "run iterator: row erased with background before a spacer head" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var t = try terminal.Terminal.init(io, alloc, .{ .cols = 5, .rows = 3 });
+    defer t.deinit(alloc);
+
+    // Erase the row with a background, then print a wide character in the
+    // last column so it wraps and leaves a spacer head behind.
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("\x1b[48;2;255;0;0m\x1b[2K\x1b[1;5H橋");
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    const cells = state.row_data.get(0).cells.slice();
+    try testing.expectEqual(.spacer_head, cells.items(.raw)[4].wide);
+
+    const it: RunIterator = .init(undefined, .{
+        .grid = undefined,
+        .cells = cells,
+    });
+    try testing.expectEqual(0, it.max);
 }

@@ -72,6 +72,19 @@ def rust_dependency_rows(metadata: dict) -> list[str]:
     return rows
 
 
+def libghostty_dependency_rows() -> list[str]:
+    manifest = json.loads(
+        read_text(REPO_ROOT / "vendor/libghostty-vt/deps/libghostty-vt-third-party.json")
+    )
+    return [
+        "| {name} | {version} | {license} | {url} |".format(
+            **{key: markdown_escape(entry[key]) for key in ("name", "version", "license", "url")}
+        )
+        for entry in manifest["third_party"]
+        if entry["use"] == "linked"
+    ]
+
+
 def build_notice(target: str | None) -> str:
     notice = read_text(REPO_ROOT / "NOTICE")
     libghostty_license = read_text(REPO_ROOT / "vendor/libghostty-vt/LICENSE")
@@ -101,6 +114,12 @@ def build_notice(target: str | None) -> str:
         "```text",
         libghostty_license,
         "```",
+        "",
+        "libghostty-vt links these packages:",
+        "",
+        "| Package | Version | License | Source |",
+        "| --- | --- | --- | --- |",
+        *libghostty_dependency_rows(),
         "",
         "## Rust Dependencies",
         "",
