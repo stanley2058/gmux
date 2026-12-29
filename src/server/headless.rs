@@ -2008,7 +2008,8 @@ impl HeadlessServer {
     fn handle_server_event(&mut self, ev: ServerEvent) -> bool {
         let admitted = match &ev {
             ServerEvent::ClientInput { client_id, .. }
-            | ServerEvent::ClientAttachScroll { client_id, .. } => {
+            | ServerEvent::ClientAttachScroll { client_id, .. }
+            | ServerEvent::ClientClipboardImage { client_id, .. } => {
                 self.admit_input_sender(*client_id)
             }
             _ => false,

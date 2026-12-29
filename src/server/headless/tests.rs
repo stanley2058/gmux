@@ -462,6 +462,62 @@ fn input_that_overtakes_its_connect_event_still_reaches_the_client() {
     assert!(server.clients[&1].debug_timing.is_some());
 }
 
+#[tokio::test]
+async fn an_image_that_overtakes_a_direct_attach_reaches_its_terminal() {
+    let mut server = test_headless_server();
+
+    let terminal_id = crate::terminal::TerminalId::alloc();
+    let (runtime, mut attached_rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+    server
+        .app
+        .terminal_runtimes
+        .insert(terminal_id.clone(), runtime);
+    server.app.state.terminals.insert(
+        terminal_id.clone(),
+        crate::terminal::TerminalState::new(terminal_id.clone(), "/tmp".into()),
+    );
+    show_terminal_in_a_session(&mut server, &terminal_id);
+    server.app.state.active_session = Some(0);
+    server.app.state.mode = crate::app::Mode::Terminal;
+    let (writer, _control_rx, _render_rx) = test_client_writer();
+    for event in [
+        ServerEvent::ClientConnected {
+            client_id: 1,
+            cols: 80,
+            rows: 24,
+            cell_width_px: 8,
+            cell_height_px: 16,
+            render_encoding: RenderEncoding::SemanticFrame,
+            keybindings: None,
+            direct_attach_requested: true,
+            options: Default::default(),
+            writer,
+        },
+        ServerEvent::ClientAttachTerminal {
+            client_id: 1,
+            terminal_id: terminal_id.to_string(),
+            takeover: false,
+        },
+    ] {
+        server.server_event_tx.try_send(event).unwrap();
+    }
+
+    server.handle_server_event(ServerEvent::ClientClipboardImage {
+        client_id: 1,
+        extension: "png".into(),
+        data: b"image".to_vec(),
+    });
+
+    assert!(server.server_event_rx.is_empty());
+    assert!(matches!(
+        server.clients[&1].mode,
+        ClientConnectionMode::TerminalAttach { .. }
+    ));
+    let pasted = attached_rx.try_recv().expect("pasted path");
+    assert!(String::from_utf8_lossy(&pasted).contains(".png"));
+    assert_eq!(server.foreground_client_id, None);
+}
+
 #[test]
 fn server_event_drain_yields_to_waiting_input_after_one_event() {
     let mut server = test_headless_server();
