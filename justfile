@@ -20,6 +20,7 @@ test-integration-serial:
     cargo test --locked --test live_handoff -- --format terse
     cargo test --locked --test multi_client -- --format terse
     cargo test --locked --test server_headless -- --format terse
+    cargo test --locked --test server_resilience -- --format terse
     cargo test --locked --test terminal_feature_matrix -- --format terse
 
 # Run tests
