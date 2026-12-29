@@ -25,12 +25,15 @@ Shell completions are installed for bash, zsh, and fish by default. Set `GMUX_IN
 
 Requirements:
 
-- Rust toolchain
+- Rust through `rustup`, which reads the version from `rust-toolchain.toml`
+- Zig, in the exact version named in `vendor/zig-version`. `just bootstrap-zig` downloads it into `vendor/` and checks its SHA-256
 - `just` for the local task recipes
+- Python 3 for the test recipes
 
 Build a release binary:
 
 ```bash
+just bootstrap-zig
 cargo build --release --locked
 ./target/release/gmux
 ```

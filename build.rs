@@ -27,12 +27,12 @@ fn env_bool(name: &str) -> Option<bool> {
     }
 }
 
-fn zig_command(manifest_dir: &std::path::Path) -> PathBuf {
+fn zig_command(manifest_dir: &std::path::Path, zig_version: &str) -> PathBuf {
     if let Ok(zig) = env::var("ZIG") {
         return PathBuf::from(zig);
     }
 
-    let vendored_zig = manifest_dir.join("vendor/zig-0.15.2/zig");
+    let vendored_zig = manifest_dir.join(format!("vendor/zig-{zig_version}/zig"));
     if vendored_zig.exists() {
         return vendored_zig;
     }
@@ -67,7 +67,7 @@ fn main() {
     println!("cargo:rerun-if-changed=vendor/libghostty-vt/pkg");
     println!("cargo:rerun-if-changed=vendor/libghostty-vt/src");
     println!("cargo:rerun-if-changed=vendor/libghostty-vt/VERSION");
-    println!("cargo:rerun-if-changed=vendor/zig-0.15.2/zig");
+    println!("cargo:rerun-if-changed=vendor/zig-version");
     println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_OPTIMIZE");
     println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_SIMD");
     println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_ZIG_SYSTEM_DIR");
@@ -79,6 +79,16 @@ fn main() {
         "cargo:rustc-env=GMUX_BUILD_COMMIT={}",
         build_commit(&manifest_dir)
     );
+    let zig_version = fs::read_to_string(manifest_dir.join("vendor/zig-version"))
+        .expect("failed to read vendor/zig-version")
+        .trim()
+        .to_string();
+    let zig = zig_command(&manifest_dir, &zig_version);
+    // Cargo reruns the build script every time when a watched path is missing.
+    if zig.exists() {
+        println!("cargo:rerun-if-changed={}", zig.display());
+    }
+
     let vendored_dir = manifest_dir.join("vendor/libghostty-vt");
     let optimize = env::var("LIBGHOSTTY_VT_OPTIMIZE").unwrap_or_else(|_| "ReleaseFast".into());
     let simd = env_bool("LIBGHOSTTY_VT_SIMD").unwrap_or(true);
@@ -93,7 +103,7 @@ fn main() {
     // each other's library.
     let prefix = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("libghostty-vt");
 
-    let mut command = Command::new(zig_command(&manifest_dir));
+    let mut command = Command::new(&zig);
     command
         .arg("build")
         .arg("-Demit-lib-vt")
@@ -111,10 +121,15 @@ fn main() {
     let status = command
         .current_dir(&vendored_dir)
         .status()
-        .expect("failed to execute zig build for vendored libghostty-vt");
+        .unwrap_or_else(|err| {
+            panic!(
+                "failed to run {}: {err}. Run `just bootstrap-zig` to install Zig {zig_version}",
+                zig.display()
+            )
+        });
     assert!(
         status.success(),
-        "zig build for vendored libghostty-vt failed: {status}"
+        "zig build for vendored libghostty-vt failed: {status} (it needs Zig {zig_version})"
     );
 
     let lib_dir = prefix.join("lib");

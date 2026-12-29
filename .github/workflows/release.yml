@@ -16,7 +16,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  ZIG_VERSION: 0.15.2
 
 jobs:
   prepare:
@@ -124,22 +123,18 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Read Zig version
+        id: zig
+        run: printf 'version=%s\n' "$(cat vendor/zig-version)" >> "$GITHUB_OUTPUT"
+
       - name: Cache Zig
-        id: zig-cache
         uses: actions/cache@v5
         with:
-          path: vendor/zig-${{ env.ZIG_VERSION }}
-          key: zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+          path: vendor/zig-${{ steps.zig.outputs.version }}
+          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vendor/zig-version', 'vendor/zig-checksums.txt') }}
 
       - name: Bootstrap Zig
-        run: |
-          set -euo pipefail
-          zig_path="vendor/zig-${ZIG_VERSION}/zig"
-          if [ -x "$zig_path" ] && [ "$("$zig_path" version)" = "$ZIG_VERSION" ]; then
-            printf 'zig %s restored from cache at %s\n' "$ZIG_VERSION" "$zig_path"
-            exit 0
-          fi
-          scripts/bootstrap_zig_0_15_2.sh
+        run: scripts/bootstrap_zig.sh
 
       - name: Cache Cargo
         uses: actions/cache@v5
