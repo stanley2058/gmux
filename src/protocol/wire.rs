@@ -357,7 +357,7 @@ impl FrameData {
                     underline_color: decorations.underline_color,
                     underline_style: normalize_underline_style(decorations.underline_style),
                     overline: decorations.overline,
-                    skip: cell.skip,
+                    skip: cell.diff_option == ratatui::buffer::CellDiffOption::Skip,
                     hyperlink,
                 });
             }
@@ -400,7 +400,9 @@ impl FrameData {
                 if normalize_underline_style(cell_data.underline_style) != UNDERLINE_NONE {
                     cell.modifier.insert(ratatui::style::Modifier::UNDERLINED);
                 }
-                cell.skip = cell_data.skip;
+                if cell_data.skip {
+                    cell.set_diff_option(ratatui::buffer::CellDiffOption::Skip);
+                }
             }
         }
 
