@@ -30,10 +30,12 @@ mod foreground;
 mod input;
 mod kitty_keyboard;
 mod osc;
+mod render_hold;
 mod shutdown;
 mod state;
 mod terminal;
 
+use self::render_hold::HoldWatch;
 pub(crate) use self::shutdown::wait_for_pane_shutdowns;
 use self::terminal::{GhosttyPaneTerminal, PaneTerminal};
 pub(crate) use self::terminal::{TerminalDirtyPatch, TerminalDirtyPatchOutcome};
@@ -83,6 +85,18 @@ fn pty_read_handler(
             rt.spawn(async move {
                 tokio::time::sleep(delay).await;
                 render.request();
+            });
+        }
+        if result.watch_render_hold {
+            let (render, terminal) = (render.clone(), terminal.clone());
+            rt.spawn(async move {
+                loop {
+                    match terminal.watch_render_hold() {
+                        HoldWatch::Wait(left) => tokio::time::sleep(left).await,
+                        HoldWatch::Expired => break render.request(),
+                        HoldWatch::Ended => break,
+                    }
+                }
             });
         }
         for content in result.clipboard_writes {
@@ -1557,6 +1571,45 @@ mod tests {
             argv: argv.map(|argv| argv.into_iter().map(str::to_string).collect()),
             cmdline: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_program_that_never_ends_its_frame_is_shown_after_a_timeout() {
+        let (tx, _rx) = mpsc::channel(4);
+        let terminal = crate::ghostty::Terminal::new(10, 2, 0).unwrap();
+        let terminal = Arc::new(PaneTerminal::new(
+            GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap(),
+        ));
+        let (events, _events_rx) = mpsc::channel(4);
+        let render = RenderRequester {
+            pane_id: PaneId::from_raw(1),
+            signal: Arc::default(),
+            notify: Arc::default(),
+        };
+        let mut read = pty_read_handler(
+            render.pane_id,
+            terminal.clone(),
+            Arc::default(),
+            tx,
+            events,
+            render.clone(),
+        );
+
+        terminal.collect_dirty_patch(10, 2);
+        read(b"\x1b[?2026hhalf");
+        assert!(!render.signal.is_pending());
+        tokio::time::timeout(std::time::Duration::from_secs(10), render.notify.notified())
+            .await
+            .expect("render request after the hold timed out");
+        assert!(render.signal.is_pending());
+        let TerminalDirtyPatchOutcome::Patch(patch) = terminal.collect_dirty_patch(10, 2) else {
+            panic!("the unfinished frame should be collected");
+        };
+        assert_eq!(patch.rows[0].1[0].symbol, "h");
+
+        render.signal.take();
+        read(b"more");
+        assert!(render.signal.is_pending());
     }
 
     #[test]
