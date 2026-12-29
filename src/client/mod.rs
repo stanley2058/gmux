@@ -50,8 +50,10 @@ static RECEIVED_KITTY_GRAPHICS_IDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::ne
 
 /// State tracking for the thin client.
 struct ClientState {
-    /// Stateful semantic-frame encoder used when the server sends FrameData.
+    /// Stateful semantic-frame encoder used when the server sends frame updates.
     blit_encoder: render_ansi::BlitEncoder,
+    /// Last semantic frame and its sequence number, the base for the next update.
+    frame: Option<(u64, Arc<crate::protocol::FrameData>)>,
     /// Whether host mouse capture is currently active.
     mouse_capture_active: bool,
     /// The terminal size we reported to the server in our last Hello/Resize.
@@ -784,6 +786,7 @@ async fn run_client_loop(
 ) -> Result<(), ClientError> {
     let mut state = ClientState {
         blit_encoder: render_ansi::BlitEncoder::new(),
+        frame: None,
         mouse_capture_active,
         reported_size: (cols, rows),
         kitty_graphics_enabled,
@@ -823,17 +826,7 @@ async fn run_client_loop(
     let server_read_tx = event_tx.clone();
     let read_stream = stream.try_clone().map_err(ClientError::ConnectionFailed)?;
     std::thread::spawn(move || {
-        let max_frame_size = if kitty_graphics_enabled {
-            MAX_GRAPHICS_FRAME_SIZE
-        } else {
-            MAX_FRAME_SIZE
-        };
-        server_reader_thread(
-            read_stream,
-            server_read_tx,
-            &server_read_quit,
-            max_frame_size,
-        );
+        server_reader_thread(read_stream, server_read_tx, &server_read_quit);
     });
 
     // Use the original stream for writing (blocking is fine since we write
@@ -963,9 +956,20 @@ async fn run_client_loop(
                 }
             }
             ClientLoopEvent::ServerMessage(msg) => match msg {
-                ServerMessage::Frame(frame_data) => {
-                    let frame_bytes = frame_data.cells.len();
-                    let server_timing = frame_data.debug_timing;
+                ServerMessage::Frame(update) => {
+                    let base = state.frame.as_ref().map(|(seq, frame)| (*seq, &**frame));
+                    let Ok(frame_data) = update.apply(base) else {
+                        warn!(
+                            seq = update.seq,
+                            "frame update does not match the current frame"
+                        );
+                        write_to_server(&mut write_stream, &ClientMessage::RequestFullFrame)
+                            .map_err(ClientError::ConnectionLost)?;
+                        continue;
+                    };
+                    let frame_data = Arc::new(frame_data);
+                    let frame_bytes = update.rows.iter().map(|row| row.cells.len()).sum();
+                    let server_timing = update.debug_timing;
                     let encode_started = Instant::now();
                     let encoded = state.blit_encoder.encode(&frame_data, false);
                     let encode_duration = encode_started.elapsed();
@@ -973,7 +977,7 @@ async fn run_client_loop(
                     let full = encoded.full;
                     let mut stdout = io::stdout();
                     let graphics = if state.kitty_graphics_enabled {
-                        frame_data.graphics.as_slice()
+                        update.graphics.as_slice()
                     } else {
                         &[]
                     };
@@ -996,7 +1000,8 @@ async fn run_client_loop(
                         let _ = state.debug_overlay.write(&mut stdout);
                         let _ = stdout.flush();
                     }
-                    state.blit_encoder.commit(frame_data, encoded);
+                    state.blit_encoder.commit(frame_data.clone(), encoded);
+                    state.frame = Some((update.seq, frame_data));
                 }
                 ServerMessage::Terminal(frame) => {
                     if state.kitty_graphics_enabled && contains_kitty_graphics_bytes(&frame.bytes) {
@@ -1101,7 +1106,6 @@ fn server_reader_thread(
     mut stream: UnixStream,
     event_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
     should_quit: &Arc<AtomicBool>,
-    max_frame_size: usize,
 ) {
     // Ensure the read stream is in blocking mode to avoid WouldBlock errors
     // from read_exact inside read_message. The stream should already be
@@ -1117,7 +1121,7 @@ fn server_reader_thread(
             break;
         }
 
-        match protocol::read_message(&mut stream, max_frame_size) {
+        match protocol::read_message(&mut stream, MAX_GRAPHICS_FRAME_SIZE) {
             Ok(msg) => {
                 if event_tx
                     .blocking_send(ClientLoopEvent::ServerMessage(msg))

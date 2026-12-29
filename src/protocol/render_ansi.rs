@@ -26,6 +26,7 @@
 
 use std::cmp;
 use std::io::Write;
+use std::sync::Arc;
 
 use unicode_width::UnicodeWidthStr;
 
@@ -44,7 +45,7 @@ pub(crate) struct EncodedBlit {
 /// Stateful encoder that diffs semantic frames into terminal ANSI bytes.
 #[derive(Default)]
 pub(crate) struct BlitEncoder {
-    last_frame: Option<FrameData>,
+    last_frame: Option<Arc<FrameData>>,
     last_visible_cursor: Option<(u16, u16)>,
     last_cursor_shape: u8,
 }
@@ -58,7 +59,7 @@ impl BlitEncoder {
         let prev = if force_full {
             None
         } else {
-            self.last_frame.as_ref()
+            self.last_frame.as_deref()
         };
         let full = force_full
             || prev.is_none()
@@ -96,18 +97,14 @@ impl BlitEncoder {
         }
     }
 
-    pub(crate) fn commit(&mut self, frame: FrameData, encoded: EncodedBlit) {
+    pub(crate) fn commit(&mut self, frame: Arc<FrameData>, encoded: EncodedBlit) {
         self.last_visible_cursor = encoded.next_last_visible_cursor;
         self.last_cursor_shape = encoded.next_last_cursor_shape;
         self.last_frame = Some(frame);
     }
 
-    pub(crate) fn is_current(&self, frame: &FrameData) -> bool {
+    pub(crate) fn is_current(&self, frame: &Arc<FrameData>) -> bool {
         self.last_frame.as_ref() == Some(frame)
-    }
-
-    pub(crate) fn last_frame(&self) -> Option<&FrameData> {
-        self.last_frame.as_ref()
     }
 }
 
@@ -124,17 +121,17 @@ fn compute_prof_blit_stats(
     full: bool,
 ) -> ProfBlitStats {
     let Some(prev) = prev.filter(|_| !full) else {
-        let changed_cells = frame.cells.iter().filter(|cell| !cell.skip).count() as u64;
+        let changed_cells = frame.cells().filter(|cell| !cell.skip).count() as u64;
         return ProfBlitStats {
-            scanned_cells: frame.cells.len() as u64,
+            scanned_cells: frame.cells().count() as u64,
             changed_cells,
             changed_runs: changed_cells,
         };
     };
     if prev.width != frame.width || prev.height != frame.height {
-        let changed_cells = frame.cells.iter().filter(|cell| !cell.skip).count() as u64;
+        let changed_cells = frame.cells().filter(|cell| !cell.skip).count() as u64;
         return ProfBlitStats {
-            scanned_cells: frame.cells.len() as u64,
+            scanned_cells: frame.cells().count() as u64,
             changed_cells,
             changed_runs: changed_cells,
         };
@@ -143,7 +140,7 @@ fn compute_prof_blit_stats(
     let sanitized_hyperlinks = sanitized_frame_hyperlinks(frame);
     let prev_sanitized_hyperlinks = sanitized_frame_hyperlinks(prev);
     let mut stats = ProfBlitStats {
-        scanned_cells: frame.cells.len() as u64,
+        scanned_cells: frame.cells().count() as u64,
         changed_cells: 0,
         changed_runs: 0,
     };
@@ -152,9 +149,8 @@ fn compute_prof_blit_stats(
         let mut invalidated = 0usize;
         let mut to_skip = 0usize;
         for col in 0..frame.width {
-            let idx = (row as usize) * (frame.width as usize) + (col as usize);
-            let cell = &frame.cells[idx];
-            let prev_cell = &prev.cells[idx];
+            let cell = frame.cell(col, row);
+            let prev_cell = prev.cell(col, row);
             let changed = !cell.skip
                 && (!cells_visually_equal(
                     &sanitized_hyperlinks,
@@ -554,8 +550,7 @@ fn write_all_cells(writer: &mut impl Write, frame: &FrameData) {
                 continue;
             }
 
-            let idx = (row as usize) * (frame.width as usize) + (col as usize);
-            let cell = &frame.cells[idx];
+            let cell = frame.cell(col, row);
 
             if cell.skip {
                 continue;
@@ -709,9 +704,8 @@ fn write_changed_cells(writer: &mut impl Write, frame: &FrameData, prev: &FrameD
         let mut to_skip = 0usize;
 
         for col in 0..frame.width {
-            let idx = (row as usize) * (frame.width as usize) + (col as usize);
-            let cell = &frame.cells[idx];
-            let prev_cell = &prev.cells[idx];
+            let cell = frame.cell(col, row);
+            let prev_cell = prev.cell(col, row);
 
             if !cell.skip
                 && (!cells_visually_equal(
@@ -760,7 +754,7 @@ mod tests {
 
     fn make_cell(symbol: &str, fg: u32, bg: u32, modifier: u16) -> CellData {
         CellData {
-            symbol: symbol.to_owned(),
+            symbol: symbol.into(),
             fg,
             bg,
             modifier,
@@ -773,15 +767,7 @@ mod tests {
     }
 
     fn make_frame(width: u16, height: u16, cells: Vec<CellData>) -> FrameData {
-        FrameData {
-            cells,
-            width,
-            height,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        }
+        FrameData::from_cells(cells, width, height)
     }
 
     fn linked_cell(symbol: &str, index: u32) -> CellData {
@@ -991,20 +977,14 @@ mod tests {
 
     #[test]
     fn blit_frame_repeats_final_cursor_state_after_synchronized_output() {
-        let frame = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0); 9],
-            width: 3,
-            height: 3,
-            cursor: Some(CursorState {
+        let frame = FrameData::from_cells(vec![make_cell("A", 0, 0, 0); 9], 3, 3).with_cursor(
+            CursorState {
                 x: 2,
                 y: 1,
                 visible: true,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            },
+        );
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &frame, None);
@@ -1022,20 +1002,13 @@ mod tests {
 
     #[test]
     fn blit_frame_emits_cursor_shape_before_visibility_without_touching_ime_anchor() {
-        let frame = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0)],
-            width: 1,
-            height: 1,
-            cursor: Some(CursorState {
+        let frame =
+            FrameData::from_cells(vec![make_cell("A", 0, 0, 0)], 1, 1).with_cursor(CursorState {
                 x: 0,
                 y: 0,
                 visible: true,
                 shape: 6,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            });
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &frame, None);
@@ -1060,34 +1033,22 @@ mod tests {
 
     #[test]
     fn blit_frame_repeats_explicit_hidden_cursor_anchor_after_synchronized_output() {
-        let visible = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0); 9],
-            width: 3,
-            height: 3,
-            cursor: Some(CursorState {
+        let visible = FrameData::from_cells(vec![make_cell("A", 0, 0, 0); 9], 3, 3).with_cursor(
+            CursorState {
                 x: 0,
                 y: 0,
                 visible: true,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
-        let hidden = FrameData {
-            cells: vec![make_cell("B", 0, 0, 0); 9],
-            width: 3,
-            height: 3,
-            cursor: Some(CursorState {
+            },
+        );
+        let hidden = FrameData::from_cells(vec![make_cell("B", 0, 0, 0); 9], 3, 3).with_cursor(
+            CursorState {
                 x: 2,
                 y: 1,
                 visible: false,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            },
+        );
         let mut last_visible_cursor = None;
         let mut last_cursor_shape = 0;
         let mut output = Vec::new();
@@ -1239,20 +1200,13 @@ mod tests {
 
     #[test]
     fn blit_frame_positions_cursor() {
-        let frame = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0)],
-            width: 1,
-            height: 1,
-            cursor: Some(CursorState {
+        let frame =
+            FrameData::from_cells(vec![make_cell("A", 0, 0, 0)], 1, 1).with_cursor(CursorState {
                 x: 0,
                 y: 0,
                 visible: true,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            });
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &frame, None);
@@ -1266,20 +1220,13 @@ mod tests {
 
     #[test]
     fn blit_frame_hides_cursor_when_invisible() {
-        let frame = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0)],
-            width: 1,
-            height: 1,
-            cursor: Some(CursorState {
+        let frame =
+            FrameData::from_cells(vec![make_cell("A", 0, 0, 0)], 1, 1).with_cursor(CursorState {
                 x: 0,
                 y: 0,
                 visible: false,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            });
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &frame, None);
@@ -1293,15 +1240,7 @@ mod tests {
 
     #[test]
     fn blit_frame_no_cursor_hides_cursor() {
-        let frame = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0)],
-            width: 1,
-            height: 1,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+        let frame = FrameData::from_cells(vec![make_cell("A", 0, 0, 0)], 1, 1);
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &frame, None);
@@ -1316,20 +1255,13 @@ mod tests {
     #[test]
     fn blit_frame_restores_cursor_visibility() {
         // First frame: cursor hidden.
-        let prev = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0)],
-            width: 1,
-            height: 1,
-            cursor: Some(CursorState {
+        let prev =
+            FrameData::from_cells(vec![make_cell("A", 0, 0, 0)], 1, 1).with_cursor(CursorState {
                 x: 0,
                 y: 0,
                 visible: false,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            });
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &prev, None);
@@ -1339,20 +1271,13 @@ mod tests {
         );
 
         // Second frame: cursor visible — should restore visibility.
-        let curr = FrameData {
-            cells: vec![make_cell("B", 0, 0, 0)],
-            width: 1,
-            height: 1,
-            cursor: Some(CursorState {
+        let curr =
+            FrameData::from_cells(vec![make_cell("B", 0, 0, 0)], 1, 1).with_cursor(CursorState {
                 x: 0,
                 y: 0,
                 visible: true,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            });
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &curr, Some(&prev));
@@ -1369,22 +1294,16 @@ mod tests {
 
     #[test]
     fn blit_frame_positions_cursor_before_showing_it() {
-        let prev = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0); 9],
-            width: 3,
-            height: 3,
-            cursor: Some(CursorState {
+        let prev = FrameData::from_cells(vec![make_cell("A", 0, 0, 0); 9], 3, 3).with_cursor(
+            CursorState {
                 x: 0,
                 y: 0,
                 visible: true,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            },
+        );
         let mut curr = prev.clone();
-        curr.cells[0] = make_cell("B", 0, 0, 0);
+        *curr.cell_mut(0, 0) = make_cell("B", 0, 0, 0);
         curr.cursor = Some(CursorState {
             x: 2,
             y: 2,
@@ -1410,29 +1329,15 @@ mod tests {
 
     #[test]
     fn blit_frame_parks_hidden_cursor_at_last_visible_position() {
-        let visible = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0); 9],
-            width: 3,
-            height: 3,
-            cursor: Some(CursorState {
+        let visible = FrameData::from_cells(vec![make_cell("A", 0, 0, 0); 9], 3, 3).with_cursor(
+            CursorState {
                 x: 1,
                 y: 1,
                 visible: true,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
-        let hidden = FrameData {
-            cells: vec![make_cell("B", 0, 0, 0); 9],
-            width: 3,
-            height: 3,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            },
+        );
+        let hidden = FrameData::from_cells(vec![make_cell("B", 0, 0, 0); 9], 3, 3);
         let mut last_visible_cursor = None;
         let mut last_cursor_shape = 0;
         let mut output = Vec::new();
@@ -1465,15 +1370,7 @@ mod tests {
 
     #[test]
     fn blit_frame_parks_hidden_cursor_at_bottom_right_without_history() {
-        let frame = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0); 6],
-            width: 3,
-            height: 2,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+        let frame = FrameData::from_cells(vec![make_cell("A", 0, 0, 0); 6], 3, 2);
         let mut last_visible_cursor = None;
         let mut last_cursor_shape = 0;
         let mut output = Vec::new();
@@ -1495,29 +1392,14 @@ mod tests {
 
     #[test]
     fn blit_frame_hides_previous_visible_cursor_when_next_frame_has_none() {
-        let prev = FrameData {
-            cells: vec![make_cell("A", 0, 0, 0)],
-            width: 1,
-            height: 1,
-            cursor: Some(CursorState {
+        let prev =
+            FrameData::from_cells(vec![make_cell("A", 0, 0, 0)], 1, 1).with_cursor(CursorState {
                 x: 0,
                 y: 0,
                 visible: true,
                 shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
-        let curr = FrameData {
-            cells: vec![make_cell("B", 0, 0, 0)],
-            width: 1,
-            height: 1,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            });
+        let curr = FrameData::from_cells(vec![make_cell("B", 0, 0, 0)], 1, 1);
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &curr, Some(&prev));
@@ -1530,19 +1412,15 @@ mod tests {
 
     #[test]
     fn full_redraw_skips_trailing_cells_covered_by_wide_graphemes() {
-        let frame = FrameData {
-            cells: vec![
+        let frame = FrameData::from_cells(
+            vec![
                 make_cell(WIDE_GRAPHEME, 0, 0, 0),
                 make_cell(" ", 0, 0, 0),
                 make_cell("Z", 0, 0, 0),
             ],
-            width: 3,
-            height: 1,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            3,
+            1,
+        );
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &frame, None);
@@ -1555,32 +1433,24 @@ mod tests {
 
     #[test]
     fn diff_redraw_reveals_cells_hidden_by_previous_wide_graphemes() {
-        let prev = FrameData {
-            cells: vec![
+        let prev = FrameData::from_cells(
+            vec![
                 make_cell(WIDE_GRAPHEME, 0, 0, 0),
                 make_cell(" ", 0, 0, 0),
                 make_cell("Z", 0, 0, 0),
             ],
-            width: 3,
-            height: 1,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
-        let curr = FrameData {
-            cells: vec![
+            3,
+            1,
+        );
+        let curr = FrameData::from_cells(
+            vec![
                 make_cell("A", 0, 0, 0),
                 make_cell(" ", 0, 0, 0),
                 make_cell("Z", 0, 0, 0),
             ],
-            width: 3,
-            height: 1,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            3,
+            1,
+        );
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &curr, Some(&prev));
@@ -1595,32 +1465,24 @@ mod tests {
 
     #[test]
     fn diff_redraw_skips_new_trailing_cells_covered_by_wide_graphemes() {
-        let prev = FrameData {
-            cells: vec![
+        let prev = FrameData::from_cells(
+            vec![
                 make_cell("A", 0, 0, 0),
                 make_cell("B", 0, 0, 0),
                 make_cell("Z", 0, 0, 0),
             ],
-            width: 3,
-            height: 1,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
-        let curr = FrameData {
-            cells: vec![
+            3,
+            1,
+        );
+        let curr = FrameData::from_cells(
+            vec![
                 make_cell(WIDE_GRAPHEME, 0, 0, 0),
                 make_cell(" ", 0, 0, 0),
                 make_cell("Z", 0, 0, 0),
             ],
-            width: 3,
-            height: 1,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
+            3,
+            1,
+        );
 
         let mut output = Vec::new();
         blit_frame_to(&mut output, &curr, Some(&prev));

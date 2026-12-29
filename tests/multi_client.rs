@@ -593,10 +593,19 @@ fn send_client_detach(stream: &mut UnixStream) {
 
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
-struct FrameWire {
+struct FrameRowWire {
+    y: u16,
     cells: Vec<CellWire>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+struct FrameWire {
+    seq: u64,
+    base_seq: Option<u64>,
     width: u16,
     height: u16,
+    rows: Vec<FrameRowWire>,
     cursor: Option<CursorWire>,
     hyperlinks: Vec<String>,
     graphics: Vec<u8>,
@@ -742,15 +751,14 @@ fn wait_for_frame_matching_with_snapshots(
 }
 
 fn frame_text(frame: &FrameWire) -> String {
-    if frame.cells.is_empty() {
+    if frame.rows.is_empty() {
         return String::new();
     }
 
-    let row_width = frame.width.max(1) as usize;
     let mut full_text = String::new();
 
-    for row in frame.cells.chunks(row_width) {
-        for cell in row {
+    for row in &frame.rows {
+        for cell in &row.cells {
             let _ = (cell.fg, cell.bg, cell.modifier, cell.skip);
             full_text.push_str(&cell.symbol);
         }

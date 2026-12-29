@@ -180,10 +180,19 @@ fn ping_socket(socket_path: &PathBuf) -> String {
 
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
-struct FrameWire {
+struct FrameRowWire {
+    y: u16,
     cells: Vec<CellWire>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+struct FrameWire {
+    seq: u64,
+    base_seq: Option<u64>,
     width: u16,
     height: u16,
+    rows: Vec<FrameRowWire>,
     cursor: Option<CursorWire>,
     hyperlinks: Vec<String>,
     graphics: Vec<u8>,
@@ -262,14 +271,13 @@ fn read_next_frame_payload(stream: &mut UnixStream, timeout: Duration) -> Result
 }
 
 fn frame_contains_text(frame: &FrameWire, needle: &str) -> bool {
-    if frame.cells.is_empty() {
+    if frame.rows.is_empty() {
         return false;
     }
 
-    let width = frame.width.max(1) as usize;
     let mut text = String::new();
-    for row in frame.cells.chunks(width) {
-        for cell in row {
+    for row in &frame.rows {
+        for cell in &row.cells {
             let _ = (
                 cell.fg,
                 cell.bg,
@@ -573,7 +581,7 @@ fn held_key_live_input_latency_benchmark() {
                         prepare_us.push(value);
                     }
                 }
-                checksum ^= frame.cells.len();
+                checksum ^= frame.rows.len();
             }
             Ok(_) => {}
             Err(_) if stop.load(Ordering::Acquire) => break,

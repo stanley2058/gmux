@@ -6,8 +6,8 @@
 
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -18,6 +18,7 @@ use crate::protocol::{
     ClientMessage, RenderEncoding, ServerMessage, MAX_CLIPBOARD_IMAGE_PAYLOAD, MAX_FRAME_SIZE,
     MAX_GRAPHICS_FRAME_SIZE, PROTOCOL_VERSION,
 };
+use crate::server::client_outbox::{ClientWriter, OutboxReceiver};
 
 /// Minimum accepted attached client size.
 ///
@@ -35,142 +36,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Maximum input payload size (bytes) for a single `ClientMessage::Input`.
 const MAX_INPUT_PAYLOAD: usize = 1024 * 1024; // 1 MB
-
-/// Channels owned by the server side of a client writer thread.
-#[derive(Clone, Debug)]
-pub(crate) struct ClientWriter {
-    /// Reliable control messages such as shutdown, notifications, and clipboard writes.
-    pub(crate) control: std::sync::mpsc::Sender<Vec<u8>>,
-    /// Latest-only render messages. Slow clients observe the newest frame
-    /// available to the writer without feeding drain events back to the server.
-    pub(crate) render: LatestRenderSender,
-}
-
-#[derive(Debug)]
-pub(crate) struct LatestRenderSender {
-    shared: Arc<LatestRenderShared>,
-}
-
-#[derive(Debug)]
-pub(crate) struct LatestRenderReceiver {
-    shared: Arc<LatestRenderShared>,
-}
-
-#[derive(Debug)]
-struct LatestRenderShared {
-    state: Mutex<LatestRenderState>,
-    available: Condvar,
-    sender_count: AtomicUsize,
-}
-
-#[derive(Debug, Default)]
-struct LatestRenderState {
-    frame: Option<Vec<u8>>,
-}
-
-#[derive(Debug)]
-pub(crate) struct LatestRenderDisconnected;
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum LatestRenderRecvError {
-    Timeout,
-    Disconnected,
-}
-
-impl LatestRenderSender {
-    pub(crate) fn channel() -> (Self, LatestRenderReceiver) {
-        let shared = Arc::new(LatestRenderShared {
-            state: Mutex::new(LatestRenderState::default()),
-            available: Condvar::new(),
-            sender_count: AtomicUsize::new(1),
-        });
-        (
-            Self {
-                shared: shared.clone(),
-            },
-            LatestRenderReceiver { shared },
-        )
-    }
-
-    pub(crate) fn send(&self, frame: Vec<u8>) -> Result<(), LatestRenderDisconnected> {
-        if self.shared.sender_count.load(Ordering::Acquire) == 0 {
-            return Err(LatestRenderDisconnected);
-        }
-        let mut state = self.shared.state.lock().expect("render slot lock poisoned");
-        state.frame = Some(frame);
-        self.shared.available.notify_one();
-        Ok(())
-    }
-}
-
-impl Clone for LatestRenderSender {
-    fn clone(&self) -> Self {
-        self.shared.sender_count.fetch_add(1, Ordering::AcqRel);
-        Self {
-            shared: self.shared.clone(),
-        }
-    }
-}
-
-impl Drop for LatestRenderSender {
-    fn drop(&mut self) {
-        if self.shared.sender_count.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.shared.available.notify_one();
-        }
-    }
-}
-
-impl LatestRenderReceiver {
-    pub(crate) fn try_recv(&self) -> Result<Vec<u8>, LatestRenderRecvError> {
-        let mut state = self.shared.state.lock().expect("render slot lock poisoned");
-        if let Some(frame) = state.frame.take() {
-            return Ok(frame);
-        }
-        if self.shared.sender_count.load(Ordering::Acquire) == 0 {
-            return Err(LatestRenderRecvError::Disconnected);
-        }
-        Err(LatestRenderRecvError::Timeout)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn recv(&self) -> Result<Vec<u8>, LatestRenderRecvError> {
-        let mut state = self.shared.state.lock().expect("render slot lock poisoned");
-        loop {
-            if let Some(frame) = state.frame.take() {
-                return Ok(frame);
-            }
-            if self.shared.sender_count.load(Ordering::Acquire) == 0 {
-                return Err(LatestRenderRecvError::Disconnected);
-            }
-            state = self
-                .shared
-                .available
-                .wait(state)
-                .expect("render slot condvar poisoned");
-        }
-    }
-
-    pub(crate) fn recv_timeout(&self, timeout: Duration) -> Result<Vec<u8>, LatestRenderRecvError> {
-        let mut state = self.shared.state.lock().expect("render slot lock poisoned");
-        loop {
-            if let Some(frame) = state.frame.take() {
-                return Ok(frame);
-            }
-            if self.shared.sender_count.load(Ordering::Acquire) == 0 {
-                return Err(LatestRenderRecvError::Disconnected);
-            }
-            let (next_state, wait) = self
-                .shared
-                .available
-                .wait_timeout(state, timeout)
-                .expect("render slot condvar poisoned");
-            state = next_state;
-            if wait.timed_out() {
-                return Err(LatestRenderRecvError::Timeout);
-            }
-        }
-    }
-}
 
 /// Internal event sent from client transport threads to the main event loop.
 #[derive(Debug)]
@@ -223,6 +88,8 @@ pub(crate) enum ServerEvent {
         cell_width_px: u32,
         cell_height_px: u32,
     },
+    /// A client can no longer apply frame updates.
+    ClientRequestedFullFrame { client_id: u64 },
     /// A client detached gracefully.
     ClientDetach { client_id: u64 },
     /// A client connection was lost.
@@ -373,13 +240,7 @@ pub(crate) fn handle_client_handshake(
     // Clear read timeout for normal operation.
     stream.set_read_timeout(None)?;
 
-    // Create separate channels for reliable control messages and droppable renders.
-    let (control_tx, control_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let (render_tx, render_rx) = LatestRenderSender::channel();
-    let writer = ClientWriter {
-        control: control_tx,
-        render: render_tx,
-    };
+    let (writer, outbox) = ClientWriter::channel(render_encoding);
 
     // Notify the main loop about the new client.
     let _ = server_event_tx.blocking_send(ServerEvent::ClientConnected {
@@ -394,10 +255,10 @@ pub(crate) fn handle_client_handshake(
         writer,
     });
 
-    // Spawn a writer thread that forwards messages from the channels to the stream.
+    // Spawn a writer thread that forwards queued messages to the stream.
     let write_stream = stream.try_clone()?;
     std::thread::spawn(move || {
-        client_writer_loop(write_stream, client_id, control_rx, render_rx);
+        client_writer_loop(write_stream, client_id, outbox);
     });
 
     // Enter read loop — read client messages and forward to main loop.
@@ -410,63 +271,11 @@ pub(crate) fn handle_client_handshake(
     )
 }
 
-/// The client writer loop — prioritizes control messages over render frames.
-fn client_writer_loop(
-    mut stream: UnixStream,
-    client_id: u64,
-    control_rx: std::sync::mpsc::Receiver<Vec<u8>>,
-    render_rx: LatestRenderReceiver,
-) {
-    let mut control_closed = false;
-    let mut render_closed = false;
-
-    loop {
-        match control_rx.try_recv() {
-            Ok(data) => {
-                if !write_framed_bytes(&mut stream, &data) {
-                    break;
-                }
-                continue;
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => control_closed = true,
-        }
-
-        match render_rx.try_recv() {
-            Ok(data) => {
-                if !write_framed_bytes(&mut stream, &data) {
-                    break;
-                }
-                continue;
-            }
-            Err(LatestRenderRecvError::Timeout) => {}
-            Err(LatestRenderRecvError::Disconnected) => render_closed = true,
-        }
-
-        if control_closed && render_closed {
+/// Writes queued messages until the server drops the client or the write fails.
+fn client_writer_loop(mut stream: UnixStream, client_id: u64, mut outbox: OutboxReceiver) {
+    while let Some(data) = outbox.recv() {
+        if !write_framed_bytes(&mut stream, &data) {
             break;
-        }
-
-        if render_closed {
-            match control_rx.recv_timeout(Duration::from_millis(5)) {
-                Ok(data) => {
-                    if !write_framed_bytes(&mut stream, &data) {
-                        break;
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => control_closed = true,
-            }
-        } else {
-            match render_rx.recv_timeout(Duration::from_millis(1)) {
-                Ok(data) => {
-                    if !write_framed_bytes(&mut stream, &data) {
-                        break;
-                    }
-                }
-                Err(LatestRenderRecvError::Timeout) => continue,
-                Err(LatestRenderRecvError::Disconnected) => render_closed = true,
-            }
         }
     }
     debug!(client_id, "client writer thread exiting");
@@ -572,6 +381,7 @@ fn client_read_loop(
                     cell_height_px,
                 }
             }
+            ClientMessage::RequestFullFrame => ServerEvent::ClientRequestedFullFrame { client_id },
             ClientMessage::Detach => ServerEvent::ClientDetach { client_id },
             ClientMessage::AttachTerminal {
                 terminal_id,

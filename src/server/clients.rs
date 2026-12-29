@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use crate::protocol::FrameDebugTiming;
 
+#[cfg(test)]
 use crate::protocol::RenderEncoding;
-use crate::server::client_transport::ClientWriter;
-use crate::server::render_actor::ClientRenderActor;
+use crate::server::client_outbox::ClientWriter;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ClientConnectionMode {
@@ -42,8 +42,6 @@ pub(crate) struct ClientConnection {
     pub(crate) raw_input: crate::raw_input::RawInputFramer,
     /// Monotonic activity stamp used to choose the fallback foreground client.
     pub(crate) last_activity: u64,
-    /// Per-client app render encoder/baseline and latest-frame publisher.
-    pub(crate) render_actor: Option<ClientRenderActor>,
     /// Client-local host Kitty graphics cache.
     pub(crate) graphics_cache: crate::kitty_graphics::HostGraphicsCache,
     /// Whether the next graphics frame must clear and rebuild host-side Kitty state.
@@ -69,6 +67,9 @@ impl ClientConnection {
         render_encoding: RenderEncoding,
         writer: Option<ClientWriter>,
     ) -> Self {
+        if let Some(writer) = &writer {
+            writer.render.set_test_encoding(render_encoding);
+        }
         Self::new_with_mode(
             ClientConnectionMode::App,
             None,
@@ -77,7 +78,6 @@ impl ClientConnection {
             host_terminal_theme,
             outer_terminal_focus,
             last_activity,
-            render_encoding,
             false,
             writer,
         )
@@ -91,7 +91,6 @@ impl ClientConnection {
         host_terminal_theme: crate::terminal_theme::TerminalTheme,
         outer_terminal_focus: Option<bool>,
         last_activity: u64,
-        render_encoding: RenderEncoding,
         pending_terminal_attach: bool,
         writer: Option<ClientWriter>,
     ) -> Self {
@@ -105,9 +104,6 @@ impl ClientConnection {
             outer_terminal_focus,
             raw_input: crate::raw_input::RawInputFramer::default(),
             last_activity,
-            render_actor: writer
-                .as_ref()
-                .map(|writer| ClientRenderActor::new(render_encoding, writer.render.clone())),
             graphics_cache: crate::kitty_graphics::HostGraphicsCache::default(),
             graphics_surface_reset_pending: false,
             debug_timing: None,
@@ -187,20 +183,31 @@ impl ClientConnection {
     }
 
     pub(crate) fn request_full_redraw(&mut self) {
-        if let Some(render_actor) = &mut self.render_actor {
-            render_actor.reset_baseline();
-        }
+        self.reset_render_baseline();
         self.graphics_surface_reset_pending = true;
+    }
+
+    /// Makes the next frame a full one.
+    pub(crate) fn reset_render_baseline(&self) {
+        if let Some(writer) = &self.writer {
+            writer.render.reset_baseline();
+        }
+    }
+
+    /// Returns the host graphics state to what the client was really sent.
+    pub(crate) fn revoke_unsent_graphics(&mut self) {
+        let base = self
+            .writer
+            .as_ref()
+            .and_then(|writer| writer.render.revoke_unsent_graphics());
+        if let Some(base) = base {
+            self.graphics_cache = base.cache;
+            self.graphics_surface_reset_pending = base.surface_reset_pending;
+        }
     }
 
     pub(crate) fn is_full_app_client(&self) -> bool {
         matches!(self.mode, ClientConnectionMode::App) && !self.pending_terminal_attach
-    }
-
-    pub(crate) fn request_semantic_redraw_after_input(&mut self) {
-        if let Some(render_actor) = &mut self.render_actor {
-            render_actor.reset_semantic_input_baseline();
-        }
     }
 
     pub(crate) fn update_host_theme_from_events(
