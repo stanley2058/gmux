@@ -1,5 +1,3 @@
-use std::io::{self, Write as _};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalNotificationBackend {
     Ghostty,
@@ -31,10 +29,10 @@ pub fn detect_backend() -> Option<TerminalNotificationBackend> {
     }
 }
 
-pub fn show_notification(title: &str, body: Option<&str>) -> io::Result<bool> {
-    let Some(backend) = detect_backend() else {
-        return Ok(false);
-    };
+/// The escape sequence that makes the host terminal show a notification, if it
+/// supports them.
+pub fn notification_sequence(title: &str, body: Option<&str>) -> Option<Vec<u8>> {
+    let backend = detect_backend()?;
 
     let sequence = match backend {
         TerminalNotificationBackend::Ghostty
@@ -43,16 +41,11 @@ pub fn show_notification(title: &str, body: Option<&str>) -> io::Result<bool> {
         TerminalNotificationBackend::Kitty => build_osc99_notification(title, body),
     };
 
-    let sequence = if std::env::var_os("TMUX").is_some() {
+    Some(if std::env::var_os("TMUX").is_some() {
         wrap_tmux_passthrough(&sequence)
     } else {
         sequence
-    };
-
-    let mut stdout = io::stdout();
-    stdout.write_all(&sequence)?;
-    stdout.flush()?;
-    Ok(true)
+    })
 }
 
 pub fn split_message(message: &str) -> (&str, Option<&str>) {

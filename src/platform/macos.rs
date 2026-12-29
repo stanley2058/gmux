@@ -1,15 +1,15 @@
 use std::ffi::OsStr;
-use std::io::Write;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::NonNull;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use super::{
-    read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess,
-    LimitedRead, Signal,
+    helper_process, read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob,
+    ForegroundProcess, LimitedRead, Signal,
 };
 
 const PROC_PGRP_ONLY: u32 = 2;
@@ -464,16 +464,10 @@ pub fn read_clipboard_image() -> Option<ClipboardImage> {
         path.display()
     );
 
-    let status = Command::new("osascript")
-        .arg("-e")
-        .arg(script)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()?;
-
-    if !status.success() {
+    let mut command = Command::new("osascript");
+    command.arg("-e").arg(script);
+    let deadline = Instant::now() + helper_process::TIMEOUT;
+    if helper_process::run(command, &[], 0, deadline).is_err() {
         let _ = std::fs::remove_file(&path);
         return None;
     }
@@ -636,47 +630,20 @@ fn terminal_bundle_identifier_from_env(
     None
 }
 
-fn run_notification_command(mut command: Command) -> std::io::Result<bool> {
-    let status = match command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(status) => status,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err),
-    };
-
-    Ok(status.success())
+fn run_notification_command(command: Command) -> std::io::Result<bool> {
+    let deadline = Instant::now() + helper_process::TIMEOUT;
+    match helper_process::run(command, &[], 0, deadline) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 fn run_clipboard_command(command: &ClipboardCommand, bytes: &[u8]) -> bool {
-    let mut child = match Command::new(command.program)
-        .args(command.args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return false,
-    };
-
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return false;
-    };
-
-    if stdin.write_all(bytes).is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return false;
-    }
-    drop(stdin);
-
-    child.wait().map(|status| status.success()).unwrap_or(false)
+    let mut helper = Command::new(command.program);
+    helper.args(command.args);
+    let deadline = Instant::now() + helper_process::TIMEOUT;
+    helper_process::run(helper, bytes, 0, deadline).is_ok()
 }
 
 fn process_bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {

@@ -1,13 +1,12 @@
 use std::{
-    io::Write,
     os::fd::RawFd,
     path::PathBuf,
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 use super::{
-    read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess,
-    LimitedRead, Signal,
+    helper_process, ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess, Signal,
 };
 
 pub fn raise_server_nofile_limit() {}
@@ -178,32 +177,74 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Clipboard image types gmux can bridge, most faithful first.
+const IMAGE_TYPES: [(&str, &str); 6] = [
+    ("image/png", "png"),
+    ("image/jpeg", "jpg"),
+    ("image/jpg", "jpg"),
+    ("image/gif", "gif"),
+    ("image/webp", "webp"),
+    ("image/bmp", "bmp"),
+];
+
 pub fn read_clipboard_image() -> Option<ClipboardImage> {
-    for (mime, extension) in [
-        ("image/png", "png"),
-        ("image/jpeg", "jpg"),
-        ("image/jpg", "jpg"),
-        ("image/gif", "gif"),
-        ("image/webp", "webp"),
-        ("image/bmp", "bmp"),
-    ] {
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            if let Some(bytes) = read_clipboard_image_with_command("wl-paste", &["--type", mime]) {
-                return Some(ClipboardImage { bytes, extension });
-            }
-        }
+    let deadline = Instant::now() + helper_process::TIMEOUT;
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some().then(|| {
+        read_clipboard_image_with(
+            "wl-paste",
+            &["--list-types"],
+            |mime| vec!["--type", mime],
+            deadline,
+            |program| Command::new(program),
+        )
+    });
+    wayland.flatten().or_else(|| {
+        std::env::var_os("DISPLAY")?;
+        read_clipboard_image_with(
+            "xclip",
+            &["-selection", "clipboard", "-t", "TARGETS", "-o"],
+            |mime| vec!["-selection", "clipboard", "-t", mime, "-o"],
+            deadline,
+            |program| Command::new(program),
+        )
+    })
+}
 
-        if std::env::var_os("DISPLAY").is_some() {
-            if let Some(bytes) = read_clipboard_image_with_command(
-                "xclip",
-                &["-selection", "clipboard", "-t", mime, "-o"],
-            ) {
-                return Some(ClipboardImage { bytes, extension });
-            }
-        }
-    }
+fn read_clipboard_image_with(
+    program: &str,
+    list_args: &[&str],
+    read_args: impl Fn(&'static str) -> Vec<&'static str>,
+    deadline: Instant,
+    mut command: impl FnMut(&str) -> Command,
+) -> Option<ClipboardImage> {
+    const MAX_TYPE_LIST: usize = 64 * 1024;
+    // Input typed after the paste waits for this answer.
+    const LIST_TIMEOUT: Duration = Duration::from_secs(1);
 
-    None
+    let mut list = command(program);
+    list.args(list_args);
+    let types = helper_process::run(
+        list,
+        &[],
+        MAX_TYPE_LIST,
+        deadline.min(Instant::now() + LIST_TIMEOUT),
+    )
+    .ok()?;
+    let types = String::from_utf8_lossy(&types);
+    let (mime, extension) = IMAGE_TYPES
+        .into_iter()
+        .find(|(mime, _)| types.lines().any(|line| line.trim() == *mime))?;
+
+    let mut read = command(program);
+    read.args(read_args(mime));
+    let bytes = helper_process::run(
+        read,
+        &[],
+        crate::protocol::MAX_CLIPBOARD_IMAGE_PAYLOAD,
+        deadline,
+    )
+    .ok()?;
+    (!bytes.is_empty()).then_some(ClipboardImage { bytes, extension })
 }
 
 /// Show a native desktop notification through libnotify's command-line helper.
@@ -228,69 +269,12 @@ fn show_desktop_notification_with_command(
     run_notification_command(cmd)
 }
 
-fn run_notification_command(mut command: Command) -> std::io::Result<bool> {
-    let status = match command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(status) => status,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err),
-    };
-
-    Ok(status.success())
-}
-
-fn read_clipboard_image_with_command(program: &str, args: &[&str]) -> Option<Vec<u8>> {
-    let mut command = Command::new(program);
-    command.args(args);
-    read_clipboard_image_with_spawned_command(command)
-}
-
-fn read_clipboard_image_with_spawned_command(command: Command) -> Option<Vec<u8>> {
-    read_clipboard_image_with_spawned_command_max(
-        command,
-        crate::protocol::MAX_CLIPBOARD_IMAGE_PAYLOAD,
-    )
-}
-
-fn read_clipboard_image_with_spawned_command_max(
-    mut command: Command,
-    max_bytes: usize,
-) -> Option<Vec<u8>> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-
-    let read = match read_limited_reader(stdout, max_bytes) {
-        Ok(read) => read,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-    };
-
-    if read == LimitedRead::Oversized {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    }
-
-    let status = child.wait().ok()?;
-    if !status.success() {
-        return None;
-    }
-
-    match read {
-        LimitedRead::Complete(bytes) => Some(bytes),
-        LimitedRead::Empty | LimitedRead::Oversized => None,
+fn run_notification_command(command: Command) -> std::io::Result<bool> {
+    let deadline = Instant::now() + helper_process::TIMEOUT;
+    match helper_process::run(command, &[], 0, deadline) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
     }
 }
 
@@ -319,31 +303,10 @@ fn clipboard_commands() -> Vec<ClipboardCommand> {
 }
 
 fn run_clipboard_command(command: &ClipboardCommand, bytes: &[u8]) -> bool {
-    let mut child = match Command::new(command.program)
-        .args(command.args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return false,
-    };
-
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return false;
-    };
-
-    if stdin.write_all(bytes).is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return false;
-    }
-    drop(stdin);
-
-    child.wait().map(|status| status.success()).unwrap_or(false)
+    let mut helper = Command::new(command.program);
+    helper.args(command.args);
+    let deadline = Instant::now() + helper_process::TIMEOUT;
+    helper_process::run(helper, bytes, 0, deadline).is_ok()
 }
 
 fn process_session_id(pid: u32) -> Option<i32> {
@@ -387,26 +350,47 @@ mod tests {
         assert_eq!(commands[1].program, "xsel");
     }
 
-    #[test]
-    fn read_clipboard_image_with_spawned_command_reads_under_limit() {
-        let mut command = Command::new("sh");
-        command.arg("-c").arg("printf image");
-
-        assert_eq!(
-            read_clipboard_image_with_spawned_command_max(command, 16),
-            Some(b"image".to_vec())
+    /// Reads an image through a shell script that stands in for `wl-paste`.
+    fn read_image_with_script(script: &str) -> (Option<ClipboardImage>, usize) {
+        let mut runs = 0;
+        let image = read_clipboard_image_with(
+            "wl-paste",
+            &["--list-types"],
+            |mime| vec!["--type", mime],
+            Instant::now() + helper_process::TIMEOUT,
+            |program| {
+                runs += 1;
+                let mut command = Command::new("sh");
+                command.arg("-c").arg(script).arg(program);
+                command
+            },
         );
+        (image, runs)
     }
 
     #[test]
-    fn read_clipboard_image_with_spawned_command_rejects_over_limit() {
-        let mut command = Command::new("sh");
-        command.arg("-c").arg("printf oversized");
-
-        assert_eq!(
-            read_clipboard_image_with_spawned_command_max(command, 4),
-            None
+    fn clipboard_image_reads_only_the_best_listed_type() {
+        let (image, runs) = read_image_with_script(
+            r#"case "$1" in
+                --list-types) printf 'text/plain\nimage/webp\nimage/jpeg\n' ;;
+                *) printf 'read %s' "$2" ;;
+            esac"#,
         );
+        assert_eq!(
+            image,
+            Some(ClipboardImage {
+                bytes: b"read image/jpeg".to_vec(),
+                extension: "jpg",
+            })
+        );
+        assert_eq!(runs, 2);
+    }
+
+    #[test]
+    fn clipboard_without_an_image_starts_one_helper() {
+        let (image, runs) = read_image_with_script("printf 'text/plain\nUTF8_STRING\n'");
+        assert_eq!(image, None);
+        assert_eq!(runs, 1);
     }
 
     #[test]

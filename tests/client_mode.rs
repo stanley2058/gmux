@@ -1411,3 +1411,49 @@ fn removed_agent_report_api_does_not_notify_client() {
 
     cleanup_spawned_gmux(spawned, base);
 }
+
+#[test]
+fn input_is_forwarded_while_the_terminal_does_not_read_output() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("gmux.sock");
+    let client_socket = runtime_dir.join("gmux-client.sock");
+
+    let server = spawn_server(&config_home, &runtime_dir, &api_socket, &client_socket);
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    wait_for_file(&client_socket, Duration::from_secs(10));
+    let client = spawn_client_process(&config_home, &runtime_dir, &api_socket);
+    let master = client._master.as_ref().expect("client terminal");
+    let mut screen = master.try_clone_reader().expect("terminal reader");
+    let mut keyboard = master.take_writer().expect("terminal writer");
+
+    // Read until the client drew something, then never again.
+    let mut shown = Vec::new();
+    while !shown.windows(8).any(|bytes| bytes == b"\x1b[?2026l") {
+        let mut buffer = [0; 4096];
+        let read = screen.read(&mut buffer).expect("client output");
+        assert_ne!(read, 0, "client exited");
+        shown.extend_from_slice(&buffer[..read]);
+    }
+
+    // Enough changing output to fill every buffer up to the terminal.
+    let flooded = base.join("flooded");
+    let script = format!(
+        "(i=0; while :; do i=$((i+1)); echo $i $((i*7919)) $((i*104729)); \
+         [ $i = 100000 ] && touch {}; done) &\r",
+        flooded.display()
+    );
+    keyboard.write_all(script.as_bytes()).unwrap();
+    wait_for_file(&flooded, Duration::from_secs(30));
+
+    let typed = base.join("typed");
+    keyboard
+        .write_all(format!("touch {}\r", typed.display()).as_bytes())
+        .unwrap();
+    wait_for_file(&typed, Duration::from_secs(10));
+
+    drop(client);
+    cleanup_spawned_gmux(server, base);
+}
