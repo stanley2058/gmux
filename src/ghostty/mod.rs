@@ -1935,6 +1935,10 @@ impl RenderState {
         Ok(Self { raw })
     }
 
+    fn raw(&mut self) -> ffi::GhosttyRenderState {
+        self.raw
+    }
+
     pub fn update(&mut self, terminal: &Terminal) -> Result<(), Error> {
         // SAFETY: both handles are valid for the duration of the call.
         unsafe { ffi::ghostty_render_state_update(self.raw, terminal.raw()).into_result() }

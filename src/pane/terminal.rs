@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use crossterm::event::{KeyEventKind, KeyModifiers};
@@ -30,6 +30,7 @@ use super::{
         foreground_job_for_scrollback_clear, maybe_filter_primary_screen_scrollback_clear,
         restore_host_terminal_theme_if_needed, write_host_terminal_theme, DefaultColorOscTracker,
     },
+    render_hold::{HoldWatch, RenderHold},
 };
 
 const DEFAULT_DETECTION_ROWS: usize = 24;
@@ -105,6 +106,8 @@ impl InputState {
 pub(crate) struct ProcessBytesResult {
     pub request_render: bool,
     pub render_delay: Option<Duration>,
+    /// The caller has to call [`PaneTerminal::watch_render_hold`] until it ends.
+    pub watch_render_hold: bool,
     pub clipboard_writes: Vec<Vec<u8>>,
     pub terminal_responses: Vec<Bytes>,
 }
@@ -120,13 +123,35 @@ pub(crate) struct GhosttyPaneTerminal {
 
 pub(crate) struct GhosttyPaneCore {
     pub terminal: crate::ghostty::Terminal,
+    /// Read it through [`GhosttyPaneCore::refresh_frame`].
     pub render_state: crate::ghostty::RenderState,
+    render_hold: RenderHold,
     pub kitty_keyboard: KittyKeyboardTracker,
     pub initial_default_foreground: Option<crate::ghostty::RgbColor>,
     pub initial_default_background: Option<crate::ghostty::RgbColor>,
     pub host_terminal_theme: crate::terminal_theme::TerminalTheme,
     pub transient_default_color_owner_pgid: Option<u32>,
     pub default_color_tracker: DefaultColorOscTracker,
+}
+
+impl GhosttyPaneCore {
+    /// Updates `render_state` to the terminal, unless the program is in the
+    /// middle of drawing a frame.
+    fn refresh_frame(&mut self) -> Result<(), crate::ghostty::Error> {
+        if self.is_held() {
+            return Ok(());
+        }
+        self.render_state.update(&self.terminal)
+    }
+
+    fn is_held(&self) -> bool {
+        // Resizing ends a hold without any output.
+        self.render_hold.is_active(Instant::now())
+            && self
+                .terminal
+                .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
+                .unwrap_or(false)
+    }
 }
 
 pub(crate) struct PaneTerminal {
@@ -161,6 +186,10 @@ impl PaneTerminal {
         self.compression.touch();
         self.ghostty
             .process_pty_bytes(pane_id, shell_pid, bytes, response_writer)
+    }
+
+    pub fn watch_render_hold(&self) -> HoldWatch {
+        self.ghostty.watch_render_hold()
     }
 
     pub fn resize(
@@ -403,6 +432,7 @@ impl GhosttyPaneTerminal {
             core: RecoveringMutex::new(GhosttyPaneCore {
                 terminal,
                 render_state,
+                render_hold: RenderHold::default(),
                 kitty_keyboard: KittyKeyboardTracker::default(),
                 initial_default_foreground,
                 initial_default_background,
@@ -480,6 +510,7 @@ impl GhosttyPaneTerminal {
             return ProcessBytesResult {
                 request_render: false,
                 render_delay: None,
+                watch_render_hold: false,
                 clipboard_writes: Vec::new(),
                 terminal_responses: Vec::new(),
             };
@@ -519,7 +550,22 @@ impl GhosttyPaneTerminal {
 
         core.kitty_keyboard.observe(filtered_bytes.as_ref());
         let write_started = crate::render_prof::timer();
-        core.terminal.write(filtered_bytes.as_ref());
+        let GhosttyPaneCore {
+            terminal,
+            render_state,
+            render_hold,
+            ..
+        } = &mut *core;
+        let captured_frame = terminal.write_capturing_hold(filtered_bytes.as_ref(), render_state);
+        if captured_frame {
+            render_hold.begin(Instant::now());
+        } else if !terminal
+            .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
+            .unwrap_or(false)
+        {
+            render_hold.end();
+        }
+        let watch_render_hold = render_hold.needs_watcher();
         let terminal_responses = self.drain_pending_pty_responses();
         let clipboard_writes = self.drain_pending_clipboard_writes();
         crate::render_prof::duration_since("pty.ghostty_write", write_started);
@@ -532,12 +578,12 @@ impl GhosttyPaneTerminal {
         if let Ok(mut key_encoder) = self.key_encoder.lock() {
             key_encoder.set_from_terminal(&core.terminal);
         }
-        let synchronized_output = core
-            .terminal
-            .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
-            .unwrap_or(false);
-        let request_render = !synchronized_output && !has_kitty_graphics_sequence;
-        let render_delay = (!synchronized_output && has_kitty_graphics_sequence)
+        let held = core.is_held();
+        // The program finished a frame and began the next one in the same output.
+        let frame_completed = captured_frame
+            && !matches!(core.render_state.dirty(), Ok(crate::ghostty::Dirty::Clean));
+        let request_render = (!held || frame_completed) && !has_kitty_graphics_sequence;
+        let render_delay = ((!held || frame_completed) && has_kitty_graphics_sequence)
             .then_some(KITTY_GRAPHICS_REDRAW_SETTLE);
         if request_render {
             crate::render_prof::event("pty.request_render");
@@ -545,14 +591,22 @@ impl GhosttyPaneTerminal {
         if render_delay.is_some() {
             crate::render_prof::event("pty.request_render_delayed");
         }
-        if synchronized_output {
+        if held {
             crate::render_prof::event("pty.synchronized_output_suppressed");
         }
         ProcessBytesResult {
             request_render,
             render_delay,
+            watch_render_hold,
             clipboard_writes,
             terminal_responses,
+        }
+    }
+
+    pub fn watch_render_hold(&self) -> HoldWatch {
+        match self.core.lock() {
+            Ok(mut core) => core.render_hold.watch(Instant::now()),
+            Err(_) => HoldWatch::Ended,
         }
     }
 
@@ -929,12 +983,8 @@ impl GhosttyPaneTerminal {
 
     pub fn cursor_state(&self) -> Option<TerminalCursorState> {
         let mut core = self.core.lock().ok()?;
-        let GhosttyPaneCore {
-            terminal,
-            render_state,
-            ..
-        } = &mut *core;
-        render_state.update(terminal).ok()?;
+        core.refresh_frame().ok()?;
+        let render_state = &core.render_state;
         let cursor = render_state.cursor_viewport().ok()??;
         let shape = render_state
             .cursor_visual_style()
@@ -1189,15 +1239,11 @@ impl GhosttyPaneTerminal {
         let host_theme = core.host_terminal_theme;
         let initial_default_foreground = core.initial_default_foreground;
         let initial_default_background = core.initial_default_background;
-        let GhosttyPaneCore {
-            terminal,
-            render_state,
-            ..
-        } = &mut *core;
         let update_started = crate::render_prof::timer();
-        if render_state.update(terminal).is_err() {
+        if core.refresh_frame().is_err() {
             return;
         }
+        let render_state = &mut core.render_state;
         crate::render_prof::duration_since("pane.render.update", update_started);
         let setup_started = crate::render_prof::timer();
         let colors = render_state.colors().ok();
@@ -1378,14 +1424,10 @@ fn ghostty_collect_dirty_patch(
     let host_theme = core.host_terminal_theme;
     let initial_default_foreground = core.initial_default_foreground;
     let initial_default_background = core.initial_default_background;
-    let GhosttyPaneCore {
-        terminal,
-        render_state,
-        ..
-    } = core;
-    if render_state.update(terminal).is_err() {
+    if core.refresh_frame().is_err() {
         fallback!("render_state_update_error");
     }
+    let render_state = &mut core.render_state;
     let patch_all_rows = match render_state.dirty() {
         Ok(crate::ghostty::Dirty::Clean) => finish!(TerminalDirtyPatchOutcome::Clean),
         Ok(crate::ghostty::Dirty::Partial) => false,
@@ -1500,12 +1542,12 @@ fn ghostty_visible_hyperlinks(
     core: &mut GhosttyPaneCore,
     area: Rect,
 ) -> Result<VisibleHyperlinks, crate::ghostty::Error> {
+    core.refresh_frame()?;
     let GhosttyPaneCore {
         terminal,
         render_state,
         ..
     } = core;
-    render_state.update(terminal)?;
     let mut row_iterator = crate::ghostty::RowIterator::new()?;
     let mut row_cells = crate::ghostty::RowCells::new()?;
     let mut rows = render_state.populate_row_iterator(&mut row_iterator)?;
@@ -1531,12 +1573,8 @@ fn ghostty_visible_decorations(
     core: &mut GhosttyPaneCore,
     area: Rect,
 ) -> Result<VisibleDecorations, crate::ghostty::Error> {
-    let GhosttyPaneCore {
-        terminal,
-        render_state,
-        ..
-    } = core;
-    render_state.update(terminal)?;
+    core.refresh_frame()?;
+    let render_state = &mut core.render_state;
     let mut row_iterator = crate::ghostty::RowIterator::new()?;
     let mut row_cells = crate::ghostty::RowCells::new()?;
     let mut rows = render_state.populate_row_iterator(&mut row_iterator)?;
@@ -1575,12 +1613,8 @@ fn ghostty_visible_decorations(
 }
 
 fn ghostty_visible_text(core: &mut GhosttyPaneCore) -> Result<String, crate::ghostty::Error> {
-    let GhosttyPaneCore {
-        terminal,
-        render_state,
-        ..
-    } = core;
-    render_state.update(terminal)?;
+    core.refresh_frame()?;
+    let render_state = &mut core.render_state;
     let mut row_iterator = crate::ghostty::RowIterator::new()?;
     let mut row_cells = crate::ghostty::RowCells::new()?;
     let mut rows = render_state.populate_row_iterator(&mut row_iterator)?;
@@ -3280,6 +3314,7 @@ mod tests {
         let pane_terminal = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
         let pane_id = PaneId::from_raw(1);
 
+        pane_terminal.collect_dirty_patch(80, 24);
         let begin = pane_terminal.process_pty_bytes(pane_id, 0, b"\x1b[?2026h", &tx);
         assert!(!begin.request_render);
 
@@ -3288,6 +3323,56 @@ mod tests {
 
         let end = pane_terminal.process_pty_bytes(pane_id, 0, b"\x1b[?2026l", &tx);
         assert!(end.request_render);
+    }
+
+    fn drawn_text(pane: &GhosttyPaneTerminal) -> String {
+        let area = Rect::new(0, 0, 10, 2);
+        let backend = ratatui::backend::TestBackend::new(area.width, area.height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| pane.render(frame, area, false))
+            .unwrap();
+        let cells = terminal.backend().buffer().content();
+        let text: String = cells.iter().map(|cell| cell.symbol()).collect();
+        text.trim_end().to_owned()
+    }
+
+    #[test]
+    fn an_unfinished_synchronized_frame_is_never_drawn() {
+        let output = b"\x1b[Hnew\x1b[?2026h\x1b[2J\x1b[Hhalf";
+        for split in 0..=output.len() {
+            let (tx, _rx) = mpsc::channel(4);
+            let terminal = crate::ghostty::Terminal::new(10, 2, 0).unwrap();
+            let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
+            let pane_id = PaneId::from_raw(1);
+            pane.process_pty_bytes(pane_id, 0, b"old", &tx);
+            pane.process_pty_bytes(pane_id, 0, &output[..split], &tx);
+            let result = pane.process_pty_bytes(pane_id, 0, &output[split..], &tx);
+            if split == 0 {
+                assert!(result.request_render, "the finished part is new");
+            }
+            assert_eq!(drawn_text(&pane), "new", "split at {split}");
+            assert!(pane.cursor_state().is_some_and(|cursor| cursor.x == 3));
+            assert!(matches!(
+                pane.collect_dirty_patch(10, 2),
+                TerminalDirtyPatchOutcome::Clean
+            ));
+
+            let end = pane.process_pty_bytes(pane_id, 0, b"!\x1b[?2026l", &tx);
+            assert!(end.request_render);
+            assert_eq!(drawn_text(&pane), "half!");
+        }
+    }
+
+    #[test]
+    fn resizing_shows_a_synchronized_frame_in_progress() {
+        let (tx, _rx) = mpsc::channel(4);
+        let terminal = crate::ghostty::Terminal::new(8, 2, 0).unwrap();
+        let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
+        pane.process_pty_bytes(PaneId::from_raw(1), 0, b"\x1b[?2026hhalf", &tx);
+        assert_eq!(drawn_text(&pane), "");
+        pane.resize(2, 10, 8, 16);
+        assert_eq!(drawn_text(&pane), "half");
     }
 
     #[test]
