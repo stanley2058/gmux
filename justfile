@@ -38,7 +38,7 @@ stress-vt cases="20000":
 
 # Benchmark the Ghostty pane render path with a dense ANSI scene.
 bench-render-pipeline:
-    cargo test --release --locked render_pipeline_complex_scene_benchmark -- --ignored --nocapture
+    cargo test --release --locked --bin gmux render_pipeline_complex_scene_benchmark -- --ignored --nocapture
 
 # Benchmark interaction latency through the headless server render path.
 bench-input-latency:
@@ -46,19 +46,19 @@ bench-input-latency:
 
 # Benchmark held-key interaction latency through the in-process server harness.
 bench-input-latency-synthetic:
-    cargo test --release --locked held_key_interaction_latency_benchmark -- --ignored --nocapture
+    cargo test --release --locked --bin gmux held_key_interaction_latency_benchmark -- --ignored --nocapture
 
 # Benchmark cursor-only interaction latency over a dense in-process server frame.
 bench-cursor-latency-synthetic:
-    cargo test --release --locked cursor_motion_interaction_latency_benchmark -- --ignored --nocapture
+    cargo test --release --locked --bin gmux cursor_motion_interaction_latency_benchmark -- --ignored --nocapture
 
 # Benchmark host scrollback latency for wheel ticks vs PageDown repeats.
 bench-host-scroll-latency:
-    cargo test --release --locked host_scrollback_input_latency_benchmark -- --ignored --nocapture
+    cargo test --release --locked --bin gmux host_scrollback_input_latency_benchmark -- --ignored --nocapture
 
 # Benchmark copy-mode cursor and viewport movement over complex scrollback.
 bench-copy-scrollback-latency:
-    cargo test --release --locked complex_copy_mode_scrollback_latency_benchmark -- --ignored --nocapture
+    cargo test --release --locked --bin gmux complex_copy_mode_scrollback_latency_benchmark -- --ignored --nocapture
 
 # Run every benchmark
 bench-all: bench-render-pipeline bench-input-latency bench-input-latency-synthetic bench-cursor-latency-synthetic bench-host-scroll-latency bench-copy-scrollback-latency

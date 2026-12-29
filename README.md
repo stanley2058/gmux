@@ -21,6 +21,12 @@ curl -fsSL https://raw.githubusercontent.com/stanley2058/gmux/main/install.sh | 
 By default, the installer writes to `~/.local/bin`. Set `GMUX_INSTALL_DIR` to use another directory.
 Shell completions are installed for bash, zsh, and fish by default. Set `GMUX_INSTALL_COMPLETIONS=0` to skip them.
 
+The installer checks the archive against the published `SHA256SUMS`. Releases after v0.1.5 also carry a build attestation, which proves that this repository's release workflow built the archive. To check a downloaded archive with the GitHub CLI:
+
+```bash
+gh attestation verify gmux-linux-x86_64.tar.gz --repo stanley2058/gmux
+```
+
 ## Build
 
 Requirements:
@@ -225,6 +231,14 @@ Read [`AGENTS.md`](./AGENTS.md) before larger changes.
 just test
 just check
 ```
+
+Set these variables when starting a server or client to diagnose it:
+
+| variable | effect |
+| -------- | ------ |
+| `GMUX_LOG` | Log filter in [`tracing` syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html), for example `gmux=debug`. The default is `gmux=info`. |
+| `GMUX_RENDER_PROF=1` | Logs render counters and timings about once a second while rendering. |
+| `GMUX_CLIENT_DEBUG_OVERLAY=1` | Draws frame and input latency over the client. |
 
 ## License
 
