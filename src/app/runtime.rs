@@ -82,14 +82,25 @@ impl App {
     ) -> bool {
         let previous_mode = self.state.mode;
         let changed = match event {
-            crate::raw_input::RawInputEvent::Key(key) => {
+            crate::raw_input::RawInputEvent::Key(mut key) => {
                 let key_id = repeat_key_identity(&key);
+                match self.pass_through_key_event(key) {
+                    super::input::PassThrough::NotApplicable => {}
+                    outcome => {
+                        if matches!(outcome, super::input::PassThrough::Forwarded { .. }) {
+                            self.arm_input_render_bypass();
+                        }
+                        return false;
+                    }
+                }
                 match key.kind {
                     crossterm::event::KeyEventKind::Press => {
+                        self.held_keys.press(&key, None);
                         if self.state.mode == Mode::Terminal {
                             self.suppressed_repeat_keys.remove(&key_id);
                         } else {
                             self.suppressed_repeat_keys.insert(key_id);
+                            key = key.as_typed();
                         }
                         self.handle_key(key).await;
                         true
@@ -104,10 +115,7 @@ impl App {
                             false
                         }
                     }
-                    crossterm::event::KeyEventKind::Release => {
-                        self.suppressed_repeat_keys.remove(&key_id);
-                        false
-                    }
+                    crossterm::event::KeyEventKind::Release => false,
                 }
             }
             crate::raw_input::RawInputEvent::Paste(text) => {

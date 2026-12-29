@@ -1225,6 +1225,10 @@ impl PaneRuntime {
             .encode_terminal_key(key, self.keyboard_protocol())
     }
 
+    pub fn key_reporting(&self) -> crate::ghostty::KeyReporting {
+        self.terminal.key_reporting()
+    }
+
     pub async fn send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::SendError<Bytes>> {
         self.io.send_bytes(bytes).await
     }

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use crossterm::event::{KeyEventKind, KeyModifiers};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::{layout::Rect, Frame};
 use serde::{Deserialize, Serialize};
@@ -19,9 +20,9 @@ use crate::sync::RecoveringMutex;
 use super::{
     compression::{CompressionSlice, IdleCompression},
     input::{
-        ghostty_key_event_from_terminal_key, ghostty_mouse_encoder_for_terminal,
-        ghostty_mouse_event_from_button_kind, ghostty_mouse_event_from_motion_kind,
-        ghostty_mouse_event_from_wheel_kind, ghostty_prefers_gmux_text_encoding,
+        ghostty_encodes_legacy_key, ghostty_key_event_from_terminal_key,
+        ghostty_mouse_encoder_for_terminal, ghostty_mouse_event_from_button_kind,
+        ghostty_mouse_event_from_motion_kind, ghostty_mouse_event_from_wheel_kind,
     },
     kitty_keyboard::KittyKeyboardTracker,
     osc::{
@@ -319,6 +320,10 @@ impl PaneTerminal {
         protocol: crate::input::KeyboardProtocol,
     ) -> Vec<u8> {
         self.ghostty.encode_terminal_key(key, protocol)
+    }
+
+    pub fn key_reporting(&self) -> crate::ghostty::KeyReporting {
+        self.ghostty.key_reporting()
     }
 
     pub fn encode_mouse_button(
@@ -950,21 +955,38 @@ impl GhosttyPaneTerminal {
         key: crate::input::TerminalKey,
         protocol: crate::input::KeyboardProtocol,
     ) -> Vec<u8> {
-        if ghostty_prefers_gmux_text_encoding(key) {
+        let Ok(mut encoder) = self.key_encoder.lock() else {
+            return crate::input::encode_terminal_key(key, protocol);
+        };
+        let reporting = encoder.reporting();
+        if key.kind == KeyEventKind::Release && !reporting.reports_releases() {
+            return Vec::new();
+        }
+        let gmux_encoding = if reporting.is_legacy() {
+            !ghostty_encodes_legacy_key(key.code)
+        } else {
+            // Ghostty has no hyper and meta modifiers.
+            key.modifiers
+                .intersects(KeyModifiers::HYPER | KeyModifiers::META)
+        };
+        if gmux_encoding {
             return crate::input::encode_terminal_key(key, protocol);
         }
 
         let Some(event) = ghostty_key_event_from_terminal_key(key) else {
             return crate::input::encode_terminal_key(key, protocol);
         };
-
-        let Ok(mut encoder) = self.key_encoder.lock() else {
-            return crate::input::encode_terminal_key(key, protocol);
-        };
         match encoder.encode(&event) {
-            Ok(bytes) if !bytes.is_empty() => bytes,
+            Ok(bytes) if !bytes.is_empty() || !reporting.is_legacy() => bytes,
             Ok(_) | Err(_) => crate::input::encode_terminal_key(key, protocol),
         }
+    }
+
+    pub fn key_reporting(&self) -> crate::ghostty::KeyReporting {
+        self.key_encoder
+            .lock()
+            .map(|encoder| encoder.reporting())
+            .unwrap_or_default()
     }
 
     pub fn encode_mouse_button(
@@ -2463,24 +2485,6 @@ mod tests {
         );
 
         assert_eq!(encoded, b"a");
-    }
-
-    #[test]
-    fn ghostty_char_keys_still_use_gmux_encoding() {
-        let (tx, _rx) = mpsc::channel(4);
-        let mut terminal = crate::ghostty::Terminal::new(80, 24, 0).unwrap();
-        terminal.write(b"\x1b[>1u");
-        let pane = GhosttyPaneTerminal::new(terminal, tx).unwrap();
-
-        let encoded = pane.encode_terminal_key(
-            crate::input::TerminalKey::new(
-                crossterm::event::KeyCode::Char('a'),
-                crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::SHIFT,
-            ),
-            crate::input::KeyboardProtocol::Legacy,
-        );
-
-        assert_eq!(encoded, vec![1]);
     }
 
     #[test]

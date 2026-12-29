@@ -94,7 +94,7 @@ pub fn parse_raw_input_bytes_sync(data: &[u8]) -> Vec<RawInputEvent> {
 use std::os::fd::AsRawFd;
 use tokio::sync::mpsc;
 
-use crate::input::{parse_terminal_key_sequence, TerminalKey};
+use crate::input::{parse_kitty_composed_text, parse_terminal_key_sequence, TerminalKey};
 use crate::terminal_theme::{parse_default_color_response, DefaultColorKind, RgbColor};
 
 const ESC: u8 = 0x1b;
@@ -132,17 +132,26 @@ impl RawInputFramer {
     fn events_from_chunks(chunks: Vec<Vec<u8>>) -> Vec<RawInputEvent> {
         chunks
             .into_iter()
-            .filter_map(|chunk| {
+            .flat_map(|chunk| {
                 if chunk.as_slice() == [ESC] {
-                    return Some(RawInputEvent::Key(TerminalKey::new(
+                    return vec![RawInputEvent::Key(TerminalKey::new(
                         crossterm::event::KeyCode::Esc,
                         KeyModifiers::empty(),
-                    )));
+                    ))];
                 }
-                extract_one_event(&chunk).map(|(event, _consumed)| {
-                    tracing::debug!(raw_bytes = ?chunk, event = ?event, "raw input event parsed");
-                    event
-                })
+                if let Some(keys) = std::str::from_utf8(&chunk)
+                    .ok()
+                    .and_then(parse_kitty_composed_text)
+                {
+                    return keys.into_iter().map(RawInputEvent::Key).collect();
+                }
+                extract_one_event(&chunk)
+                    .map(|(event, _consumed)| {
+                        tracing::debug!(raw_bytes = ?chunk, event = ?event, "raw input event parsed");
+                        event
+                    })
+                    .into_iter()
+                    .collect()
             })
             .collect()
     }
@@ -1691,5 +1700,21 @@ mod tests {
 
         assert_eq!(chunks.len(), 11);
         assert!(framer.flush_timeout().is_empty());
+    }
+
+    #[test]
+    fn composed_text_becomes_one_key_per_character() {
+        let events = parse_raw_input_bytes_sync("\x1b[0;;20320:22909uq".as_bytes());
+        let text: String = events
+            .into_iter()
+            .map(|event| match event {
+                RawInputEvent::Key(TerminalKey {
+                    code: KeyCode::Char(c),
+                    ..
+                }) => c,
+                event => panic!("unexpected event {event:?}"),
+            })
+            .collect();
+        assert_eq!(text, "你好q");
     }
 }

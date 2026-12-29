@@ -318,6 +318,10 @@ impl TerminalRuntime {
         self.0.encode_terminal_key(key)
     }
 
+    pub fn key_reporting(&self) -> crate::ghostty::KeyReporting {
+        self.0.key_reporting()
+    }
+
     pub async fn send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::SendError<Bytes>> {
         self.0.send_bytes(bytes).await
     }

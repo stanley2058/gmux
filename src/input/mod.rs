@@ -10,4 +10,4 @@ pub use model::{
     host_modify_other_keys_mode, ime_compatible_keyboard_enhancement_flags, KeyboardProtocol,
     MouseProtocolEncoding, MouseProtocolMode, TerminalKey,
 };
-pub use parse::parse_terminal_key_sequence;
+pub use parse::{parse_kitty_composed_text, parse_terminal_key_sequence};

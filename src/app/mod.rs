@@ -255,6 +255,7 @@ pub struct App {
     pub(crate) last_render_at: Option<Instant>,
     pub(crate) suppressed_repeat_keys:
         HashSet<(crossterm::event::KeyCode, crossterm::event::KeyModifiers)>,
+    pub(crate) held_keys: input::HeldKeys,
     pub render_notify: Arc<Notify>,
     pub render_dirty: Arc<AtomicBool>,
     pub(crate) full_redraw_pending: bool,
@@ -610,6 +611,7 @@ impl App {
             persist_pane_history: config.experimental.pane_history,
             last_render_at: None,
             suppressed_repeat_keys: HashSet::new(),
+            held_keys: input::HeldKeys::default(),
             api_rx,
             event_hub,
             last_focus,
@@ -1259,8 +1261,19 @@ impl App {
             match event {
                 crate::raw_input::RawInputEvent::Key(key) => {
                     let key_id = repeat_key_identity(&key);
+                    match self.pass_through_key_event(key) {
+                        input::PassThrough::NotApplicable => {}
+                        outcome => {
+                            if let input::PassThrough::Forwarded { terminal_id } = outcome {
+                                self.arm_input_render_bypass();
+                                result.record_forwarded_terminal(terminal_id);
+                            }
+                            continue;
+                        }
+                    }
                     match key.kind {
                         crossterm::event::KeyEventKind::Press => {
+                            self.held_keys.press(&key, None);
                             if self.state.mode == Mode::Terminal {
                                 self.suppressed_repeat_keys.remove(&key_id);
                                 match self.handle_terminal_key_headless(key) {
@@ -1274,7 +1287,7 @@ impl App {
                                 }
                             } else {
                                 self.suppressed_repeat_keys.insert(key_id);
-                                self.handle_non_terminal_key(key);
+                                self.handle_non_terminal_key(key.as_typed());
                                 result.visual_change = true;
                             }
                         }
@@ -1295,9 +1308,7 @@ impl App {
                             // Repeats in non-terminal modes are ignored
                             // (same as monolithic behavior).
                         }
-                        crossterm::event::KeyEventKind::Release => {
-                            self.suppressed_repeat_keys.remove(&key_id);
-                        }
+                        crossterm::event::KeyEventKind::Release => {}
                     }
                 }
                 crate::raw_input::RawInputEvent::Mouse(mouse) => {

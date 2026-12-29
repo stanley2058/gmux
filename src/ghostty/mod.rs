@@ -2113,6 +2113,11 @@ impl KeyEvent {
         let _ = unsafe { ffi::ghostty_key_event_set_mods(self.raw, mods) };
     }
 
+    /// Modifiers that were already used to produce the text of this event.
+    pub fn set_consumed_mods(&mut self, mods: u16) {
+        let _ = unsafe { ffi::ghostty_key_event_set_consumed_mods(self.raw, mods) };
+    }
+
     pub fn set_utf8(&mut self, text: &str) {
         let text = text.to_owned();
         let borrowed = ffi::GhosttyString {
@@ -2135,19 +2140,53 @@ impl Drop for KeyEvent {
     }
 }
 
+/// What the program in the terminal asked to receive for key events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyReporting {
+    pub kitty_flags: u8,
+    /// xterm modifyOtherKeys mode 2.
+    pub modify_other_keys: bool,
+}
+
+impl KeyReporting {
+    pub fn is_legacy(self) -> bool {
+        self == Self::default()
+    }
+
+    pub fn reports_releases(self) -> bool {
+        self.kitty_flags & ffi::GHOSTTY_KITTY_KEY_REPORT_EVENTS as u8 != 0
+    }
+
+    pub fn reports_all_keys(self) -> bool {
+        self.kitty_flags & ffi::GHOSTTY_KITTY_KEY_REPORT_ALL as u8 != 0
+    }
+}
+
 pub struct KeyEncoder {
     raw: ffi::GhosttyKeyEncoder,
+    reporting: KeyReporting,
 }
 
 impl KeyEncoder {
     pub fn new() -> Result<Self, Error> {
         let mut raw = ptr::null_mut();
         unsafe { ffi::ghostty_key_encoder_new(ptr::null(), &mut raw).into_result()? };
-        Ok(Self { raw })
+        Ok(Self {
+            raw,
+            reporting: KeyReporting::default(),
+        })
     }
 
     pub fn set_from_terminal(&mut self, terminal: &Terminal) {
         let _ = unsafe { ffi::ghostty_key_encoder_set_from_terminal(self.raw, terminal.raw()) };
+        self.reporting = KeyReporting {
+            kitty_flags: terminal.kitty_keyboard_flags().unwrap_or_default(),
+            modify_other_keys: terminal.modify_other_keys().unwrap_or_default(),
+        };
+    }
+
+    pub fn reporting(&self) -> KeyReporting {
+        self.reporting
     }
 
     pub fn encode(&mut self, event: &KeyEvent) -> Result<Vec<u8>, Error> {

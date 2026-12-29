@@ -30,6 +30,22 @@ impl TerminalKey {
         self
     }
 
+    /// The key as a host that sends plain text for typed characters reports it.
+    /// The gmux interface expects this form.
+    pub fn as_typed(self) -> Self {
+        match self.shifted_codepoint.and_then(char::from_u32) {
+            Some(c) if self.modifiers == KeyModifiers::SHIFT => {
+                let modifiers = if c.is_ascii_uppercase() {
+                    KeyModifiers::SHIFT
+                } else {
+                    KeyModifiers::empty()
+                };
+                Self::new(KeyCode::Char(c), modifiers).with_kind(self.kind)
+            }
+            _ => self,
+        }
+    }
+
     pub fn as_key_event(self) -> KeyEvent {
         KeyEvent::new_with_kind(self.code, self.modifiers, self.kind)
     }
