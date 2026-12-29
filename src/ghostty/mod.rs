@@ -507,7 +507,7 @@ fn decode_png_rgba(bytes: &[u8]) -> Option<DecodedPng> {
     let rgba_len = (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(PNG_RGBA_CHANNELS)?;
-    let decoded_len = reader.output_buffer_size();
+    let decoded_len = reader.output_buffer_size()?;
     if rgba_len > PNG_MAX_DECODED_BYTES || decoded_len > PNG_MAX_DECODED_BYTES {
         return None;
     }
@@ -524,7 +524,7 @@ fn decode_png_rgba(bytes: &[u8]) -> Option<DecodedPng> {
         png::ColorType::Rgba => buf,
         png::ColorType::Rgb => {
             let mut out = try_vec_with_capacity(rgba_len)?;
-            for rgb in buf.chunks_exact(3) {
+            for rgb in buf.as_chunks::<3>().0 {
                 out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
             out
@@ -538,7 +538,7 @@ fn decode_png_rgba(bytes: &[u8]) -> Option<DecodedPng> {
         }
         png::ColorType::GrayscaleAlpha => {
             let mut out = try_vec_with_capacity(rgba_len)?;
-            for ga in buf.chunks_exact(2) {
+            for ga in buf.as_chunks::<2>().0 {
                 out.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
             }
             out

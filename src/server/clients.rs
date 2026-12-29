@@ -213,15 +213,6 @@ impl ClientConnection {
         self.is_full_app_client() && !self.read_only
     }
 
-    pub(crate) fn parse_input(&mut self, data: &[u8]) -> Vec<crate::raw_input::RawInputEvent> {
-        let mut events = self.raw_input.push(data);
-        // The thin client only forwards a bare ESC after its local input timeout.
-        if data == b"\x1b" {
-            events.extend(self.raw_input.flush_timeout());
-        }
-        events
-    }
-
     /// Whether the detach keys were pressed. They are the only keys a read-only
     /// client has, and app state must not learn about them.
     pub(crate) fn read_only_detach_requested(

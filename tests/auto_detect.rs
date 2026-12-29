@@ -16,7 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde_json::Value;
 use support::{
-    cleanup_test_base, register_runtime_dir, register_spawned_gmux_pid, unregister_spawned_gmux_pid,
+    cleanup_test_base, register_runtime_dir, register_spawned_gmux_pid, server_log_path,
+    unregister_spawned_gmux_pid, wait_for_log_occurrence_count,
 };
 
 fn unique_test_dir() -> PathBuf {
@@ -228,6 +229,15 @@ fn wait_for_log_contains(path: &Path, needle: &str, timeout: Duration) {
     );
 }
 
+fn wait_for_server_log(config_home: &Path, needle: &str, count: usize) {
+    let path = server_log_path(config_home);
+    assert!(
+        wait_for_log_occurrence_count(&path, needle, count, Duration::from_secs(10)),
+        "server log should contain {count} {needle:?} entries:\n{}",
+        fs::read_to_string(&path).unwrap_or_default()
+    );
+}
+
 fn run_cli(socket_path: &Path, args: &[&str]) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_gmux"));
     command.args(args);
@@ -339,8 +349,7 @@ fn auto_detect_server_running_attaches_directly() {
     // Run `gmux` (no subcommand) — should detect the running server and attach.
     let client = spawn_gmux_auto(&config_home, &runtime_dir, &api_socket, &client_socket);
 
-    // Wait a moment for the client to attach.
-    thread::sleep(Duration::from_millis(500));
+    wait_for_server_log(&config_home, "client connected", 1);
 
     // Verify the client is running.
     let client_pid = client.child.process_id().expect("client should have PID");
@@ -524,12 +533,12 @@ fn auto_detect_server_persists_and_reattaches() {
 
     // Kill the first client.
     let client1_pid = client1.child.process_id().expect("client1 should have PID");
+    wait_for_server_log(&config_home, "client connected", 1);
     let _ = client1.child.kill();
     let _ = wait_for_pid_exit(client1_pid, Duration::from_secs(2));
     drop(client1);
 
-    // Wait a moment for the server to process the disconnect.
-    thread::sleep(Duration::from_millis(500));
+    wait_for_server_log(&config_home, "client disconnected", 1);
 
     // Verify server is still running after client exit — the API should
     // still respond because the server is a separate daemon process.
@@ -547,7 +556,7 @@ fn auto_detect_server_persists_and_reattaches() {
 
     // Run `gmux` again — should detect the running server and reattach.
     let client2 = spawn_gmux_auto(&config_home, &runtime_dir, &api_socket, &client_socket);
-    thread::sleep(Duration::from_millis(500));
+    wait_for_server_log(&config_home, "client connected", 2);
 
     // Verify the new client is running.
     let client2_pid = client2.child.process_id().expect("client2 should have PID");

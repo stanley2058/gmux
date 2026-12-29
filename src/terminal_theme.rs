@@ -50,17 +50,17 @@ pub fn parse_default_color_response(sequence: &str) -> Option<(DefaultColorKind,
 fn parse_rgb_color(value: &str) -> Option<RgbColor> {
     if let Some(rgb) = value.strip_prefix("rgb:") {
         let mut parts = rgb.split('/');
-        return Some(RgbColor {
+        let color = RgbColor {
             r: parse_hex_component(parts.next()?)?,
             g: parse_hex_component(parts.next()?)?,
             b: parse_hex_component(parts.next()?)?,
-        })
-        .filter(|_| parts.next().is_none());
+        };
+        return parts.next().is_none().then_some(color);
     }
 
     if let Some(hex) = value.strip_prefix('#') {
         let digits = hex.len() / 3;
-        if !matches!(digits, 1..=4) || hex.len() != digits * 3 {
+        if !hex.is_ascii() || !matches!(digits, 1..=4) || hex.len() != digits * 3 {
             return None;
         }
         return Some(RgbColor {
@@ -102,6 +102,14 @@ mod tests {
                     b: 0xee,
                 },
             ))
+        );
+    }
+
+    #[test]
+    fn rejects_hash_response_with_multibyte_characters() {
+        assert_eq!(
+            parse_default_color_response("\x1b]11;#1\u{597d}23\u{7}"),
+            None
         );
     }
 

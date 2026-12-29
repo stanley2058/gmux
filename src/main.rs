@@ -48,17 +48,21 @@ mod sync;
 mod terminal;
 mod terminal_notify;
 mod terminal_theme;
+#[cfg(test)]
+mod test_rng;
 mod ui;
 mod update;
 mod workspace;
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    pub(crate) fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+    /// Held by every test that reads or changes the process environment. A test that fails
+    /// while holding it must not fail the others, so poisoning is ignored.
+    pub(crate) fn env_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

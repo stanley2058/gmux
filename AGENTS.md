@@ -28,6 +28,18 @@ Use `just test-fast` for the normal edit/agent feedback loop; it runs in-source 
 
 Run `just check` before committing unless a narrower validation is explicitly acceptable. Do not bypass failing checks; fix the failure or explain exactly why the narrower check is enough.
 
+Benchmarks are ignored tests that run in release mode:
+
+- `just bench-render-pipeline`: pane parsing and rendering of a dense scene
+- `just bench-input-latency`: a held key through a real server and client socket
+- `just bench-input-latency-synthetic`, `just bench-cursor-latency-synthetic`: the same path in one process
+- `just bench-host-scroll-latency`, `just bench-copy-scrollback-latency`: movement through long scrollback
+- `just bench-all`: all of the above. CI runs it to prove that they still work, not for its timings.
+
+Compare against the parent commit on an idle machine and repeat runs, because single runs differ by 10% or more. `GMUX_RENDER_PROF=1` gives the same stages for a live server.
+
+Seeded property tests cover input parsing, wire decoding, and the VT parser. Set `GMUX_FUZZ_CASES` to run more cases and `GMUX_FUZZ_SEED` to repeat a reported seed. `just stress-vt` runs the VT parser test for longer.
+
 Unit tests live next to the code (`#[cfg(test)] mod tests`). New `AppState` or `Workspace` behavior should be testable with `AppState::test_new()` and `Workspace::test_new()` without PTYs.
 
 The vendored `libghostty-vt` build requires the exact Zig version in `vendor/zig-version`. If `vendor/zig-<version>/zig` is absent and `zig` on `PATH` is another version, run `just bootstrap-zig` before `just check`. The downloaded Zig tree is intentionally gitignored; `build.rs` uses it automatically when `ZIG` is unset. To change the version, update `vendor/zig-version` and the hashes in `vendor/zig-checksums.txt`; nothing else names it.

@@ -11,19 +11,19 @@ fail() {
     exit 1
 }
 
-run_quiet_test_fast() {
+run_quiet_check() {
     local log
-    log="$(mktemp "${TMPDIR:-/tmp}/gmux-release-test-fast.XXXXXX.log")"
+    log="$(mktemp "${TMPDIR:-/tmp}/gmux-release-check.XXXXXX.log")"
 
-    printf 'running just test-fast...'
-    if just --quiet test-fast >"$log" 2>&1; then
+    printf 'running just check...'
+    if just --quiet check >"$log" 2>&1; then
         rm -f "$log"
         printf ' ok\n'
         return 0
     fi
 
     printf ' failed\n' >&2
-    printf 'just test-fast output:\n' >&2
+    printf 'just check output:\n' >&2
     sed 's/^/  /' "$log" >&2
     printf 'full log: %s\n' "$log" >&2
     exit 1
@@ -143,7 +143,7 @@ if [ "$lock_version" != "$version" ]; then
     fail "Cargo.lock gmux version is $lock_version, expected $version"
 fi
 
-run_quiet_test_fast
+run_quiet_check
 
 git add Cargo.toml Cargo.lock
 git commit -m "chore: bump version to $version"

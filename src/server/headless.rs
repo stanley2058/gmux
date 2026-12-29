@@ -1877,7 +1877,7 @@ impl HeadlessServer {
         let Some(client) = self.clients.get_mut(&client_id) else {
             return false;
         };
-        let events = client.parse_input(data);
+        let events = client.raw_input.push_client_chunk(data);
         if client.read_only_detach_requested(&events, &self.server_keybindings) {
             info!(client_id, "read-only client detach requested via keybind");
             self.detach_client(client_id);
@@ -2158,7 +2158,7 @@ impl HeadlessServer {
                     return false;
                 }
                 let events = if let Some(client) = self.clients.get_mut(&client_id) {
-                    client.parse_input(&data)
+                    client.raw_input.push_client_chunk(&data)
                 } else {
                     Vec::new()
                 };
@@ -4095,7 +4095,7 @@ mod tests {
     }
 
     fn default_session_env_guard() -> std::sync::MutexGuard<'static, ()> {
-        let guard = crate::test_support::env_lock().lock().unwrap();
+        let guard = crate::test_support::env_lock();
         std::env::remove_var(crate::session::SESSION_ENV_VAR);
         crate::session::clear_explicit_session_for_test();
         guard
@@ -5879,7 +5879,7 @@ new_tab = "prefix+t"
                 .unwrap_or(0)
         ));
         std::fs::write(&path, "onboarding = false\n").unwrap();
-        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
         let mut server = test_headless_server();
@@ -5947,7 +5947,7 @@ next_tab = ""
             "onboarding = false\n[keys]\nnew_tab = \"x\"\n[ui.toast]\ndelivery = \"off\"\n",
         )
         .unwrap();
-        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
         let mut server = test_headless_server();
@@ -8021,7 +8021,7 @@ next_tab = ""
                 .render_actor
                 .as_ref()
                 .unwrap()
-                .terminal_seq()
+                .wait_for_terminal_seq(Duration::from_secs(5))
                 .unwrap(),
             1
         );
@@ -8037,7 +8037,7 @@ next_tab = ""
                 .render_actor
                 .as_ref()
                 .unwrap()
-                .terminal_seq()
+                .wait_for_terminal_seq(Duration::from_secs(5))
                 .unwrap(),
             1
         );
@@ -8223,7 +8223,7 @@ next_tab = ""
                 .render_actor
                 .as_ref()
                 .unwrap()
-                .terminal_seq()
+                .wait_for_terminal_seq(Duration::from_secs(5))
                 .unwrap(),
             1
         );
@@ -8274,7 +8274,7 @@ next_tab = ""
                 .render_actor
                 .as_ref()
                 .unwrap()
-                .terminal_seq()
+                .wait_for_terminal_seq(Duration::from_secs(5))
                 .unwrap(),
             1
         );

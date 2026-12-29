@@ -91,6 +91,10 @@ pub(crate) fn read_limited_reader(
     }
 }
 
+/// Whether host terminals commonly encode Alt+arrow as `ESC ESC [ A`, as Terminal.app and
+/// iTerm2 do. Elsewhere a doubled escape is an Escape press followed by another key.
+pub(crate) const HOST_SENDS_DOUBLED_ESCAPE_FOR_ALT: bool = cfg!(target_os = "macos");
+
 #[cfg(unix)]
 mod anonymous_file;
 #[cfg(unix)]

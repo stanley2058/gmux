@@ -191,9 +191,7 @@ mod tests {
     impl TestApp {
         /// App with one tab per pane and its own session directory.
         fn new(name: &str, panes: usize) -> Self {
-            let env = crate::test_support::env_lock()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let env = crate::test_support::env_lock();
             let dir = std::env::temp_dir()
                 .join(format!("gmux-app-session-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
