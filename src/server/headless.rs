@@ -48,6 +48,7 @@ use crate::server::clients::{
     events_include_interaction, latest_app_client, render_targets, terminal_attach_client_ids,
     ClientConnection, ClientConnectionMode,
 };
+use crate::server::input_queue::{self, InputReceiver, InputSender};
 use crate::server::keybindings::{app_keybindings, apply_keybindings};
 use crate::server::notifications::{should_forward_toast_to_clients, toast_notify_kind};
 use crate::server::render_snapshot::{AppFrameSnapshot, ServerRenderDebug};
@@ -165,8 +166,12 @@ const CLIENT_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const FOCUSED_INPUT_LATENCY_WINDOW: Duration = Duration::from_millis(50);
 const LATENCY_BACKGROUND_RENDER_INTERVAL: Duration = Duration::from_millis(100);
 const LATENCY_OPPORTUNISTIC_PATCH_BUDGET: Duration = Duration::from_millis(2);
+/// What a client sends for the Escape key itself. Joined with what follows, it
+/// would turn into an Alt chord.
+const LONE_ESCAPE: &[u8] = b"\x1b";
 /// Keep continuous input bursts from monopolizing the loop and starving render.
 const PRIORITY_INPUT_DRAIN_LIMIT: usize = 64;
+const PRIORITY_INPUT_DRAIN_BYTES: usize = 16 * 1024;
 
 // ---------------------------------------------------------------------------
 // Headless server
@@ -219,9 +224,9 @@ pub struct HeadlessServer {
     /// Sender for server events (cloned for each client thread).
     server_event_tx: mpsc::Sender<ServerEvent>,
     /// High-priority input events from client reader threads.
-    server_input_rx: mpsc::UnboundedReceiver<ServerEvent>,
+    server_input_rx: InputReceiver,
     /// Sender for high-priority input events.
-    server_input_tx: mpsc::UnboundedSender<ServerEvent>,
+    server_input_tx: InputSender,
     /// Pane whose recent input owns the short focused-render latency window.
     focused_input_pane_id: Option<crate::layout::PaneId>,
     /// Deadline after which background panes return to normal render cadence.
@@ -305,6 +310,13 @@ fn apply_terminal_attach_input(
         .map_err(|err| format!("terminal attach input failed: {err}"))
 }
 
+/// Input taken from the queue in one drain.
+#[derive(Default)]
+struct DrainedInput {
+    events: usize,
+    bytes: usize,
+}
+
 impl HeadlessServer {
     /// Creates and starts the headless server.
     ///
@@ -333,7 +345,7 @@ impl HeadlessServer {
 
         // Channel for server events from client threads.
         let (server_event_tx, server_event_rx) = mpsc::channel(64);
-        let (server_input_tx, server_input_rx) = mpsc::unbounded_channel();
+        let (server_input_tx, server_input_rx) = input_queue::channel();
         let server_keybindings = app_keybindings(&app);
         let (server_config_diagnostic, server_config_diagnostic_without_keybindings) =
             server_config_diagnostic_summaries(config_diagnostics);
@@ -1286,22 +1298,30 @@ impl HeadlessServer {
         )
     }
 
+    /// Takes the next input event unless this drain already took enough.
+    fn next_priority_input_event(&mut self, drained: &mut DrainedInput) -> Option<ServerEvent> {
+        if drained.events >= PRIORITY_INPUT_DRAIN_LIMIT
+            || drained.bytes >= PRIORITY_INPUT_DRAIN_BYTES
+        {
+            return None;
+        }
+        let event = self.server_input_rx.try_recv().ok()?;
+        drained.events += 1;
+        if let ServerEvent::ClientInput { data, .. } = &event {
+            drained.bytes += data.len();
+        }
+        Some(event)
+    }
+
     /// Drains high-priority client input before normal server work.
     fn drain_priority_input_events(&mut self) -> bool {
         let mut changed = false;
         let mut pending = None;
-        let mut drained = 0usize;
-        loop {
-            let Some(ev) = pending.take().or_else(|| {
-                if drained >= PRIORITY_INPUT_DRAIN_LIMIT {
-                    return None;
-                }
-                let ev = self.server_input_rx.try_recv().ok()?;
-                drained = drained.saturating_add(1);
-                Some(ev)
-            }) else {
-                break;
-            };
+        let mut drained = DrainedInput::default();
+        while let Some(ev) = pending
+            .take()
+            .or_else(|| self.next_priority_input_event(&mut drained))
+        {
             let ev = self.coalesce_priority_input_event(ev, &mut pending, &mut drained);
             changed |= self.handle_server_event(ev);
         }
@@ -1312,7 +1332,7 @@ impl HeadlessServer {
         &mut self,
         event: ServerEvent,
         pending: &mut Option<ServerEvent>,
-        drained: &mut usize,
+        drained: &mut DrainedInput,
     ) -> ServerEvent {
         match event {
             ServerEvent::ClientInput {
@@ -1320,17 +1340,18 @@ impl HeadlessServer {
                 mut data,
                 received_at,
             } => {
-                while *drained < PRIORITY_INPUT_DRAIN_LIMIT {
-                    let Ok(next) = self.server_input_rx.try_recv() else {
-                        break;
-                    };
-                    *drained = (*drained).saturating_add(1);
+                while let Some(next) = self.next_priority_input_event(drained) {
                     match next {
                         ServerEvent::ClientInput {
                             client_id: next_client_id,
                             data: next_data,
                             ..
-                        } if next_client_id == client_id => data.extend(next_data),
+                        } if next_client_id == client_id
+                            && data != LONE_ESCAPE
+                            && next_data != LONE_ESCAPE =>
+                        {
+                            data.extend(next_data)
+                        }
                         other => {
                             *pending = Some(other);
                             break;
@@ -1353,11 +1374,7 @@ impl HeadlessServer {
                 modifiers,
             } if self.terminal_attach_scroll_uses_host_scroll(client_id) => {
                 let mut total_lines = lines.max(1);
-                while *drained < PRIORITY_INPUT_DRAIN_LIMIT {
-                    let Ok(next) = self.server_input_rx.try_recv() else {
-                        break;
-                    };
-                    *drained = (*drained).saturating_add(1);
+                while let Some(next) = self.next_priority_input_event(drained) {
                     match next {
                         ServerEvent::ClientAttachScroll {
                             client_id: next_client_id,
@@ -1928,7 +1945,7 @@ impl HeadlessServer {
                 let events = if let Some(client) = self.clients.get_mut(&client_id) {
                     let mut events = client.raw_input.push(&data);
                     // The thin client only forwards a bare ESC after its local input timeout.
-                    if data.as_slice() == b"\x1b" {
+                    if data == LONE_ESCAPE {
                         events.extend(client.raw_input.flush_timeout());
                     }
                     events
@@ -3548,7 +3565,7 @@ mod tests {
             .set_nonblocking(true)
             .expect("set listener nonblocking");
         let (server_event_tx, server_event_rx) = mpsc::channel(64);
-        let (server_input_tx, server_input_rx) = mpsc::unbounded_channel();
+        let (server_input_tx, server_input_rx) = input_queue::channel();
         let server_keybindings = app_keybindings(&app);
 
         HeadlessServer {
@@ -5541,6 +5558,34 @@ next_tab = ""
 
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+    }
+
+    #[test]
+    fn escape_key_is_not_joined_with_the_next_key() {
+        let mut server = test_headless_server();
+        for data in [&b"a"[..], b"b", b"\x1b", b"c", b"d"] {
+            server
+                .server_input_tx
+                .send(ServerEvent::ClientInput {
+                    client_id: 1,
+                    data: data.to_vec(),
+                    received_at: Instant::now(),
+                })
+                .expect("queue input");
+        }
+        let mut drained = DrainedInput::default();
+        let mut pending = None;
+        let mut joined = Vec::new();
+        while let Some(event) = pending
+            .take()
+            .or_else(|| server.next_priority_input_event(&mut drained))
+        {
+            match server.coalesce_priority_input_event(event, &mut pending, &mut drained) {
+                ServerEvent::ClientInput { data, .. } => joined.push(data),
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        assert_eq!(joined, [&b"ab"[..], b"\x1b", b"cd"]);
     }
 
     #[test]

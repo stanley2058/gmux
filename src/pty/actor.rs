@@ -7,16 +7,14 @@ use std::{
 };
 
 use bytes::Bytes;
-use tokio::sync::mpsc::{self, error::TryRecvError as DataTryRecvError};
+use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use crate::pty::fd;
+use crate::pty::{fd, write_queue::WriteQueue};
 
-#[cfg(not(test))]
-const ACTOR_POLL_MS: i32 = 50;
-#[cfg(test)]
-const ACTOR_POLL_MS: i32 = 1000;
-const ACTOR_COMMAND_BUFFER: usize = 1024;
+// Everything that gives the actor work also wakes it, and dropping the last
+// handle closes the wake pipe.
+const POLL_FOREVER: i32 = -1;
 const ACTOR_WRITE_CHUNK_BUDGET_PER_TURN: usize = 8;
 const ACTOR_WRITE_BYTE_BUDGET_PER_TURN: usize = 64 * 1024;
 const HANDOFF_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -94,10 +92,6 @@ pub(crate) struct PtyIoActorConfig {
     pub on_reader_exit: Option<ReaderExitCallback>,
 }
 
-enum PtyIoDataCommand {
-    WriteUserInput(Bytes),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingWriteSource {
     UserInput,
@@ -121,76 +115,32 @@ enum PtyIoControlCommand {
 
 #[derive(Clone)]
 pub(crate) struct PtyIoActorHandle {
-    data_tx: mpsc::Sender<PtyIoDataCommand>,
+    user_writes: WriteQueue,
     control_tx: std_mpsc::Sender<PtyIoControlCommand>,
+    // Dropped after `control_tx`, so the actor sees that no handle is left.
     wake: fd::WakeWriter,
-    user_writes: Arc<Mutex<UserWriteGate>>,
     controls: Arc<Mutex<SharedPtyControls>>,
 }
 
-#[derive(Debug)]
-struct UserWriteGate {
-    accepting: bool,
-}
-
 impl PtyIoActorHandle {
+    /// Queues all of `bytes`, waiting while the program is far behind.
     pub(crate) async fn write_user_input(
         &self,
         bytes: Bytes,
     ) -> Result<(), mpsc::error::SendError<Bytes>> {
-        {
-            let user_writes = self
-                .user_writes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !user_writes.accepting {
-                return Err(mpsc::error::SendError(bytes));
-            }
-        }
-
-        let permit = match self.data_tx.reserve().await {
-            Ok(permit) => permit,
-            Err(_) => return Err(mpsc::error::SendError(bytes)),
-        };
-
-        let user_writes = self
-            .user_writes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !user_writes.accepting {
-            return Err(mpsc::error::SendError(bytes));
-        }
-        permit.send(PtyIoDataCommand::WriteUserInput(bytes));
+        self.user_writes.push(bytes).await?;
         self.wake_actor();
         Ok(())
     }
 
+    /// Queues all of `bytes`, or none if the program is far behind.
     pub(crate) fn try_write_user_input(
         &self,
         bytes: Bytes,
     ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
-        let user_writes = self
-            .user_writes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !user_writes.accepting {
-            return Err(mpsc::error::TrySendError::Closed(bytes));
-        }
-        match self
-            .data_tx
-            .try_send(PtyIoDataCommand::WriteUserInput(bytes))
-        {
-            Ok(()) => {
-                self.wake_actor();
-                Ok(())
-            }
-            Err(mpsc::error::TrySendError::Full(PtyIoDataCommand::WriteUserInput(bytes))) => {
-                Err(mpsc::error::TrySendError::Full(bytes))
-            }
-            Err(mpsc::error::TrySendError::Closed(PtyIoDataCommand::WriteUserInput(bytes))) => {
-                Err(mpsc::error::TrySendError::Closed(bytes))
-            }
-        }
+        self.user_writes.try_push(bytes)?;
+        self.wake_actor();
+        Ok(())
     }
 
     pub(crate) fn resize(
@@ -243,25 +193,12 @@ impl PtyIoActorHandle {
 
     pub(crate) fn begin_handoff(&self, timeout: Duration) -> std::io::Result<()> {
         let (reply_tx, reply_rx) = std_mpsc::channel();
-        {
-            let mut user_writes = self
-                .user_writes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            user_writes.accepting = false;
-            if self
-                .control_tx
-                .send(PtyIoControlCommand::BeginHandoff(reply_tx))
-                .is_err()
-            {
-                user_writes.accepting = true;
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "pty actor closed",
-                ));
-            }
-            self.wake_actor();
-        }
+        // Closed first, so the actor writes everything that was accepted.
+        self.user_writes.set_accepting(false);
+        self.control_tx
+            .send(PtyIoControlCommand::BeginHandoff(reply_tx))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pty actor closed"))?;
+        self.wake_actor();
         match reply_rx.recv_timeout(timeout) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(err)) => {
@@ -314,23 +251,13 @@ impl PtyIoActorHandle {
             )
         })?;
         if result.is_ok() {
-            let mut user_writes = self
-                .user_writes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            user_writes.accepting = true;
+            self.user_writes.set_accepting(true);
         }
         result
     }
 
     pub(crate) fn release_after_commit(&self) -> std::io::Result<()> {
-        {
-            let mut user_writes = self
-                .user_writes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            user_writes.accepting = false;
-        }
+        self.user_writes.set_accepting(false);
         let (reply_tx, reply_rx) = std_mpsc::channel();
         self.control_tx
             .send(PtyIoControlCommand::ReleaseAfterCommit(reply_tx))
@@ -345,13 +272,7 @@ impl PtyIoActorHandle {
     }
 
     pub(crate) fn shutdown(&self) {
-        {
-            let mut user_writes = self
-                .user_writes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            user_writes.accepting = false;
-        }
+        self.user_writes.set_accepting(false);
         if self.control_tx.send(PtyIoControlCommand::Shutdown).is_ok() {
             self.wake_actor();
         }
@@ -378,25 +299,21 @@ impl PtyIoActor {
         fd::set_cloexec(config.master_fd.as_raw_fd())?;
         fd::set_nonblocking(config.master_fd.as_raw_fd())?;
 
-        let (data_tx, data_rx) = mpsc::channel(ACTOR_COMMAND_BUFFER);
         let (control_tx, control_rx) = std_mpsc::channel();
         let wake_pipe = fd::create_wake_pipe()?;
-        let user_writes = Arc::new(Mutex::new(UserWriteGate {
-            accepting: !config.initially_quiesced,
-        }));
+        let user_writes = WriteQueue::new(!config.initially_quiesced);
         let controls = Arc::new(Mutex::new(SharedPtyControls::default()));
         let handle = PtyIoActorHandle {
-            data_tx,
+            user_writes: user_writes.clone(),
             control_tx,
             wake: wake_pipe.writer,
-            user_writes,
             controls: Arc::clone(&controls),
         };
 
         let mut runner = PtyIoActorRunner {
             pane_id: config.pane_id,
             file: std::fs::File::from(config.master_fd),
-            data_rx,
+            user_writes,
             control_rx,
             state: if config.initially_quiesced {
                 ActorState::Quiesced
@@ -405,6 +322,7 @@ impl PtyIoActor {
             },
             pending_writes: VecDeque::new(),
             current_write_offset: 0,
+            write_blocked: false,
             wake_read_fd: wake_pipe.read_fd,
             controls,
             debug_timings: config.debug_timings,
@@ -433,11 +351,13 @@ impl PtyIoActor {
 struct PtyIoActorRunner {
     pane_id: u32,
     file: std::fs::File,
-    data_rx: mpsc::Receiver<PtyIoDataCommand>,
+    user_writes: WriteQueue,
     control_rx: std_mpsc::Receiver<PtyIoControlCommand>,
     state: ActorState,
     pending_writes: VecDeque<PendingWrite>,
     current_write_offset: usize,
+    /// The PTY took no more input, and has not become writable since.
+    write_blocked: bool,
     wake_read_fd: OwnedFd,
     controls: Arc<Mutex<SharedPtyControls>>,
     debug_timings: Arc<Mutex<PtyDebugTimings>>,
@@ -449,16 +369,9 @@ struct PtyIoActorRunner {
 
 impl PtyIoActorRunner {
     fn run(&mut self) {
-        let mut should_exit = false;
-        while !should_exit {
-            should_exit = self.drain_commands();
-            if should_exit || self.state == ActorState::Released {
-                break;
-            }
-
+        while !self.drain_control_commands() && self.state != ActorState::Released {
             self.apply_pending_controls();
-
-            if !self.pending_writes.is_empty() {
+            if !self.write_blocked {
                 self.flush_pending_writes_once();
             }
 
@@ -466,53 +379,43 @@ impl PtyIoActorRunner {
                 let _ = poll_observer.send(());
             }
 
-            match fd::poll_pty_and_wake(
-                self.file.as_raw_fd(),
-                self.wake_read_fd.as_raw_fd(),
-                self.state == ActorState::Running,
-                !self.pending_writes.is_empty(),
-                ACTOR_POLL_MS,
-            ) {
-                Ok(readiness) => {
-                    if readiness.wake_ready {
-                        if let Err(err) = fd::drain_wake_fd(self.wake_read_fd.as_raw_fd()) {
-                            debug!(pane = self.pane_id, err = %err, "PTY actor wake drain failed");
-                            break;
-                        }
-                        should_exit = self.drain_commands();
-                        if should_exit || self.state == ActorState::Released {
-                            break;
-                        }
-                        self.apply_pending_controls();
-                    }
-                    if readiness.pty_write_ready && !self.pending_writes.is_empty() {
-                        self.flush_pending_writes_once();
-                    }
-                    if self.state == ActorState::Running
-                        && readiness.pty_read_ready
-                        && !self.read_once()
-                    {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    debug!(pane = self.pane_id, err = %err, "PTY actor poll failed");
-                    break;
-                }
+            if let Err(err) = self.wait_and_read(self.state == ActorState::Running, POLL_FOREVER) {
+                debug!(pane = self.pane_id, err = %err, "PTY actor stopping");
+                break;
             }
         }
 
+        self.user_writes.close();
         if let Some(on_reader_exit) = self.on_reader_exit.take() {
             on_reader_exit();
         }
         debug!(pane = self.pane_id, "PTY actor exiting");
     }
 
-    fn drain_commands(&mut self) -> bool {
-        if self.drain_control_commands() {
-            return true;
+    /// Waits until there is something to do and reads output. Programs may stop
+    /// reading input until their output is read, so blocked writes never keep
+    /// this from reading.
+    fn wait_and_read(&mut self, read: bool, timeout_ms: i32) -> std::io::Result<()> {
+        let readiness = fd::poll_pty_and_wake(
+            self.file.as_raw_fd(),
+            self.wake_read_fd.as_raw_fd(),
+            read,
+            !self.pending_writes.is_empty() || !self.user_writes.is_empty(),
+            timeout_ms,
+        )?;
+        if readiness.wake_ready {
+            fd::drain_wake_fd(self.wake_read_fd.as_raw_fd())?;
         }
-        self.drain_data_commands()
+        if readiness.pty_write_ready {
+            self.write_blocked = false;
+        }
+        if readiness.pty_read_ready && !self.read_once() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "PTY closed",
+            ));
+        }
+        Ok(())
     }
 
     fn drain_control_commands(&mut self) -> bool {
@@ -533,40 +436,6 @@ impl PtyIoActorRunner {
             }
         }
         should_exit
-    }
-
-    fn drain_data_commands(&mut self) -> bool {
-        let mut should_exit = false;
-        loop {
-            match self.data_rx.try_recv() {
-                Ok(command) => {
-                    if self.handle_data_command(command) {
-                        should_exit = true;
-                        break;
-                    }
-                }
-                Err(DataTryRecvError::Empty) => break,
-                Err(DataTryRecvError::Disconnected) => {
-                    should_exit = true;
-                    break;
-                }
-            }
-        }
-        should_exit
-    }
-
-    fn handle_data_command(&mut self, command: PtyIoDataCommand) -> bool {
-        match command {
-            PtyIoDataCommand::WriteUserInput(bytes) => {
-                if self.state == ActorState::Running && !bytes.is_empty() {
-                    self.pending_writes.push_back(PendingWrite {
-                        bytes,
-                        source: PendingWriteSource::UserInput,
-                    });
-                }
-            }
-        }
-        false
     }
 
     fn handle_control_command(&mut self, command: PtyIoControlCommand) -> bool {
@@ -614,7 +483,6 @@ impl PtyIoActorRunner {
     }
 
     fn begin_handoff(&mut self) -> std::io::Result<()> {
-        self.drain_pre_quiesce_commands();
         self.apply_pending_controls();
         if self.state == ActorState::Released {
             return Err(std::io::Error::new(
@@ -623,28 +491,28 @@ impl PtyIoActorRunner {
             ));
         }
         let deadline = Instant::now() + HANDOFF_DRAIN_TIMEOUT;
-        while !self.pending_writes.is_empty() {
-            if Instant::now() >= deadline {
+        loop {
+            if !self.write_blocked {
+                self.flush_pending_writes_once();
+            }
+            if self.pending_writes.is_empty() && self.user_writes.is_empty() {
+                break;
+            }
+            if !self.write_blocked {
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "timed out draining PTY writes before handoff",
                 ));
             }
-            self.flush_pending_writes_once();
+            let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            self.wait_and_read(true, timeout_ms)?;
         }
         self.state = ActorState::Quiesced;
         Ok(())
-    }
-
-    fn drain_pre_quiesce_commands(&mut self) {
-        while let Ok(PtyIoDataCommand::WriteUserInput(bytes)) = self.data_rx.try_recv() {
-            if self.state != ActorState::Released && !bytes.is_empty() {
-                self.pending_writes.push_back(PendingWrite {
-                    bytes,
-                    source: PendingWriteSource::UserInput,
-                });
-            }
-        }
     }
 
     fn apply_pending_controls(&mut self) {
@@ -708,10 +576,22 @@ impl PtyIoActorRunner {
         );
     }
 
+    /// Writes a bounded amount. User input is taken from the shared queue only
+    /// when needed, so its limit covers everything that is not being written.
     fn flush_pending_writes_once(&mut self) {
         let mut completed_chunks = 0usize;
         let mut written_bytes = 0usize;
-        while let Some(write) = self.pending_writes.front() {
+        loop {
+            if self.pending_writes.is_empty() {
+                self.pending_writes
+                    .extend(self.user_writes.pop().map(|bytes| PendingWrite {
+                        bytes,
+                        source: PendingWriteSource::UserInput,
+                    }));
+            }
+            let Some(write) = self.pending_writes.front() else {
+                break;
+            };
             if self.current_write_offset >= write.bytes.len() {
                 self.pending_writes.pop_front();
                 self.current_write_offset = 0;
@@ -730,6 +610,7 @@ impl PtyIoActorRunner {
             match self.file.write(chunk) {
                 Ok(0) => {
                     warn!(pane = self.pane_id, "PTY actor write returned zero bytes");
+                    self.write_blocked = true;
                     return;
                 }
                 Ok(written) => {
@@ -745,7 +626,7 @@ impl PtyIoActorRunner {
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    let _ = fd::poll_write_ready(self.file.as_raw_fd(), ACTOR_POLL_MS);
+                    self.write_blocked = true;
                     return;
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => return,
@@ -1009,16 +890,16 @@ mod tests {
             .expect("actor socket nonblocking");
         peer.set_read_timeout(Some(Duration::from_secs(1)))
             .expect("peer timeout");
-        let (_data_tx, data_rx) = mpsc::channel(ACTOR_COMMAND_BUFFER);
         let (_control_tx, control_rx) = std_mpsc::channel();
         let mut runner = PtyIoActorRunner {
             pane_id: 1,
             file: std::fs::File::from(unsafe { OwnedFd::from_raw_fd(actor_socket.into_raw_fd()) }),
-            data_rx,
+            user_writes: WriteQueue::new(true),
             control_rx,
             state: ActorState::Running,
             pending_writes: VecDeque::new(),
             current_write_offset: 0,
+            write_blocked: false,
             wake_read_fd: fd::create_wake_pipe().expect("wake pipe").read_fd,
             controls: Arc::new(Mutex::new(SharedPtyControls::default())),
             debug_timings: test_debug_timings(),
@@ -1052,16 +933,16 @@ mod tests {
             .expect("actor socket nonblocking");
         peer.set_read_timeout(Some(Duration::from_secs(1)))
             .expect("peer timeout");
-        let (_data_tx, data_rx) = mpsc::channel(ACTOR_COMMAND_BUFFER);
         let (_control_tx, control_rx) = std_mpsc::channel();
         let mut runner = PtyIoActorRunner {
             pane_id: 1,
             file: std::fs::File::from(unsafe { OwnedFd::from_raw_fd(actor_socket.into_raw_fd()) }),
-            data_rx,
+            user_writes: WriteQueue::new(true),
             control_rx,
             state: ActorState::Running,
             pending_writes: VecDeque::new(),
             current_write_offset: 0,
+            write_blocked: false,
             wake_read_fd: fd::create_wake_pipe().expect("wake pipe").read_fd,
             controls: Arc::new(Mutex::new(SharedPtyControls::default())),
             debug_timings: test_debug_timings(),
@@ -1147,21 +1028,14 @@ mod tests {
     }
 
     #[test]
-    fn resize_and_nudge_keep_latest_request_when_command_queue_is_full() {
-        let (data_tx, _data_rx) = mpsc::channel(1);
+    fn resize_and_nudge_keep_latest_request() {
         let (control_tx, _control_rx) = std_mpsc::channel();
-        data_tx
-            .try_send(PtyIoDataCommand::WriteUserInput(Bytes::from_static(
-                b"fill",
-            )))
-            .expect("fill command queue");
         let controls = Arc::new(Mutex::new(SharedPtyControls::default()));
         let (wake, _wake_read_fd) = test_wake_pair();
         let handle = PtyIoActorHandle {
-            data_tx,
+            user_writes: WriteQueue::new(true),
             control_tx,
             wake,
-            user_writes: Arc::new(Mutex::new(UserWriteGate { accepting: true })),
             controls: Arc::clone(&controls),
         };
 
@@ -1207,138 +1081,144 @@ mod tests {
         handle.shutdown();
     }
 
-    #[tokio::test]
-    async fn async_user_input_waits_for_queue_capacity() {
-        let (data_tx, mut data_rx) = mpsc::channel(1);
-        let (control_tx, _control_rx) = std_mpsc::channel();
-        data_tx
-            .try_send(PtyIoDataCommand::WriteUserInput(Bytes::from_static(
-                b"fill",
-            )))
-            .expect("fill data queue");
-        let (wake, _wake_read_fd) = test_wake_pair();
-        let handle = PtyIoActorHandle {
-            data_tx,
-            control_tx,
-            wake,
-            user_writes: Arc::new(Mutex::new(UserWriteGate { accepting: true })),
-            controls: Arc::new(Mutex::new(SharedPtyControls::default())),
-        };
-
-        let write = tokio::spawn(async move {
-            handle
-                .write_user_input(Bytes::from_static(b"wait-for-capacity"))
-                .await
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            !write.is_finished(),
-            "async input should wait for queue capacity"
-        );
-
-        assert!(matches!(
-            data_rx.recv().await,
-            Some(PtyIoDataCommand::WriteUserInput(_))
-        ));
-        write
-            .await
-            .expect("write task joins")
-            .expect("write succeeds after capacity opens");
-        match data_rx.recv().await {
-            Some(PtyIoDataCommand::WriteUserInput(bytes)) => {
-                assert_eq!(bytes, Bytes::from_static(b"wait-for-capacity"));
-            }
-            _ => panic!("expected queued user input"),
-        }
-    }
-
-    #[tokio::test]
-    async fn async_user_input_waiting_for_capacity_is_rejected_after_handoff_begins() {
-        let (data_tx, mut data_rx) = mpsc::channel(1);
-        let (control_tx, control_rx) = std_mpsc::channel();
-        data_tx
-            .try_send(PtyIoDataCommand::WriteUserInput(Bytes::from_static(
-                b"fill",
-            )))
-            .expect("fill data queue");
-        let (wake, _wake_read_fd) = test_wake_pair();
-        let handle = PtyIoActorHandle {
-            data_tx,
-            control_tx,
-            wake,
-            user_writes: Arc::new(Mutex::new(UserWriteGate { accepting: true })),
-            controls: Arc::new(Mutex::new(SharedPtyControls::default())),
-        };
-        let write_handle = handle.clone();
-        let write = tokio::spawn(async move {
-            write_handle
-                .write_user_input(Bytes::from_static(b"after-handoff-start"))
-                .await
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let handoff = std::thread::spawn(move || handle.begin_handoff(Duration::from_secs(1)));
-        match control_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("handoff control command")
-        {
-            PtyIoControlCommand::BeginHandoff(reply) => {
-                reply.send(Ok(())).expect("handoff waiter alive");
-            }
-            _ => panic!("expected begin handoff command"),
-        }
-        handoff
-            .join()
-            .expect("handoff thread joins")
-            .expect("handoff succeeds");
-        assert!(matches!(
-            data_rx.recv().await,
-            Some(PtyIoDataCommand::WriteUserInput(_))
-        ));
-
-        let err = write.await.expect("write task joins").expect_err(
-            "write waiting for capacity must be rejected after handoff closes the input gate",
-        );
-        assert_eq!(err.0, Bytes::from_static(b"after-handoff-start"));
-        match tokio::time::timeout(Duration::from_millis(50), data_rx.recv()).await {
-            Err(_) | Ok(None) => {}
-            Ok(Some(_)) => panic!("rejected write must not be queued"),
+    /// A pair whose actor side is a real PTY in raw mode.
+    fn raw_pty() -> (OwnedFd, std::fs::File) {
+        let (mut master, mut slave) = (-1, -1);
+        unsafe {
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                0
+            );
+            let mut attributes = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(slave, &mut attributes), 0);
+            libc::cfmakeraw(&mut attributes);
+            assert_eq!(libc::tcsetattr(slave, libc::TCSANOW, &attributes), 0);
+            (
+                OwnedFd::from_raw_fd(master),
+                std::fs::File::from_raw_fd(slave),
+            )
         }
     }
 
     #[test]
-    fn handoff_control_is_not_blocked_by_full_data_queue() {
-        let (data_tx, _data_rx) = mpsc::channel(1);
-        let (control_tx, control_rx) = std_mpsc::channel();
-        data_tx
-            .try_send(PtyIoDataCommand::WriteUserInput(Bytes::from_static(
-                b"fill",
-            )))
-            .expect("fill data queue");
-        let (wake, _wake_read_fd) = test_wake_pair();
-        let handle = PtyIoActorHandle {
-            data_tx,
-            control_tx,
-            wake,
-            user_writes: Arc::new(Mutex::new(UserWriteGate { accepting: true })),
-            controls: Arc::new(Mutex::new(SharedPtyControls::default())),
-        };
+    fn a_program_that_starts_reading_late_gets_all_input_and_its_output_is_read_meanwhile() {
+        const OUTPUT: usize = 1024 * 1024;
+        let (master_fd, mut slave) = raw_pty();
+        let (read_tx, read_rx) = std_mpsc::channel();
+        let handle = PtyIoActor::spawn(PtyIoActorConfig {
+            pane_id: 1,
+            master_fd,
+            initially_quiesced: false,
+            debug_timings: test_debug_timings(),
+            on_read: Box::new(move |bytes| {
+                let _ = read_tx.send(bytes.len());
+                PtyReadResult::empty()
+            }),
+            on_reader_exit: None,
+        })
+        .expect("actor spawn");
 
-        let handoff = std::thread::spawn(move || handle.begin_handoff(Duration::from_secs(1)));
-        match control_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("handoff control command")
-        {
-            PtyIoControlCommand::BeginHandoff(reply) => {
-                reply.send(Ok(())).expect("handoff waiter alive");
-            }
-            _ => panic!("expected begin handoff command"),
+        // An unbracketed paste arrives key by key, a bracketed one at once.
+        let keys: Vec<u8> = (0..2_500_000u32).map(|n| b'a' + (n % 26) as u8).collect();
+        let paste = vec![b'P'; 5 * 1024 * 1024];
+        for key in keys.chunks(1) {
+            handle
+                .try_write_user_input(Bytes::copy_from_slice(key))
+                .expect("key accepted");
+        }
+        handle
+            .try_write_user_input(Bytes::from(paste.clone()))
+            .expect("paste accepted");
+
+        // The program prints without reading its input.
+        slave.write_all(&vec![b'o'; OUTPUT]).expect("output");
+        let mut shown = 0;
+        while shown < OUTPUT {
+            shown += read_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("output is read while input is blocked");
         }
 
-        handoff
-            .join()
-            .expect("handoff thread joins")
-            .expect("handoff succeeds despite full data queue");
+        let mut received = vec![0; keys.len() + paste.len()];
+        slave.read_exact(&mut received).expect("input");
+        assert!(received[..keys.len()] == keys, "keys changed");
+        assert!(received[keys.len()..] == paste, "paste changed");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn dropping_the_last_handle_ends_an_idle_actor() {
+        let (master_fd, _slave) = raw_pty();
+        let (exit_tx, exit_rx) = std_mpsc::channel();
+        let (poll_tx, poll_rx) = std_mpsc::channel();
+        let handle = PtyIoActor::spawn_with_poll_observer(
+            PtyIoActorConfig {
+                pane_id: 1,
+                master_fd,
+                initially_quiesced: false,
+                debug_timings: test_debug_timings(),
+                on_read: Box::new(|_| PtyReadResult::empty()),
+                on_reader_exit: Some(Box::new(move || {
+                    let _ = exit_tx.send(());
+                })),
+            },
+            poll_tx,
+        )
+        .expect("actor spawn");
+        poll_rx.recv().expect("actor is idle");
+        drop(handle);
+        exit_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("actor exits");
+    }
+
+    #[test]
+    fn an_idle_actor_does_not_wake_up() {
+        let (poll_tx, poll_rx) = std_mpsc::channel();
+        let (_handle, _peer, _read_rx) =
+            actor_with_socket_pair_and_poll_observer(false, Some(poll_tx));
+        poll_rx.recv().expect("actor is idle");
+        assert!(poll_rx.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn handoff_waits_for_a_program_that_must_print_before_it_reads() {
+        let (master_fd, mut slave) = raw_pty();
+        let (read_tx, _read_rx) = std_mpsc::channel();
+        let handle = PtyIoActor::spawn(PtyIoActorConfig {
+            pane_id: 1,
+            master_fd,
+            initially_quiesced: false,
+            debug_timings: test_debug_timings(),
+            on_read: Box::new(move |bytes| {
+                let _ = read_tx.send(bytes.len());
+                PtyReadResult::empty()
+            }),
+            on_reader_exit: None,
+        })
+        .expect("actor spawn");
+        let input = vec![b'i'; 512 * 1024];
+        handle
+            .try_write_user_input(Bytes::from(input.clone()))
+            .expect("input accepted");
+        let program = std::thread::spawn(move || {
+            slave.write_all(&vec![b'o'; 512 * 1024]).expect("output");
+            let mut received = vec![0; input.len()];
+            slave.read_exact(&mut received).expect("input");
+            assert!(received == input);
+            slave
+        });
+        handle
+            .begin_handoff(Duration::from_secs(10))
+            .expect("handoff drains the input");
+        drop(program.join().expect("program"));
+        handle.shutdown();
     }
 
     #[test]
@@ -1349,21 +1229,20 @@ mod tests {
             .expect("actor socket nonblocking");
         peer.set_read_timeout(Some(Duration::from_secs(1)))
             .expect("peer timeout");
-        let (data_tx, data_rx) = mpsc::channel(ACTOR_COMMAND_BUFFER);
         let (_control_tx, control_rx) = std_mpsc::channel();
-        data_tx
-            .try_send(PtyIoDataCommand::WriteUserInput(Bytes::from_static(
-                b"queued-before-ack",
-            )))
+        let user_writes = WriteQueue::new(true);
+        user_writes
+            .try_push(Bytes::from_static(b"queued-before-ack"))
             .expect("queued write");
         let mut runner = PtyIoActorRunner {
             pane_id: 1,
             file: std::fs::File::from(unsafe { OwnedFd::from_raw_fd(actor_socket.into_raw_fd()) }),
-            data_rx,
+            user_writes,
             control_rx,
             state: ActorState::Running,
             pending_writes: VecDeque::new(),
             current_write_offset: 0,
+            write_blocked: false,
             wake_read_fd: fd::create_wake_pipe().expect("wake pipe").read_fd,
             controls: Arc::new(Mutex::new(SharedPtyControls::default())),
             debug_timings: test_debug_timings(),

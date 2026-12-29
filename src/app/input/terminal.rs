@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use crossterm::event::KeyCode;
+use tokio::sync::mpsc::error::TrySendError;
 use tracing::{debug, warn};
 
 use crate::{
@@ -41,11 +42,18 @@ impl App {
             PreparedTerminalInput::Ignored => return TerminalInputDispatch::Ignored,
         };
         if let Some(runtime) = self.lookup_runtime_sender(input.ws_idx, input.pane_id) {
-            if runtime.try_send_bytes(input.bytes).is_ok() {
-                self.arm_input_render_bypass();
-                return TerminalInputDispatch::Forwarded {
-                    terminal_id: input.terminal_id,
-                };
+            match runtime.try_send_bytes(input.bytes) {
+                Ok(()) => {
+                    self.arm_input_render_bypass();
+                    return TerminalInputDispatch::Forwarded {
+                        terminal_id: input.terminal_id,
+                    };
+                }
+                Err(TrySendError::Full(_)) => {
+                    self.show_refused_input_feedback();
+                    return TerminalInputDispatch::HandledByApp;
+                }
+                Err(TrySendError::Closed(_)) => {}
             }
         }
         TerminalInputDispatch::Ignored

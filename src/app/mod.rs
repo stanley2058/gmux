@@ -1338,13 +1338,20 @@ impl App {
                                     text
                                 },
                             ));
-                            if sent.is_ok() {
-                                self.arm_input_render_bypass();
-                                if let Some(terminal_id) = self.focused_terminal_id_string() {
-                                    result.record_forwarded_terminal(terminal_id);
-                                } else {
-                                    result.forwarded_to_pty = true;
+                            match sent {
+                                Ok(()) => {
+                                    self.arm_input_render_bypass();
+                                    if let Some(terminal_id) = self.focused_terminal_id_string() {
+                                        result.record_forwarded_terminal(terminal_id);
+                                    } else {
+                                        result.forwarded_to_pty = true;
+                                    }
                                 }
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    self.show_refused_input_feedback();
+                                    result.visual_change = true;
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {}
                             }
                         }
                     }

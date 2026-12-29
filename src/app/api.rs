@@ -66,8 +66,19 @@ impl App {
     }
 
     pub(crate) fn show_clipboard_feedback(&mut self) {
+        self.show_feedback("copied to clipboard");
+    }
+
+    /// Tells the user about input that was dropped because a pane is too far
+    /// behind reading it.
+    pub(crate) fn show_refused_input_feedback(&mut self) {
+        tracing::warn!("pane is not reading its input; dropped new input");
+        self.show_feedback("pane is not reading input: input dropped");
+    }
+
+    fn show_feedback(&mut self, message: &str) {
         self.state.copy_feedback = Some(crate::app::state::CopyFeedback {
-            message: "copied to clipboard".to_string(),
+            message: message.to_string(),
         });
         self.copy_feedback_deadline = Some(Instant::now() + super::COPY_FEEDBACK_DURATION);
     }

@@ -1457,3 +1457,82 @@ fn input_is_forwarded_while_the_terminal_does_not_read_output() {
     drop(client);
     cleanup_spawned_gmux(server, base);
 }
+
+/// Pastes into a program that sleeps before it reads.
+fn paste_into_late_reader(len: u32, bracketed: bool) {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("gmux.sock");
+    let client_socket = runtime_dir.join("gmux-client.sock");
+
+    let server = spawn_server(&config_home, &runtime_dir, &api_socket, &client_socket);
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    wait_for_file(&client_socket, Duration::from_secs(10));
+    let client = spawn_client_process(&config_home, &runtime_dir, &api_socket);
+    let master = client._master.as_ref().expect("client terminal");
+    let mut screen = master.try_clone_reader().expect("terminal reader");
+    let mut keyboard = master.take_writer().expect("terminal writer");
+    let drawn = Arc::new(AtomicUsize::new(0));
+    let reading = {
+        let drawn = drawn.clone();
+        thread::spawn(move || {
+            let mut buffer = [0; 65536];
+            while let Ok(read @ 1..) = screen.read(&mut buffer) {
+                drawn.fetch_add(read, Ordering::SeqCst);
+            }
+        })
+    };
+    assert!(wait_until(
+        Duration::from_secs(10),
+        Duration::from_millis(5),
+        || drawn.load(Ordering::SeqCst) > 0
+    ));
+
+    let mut paste: Vec<u8> = (0..len).map(|n| b'a' + (n / 7 % 26) as u8).collect();
+    if bracketed {
+        paste.splice(0..0, b"\x1b[200~".iter().copied());
+        paste.extend_from_slice(b"\x1b[201~");
+    }
+    let (ready, partial, received) = (
+        base.join("ready"),
+        base.join("partial"),
+        base.join("received"),
+    );
+    let script = format!(
+        "stty raw -echo; printf '\\033[?2004{}'; touch {}; sleep 1; head -c {} > {}; mv {} {}\r",
+        if bracketed { 'h' } else { 'l' },
+        ready.display(),
+        paste.len(),
+        partial.display(),
+        partial.display(),
+        received.display(),
+    );
+    keyboard.write_all(script.as_bytes()).unwrap();
+    wait_for_file(&ready, Duration::from_secs(10));
+    // The server must know about the paste mode, which was printed before.
+    assert!(ping_socket(&api_socket).contains("pong"));
+
+    keyboard.write_all(&paste).unwrap();
+    // The server keeps answering while the program is not reading.
+    assert!(ping_socket(&api_socket).contains("pong"));
+    wait_for_file(&received, Duration::from_secs(60));
+    let received = fs::read(&received).unwrap();
+    assert_eq!(received.len(), paste.len());
+    assert!(received == paste, "pasted text changed");
+
+    drop(client);
+    reading.join().unwrap();
+    cleanup_spawned_gmux(server, base);
+}
+
+#[test]
+fn large_bracketed_paste_reaches_a_program_that_reads_late() {
+    paste_into_late_reader(5 * 1024 * 1024, true);
+}
+
+#[test]
+fn large_unbracketed_paste_reaches_a_program_that_reads_late() {
+    paste_into_late_reader(1024 * 1024, false);
+}

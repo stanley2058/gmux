@@ -47,6 +47,9 @@ use self::output::{ClientOutput, TerminalWriter};
 use self::presenter::Presenter;
 use self::worker::Worker;
 
+/// Larger input is split, so the server can handle other input in between.
+const MAX_INPUT_MESSAGE: usize = 64 * 1024;
+
 static RECEIVED_KITTY_GRAPHICS_IDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 
 // ---------------------------------------------------------------------------
@@ -951,7 +954,11 @@ impl ClientLoop {
     fn forward_input(&mut self, data: Vec<u8>, received_at: Instant) -> Result<(), ClientError> {
         let bytes = data.len();
         let write_started = Instant::now();
-        self.send(&ClientMessage::Input { data })?;
+        for data in data.chunks(MAX_INPUT_MESSAGE) {
+            self.send(&ClientMessage::Input {
+                data: data.to_vec(),
+            })?;
+        }
         self.debug_overlay()
             .record_input(received_at, bytes, write_started.elapsed());
         Ok(())

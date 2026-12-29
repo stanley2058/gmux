@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
 
 use crate::server::client_transport::{self, ServerEvent};
+use crate::server::input_queue::InputSender;
 
 /// Accepts pending thin-client connections and starts their handshake readers.
 pub(crate) fn accept_pending_client_connections(
@@ -13,7 +14,7 @@ pub(crate) fn accept_pending_client_connections(
     next_client_id: &mut u64,
     should_quit: &Arc<AtomicBool>,
     server_event_tx: &mpsc::Sender<ServerEvent>,
-    server_input_tx: &mpsc::UnboundedSender<ServerEvent>,
+    server_input_tx: &InputSender,
 ) -> io::Result<()> {
     loop {
         match listener.accept() {
@@ -28,7 +29,7 @@ pub(crate) fn accept_pending_client_connections(
 
                 let should_quit = should_quit.clone();
                 let server_event_tx = server_event_tx.clone();
-                let server_input_tx = server_input_tx.clone();
+                let server_input_tx = server_input_tx.for_client();
                 std::thread::spawn(move || {
                     if let Err(err) = client_transport::handle_client_handshake(
                         stream,

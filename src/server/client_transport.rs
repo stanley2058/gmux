@@ -19,6 +19,7 @@ use crate::protocol::{
     MAX_GRAPHICS_FRAME_SIZE, PROTOCOL_VERSION,
 };
 use crate::server::client_outbox::{ClientWriter, OutboxReceiver};
+use crate::server::input_queue::InputSender;
 
 /// Minimum accepted attached client size.
 ///
@@ -33,9 +34,6 @@ const MIN_CLIENT_ROWS: u16 = 1;
 /// within the 5-second deadline, even with OS timer slack, thread scheduling,
 /// and cleanup overhead.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
-
-/// Maximum input payload size (bytes) for a single `ClientMessage::Input`.
-const MAX_INPUT_PAYLOAD: usize = 1024 * 1024; // 1 MB
 
 /// Internal event sent from client transport threads to the main event loop.
 #[derive(Debug)]
@@ -130,7 +128,7 @@ pub(crate) fn handle_client_handshake(
     mut stream: UnixStream,
     client_id: u64,
     server_event_tx: &mpsc::Sender<ServerEvent>,
-    server_input_tx: &mpsc::UnboundedSender<ServerEvent>,
+    server_input_tx: &InputSender,
     should_quit: &Arc<AtomicBool>,
 ) -> io::Result<()> {
     // Reset to blocking mode — the accept loop sets nonblocking but
@@ -298,7 +296,7 @@ fn client_read_loop(
     mut stream: UnixStream,
     client_id: u64,
     server_event_tx: &mpsc::Sender<ServerEvent>,
-    server_input_tx: &mpsc::UnboundedSender<ServerEvent>,
+    server_input_tx: &InputSender,
     should_quit: &Arc<AtomicBool>,
 ) -> io::Result<()> {
     while !should_quit.load(Ordering::Acquire) {
@@ -329,25 +327,11 @@ fn client_read_loop(
         };
 
         let event = match msg {
-            ClientMessage::Input { data } => {
-                // Validate input size.
-                if data.len() > MAX_INPUT_PAYLOAD {
-                    warn!(
-                        client_id,
-                        size = data.len(),
-                        "oversized input from client, closing"
-                    );
-                    let _ = server_event_tx
-                        .blocking_send(ServerEvent::ClientDisconnected { client_id });
-                    break;
-                } else {
-                    ServerEvent::ClientInput {
-                        client_id,
-                        data,
-                        received_at: Instant::now(),
-                    }
-                }
-            }
+            ClientMessage::Input { data } => ServerEvent::ClientInput {
+                client_id,
+                data,
+                received_at: Instant::now(),
+            },
             ClientMessage::ClipboardImage { extension, data } => {
                 if data.len() > MAX_CLIPBOARD_IMAGE_PAYLOAD {
                     warn!(
@@ -436,6 +420,7 @@ fn is_priority_input_event(event: &ServerEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::input_queue;
 
     #[test]
     fn clamp_terminal_size_zero_zero() {
@@ -520,7 +505,7 @@ new_tab = "ctrl+notakey"
     fn handshake_negotiates_terminal_ansi_encoding() {
         let (mut client_stream, server_stream) = UnixStream::pair().expect("socket pair");
         let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
-        let (server_input_tx, _server_input_rx) = mpsc::unbounded_channel();
+        let (server_input_tx, _server_input_rx) = input_queue::channel();
         let should_quit = Arc::new(AtomicBool::new(false));
         let handshake_quit = should_quit.clone();
         let handle = std::thread::spawn(move || {
@@ -601,7 +586,7 @@ new_tab = "ctrl+notakey"
     fn handshake_marks_terminal_attach_launch_mode() {
         let (mut client_stream, server_stream) = UnixStream::pair().expect("socket pair");
         let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
-        let (server_input_tx, _server_input_rx) = mpsc::unbounded_channel();
+        let (server_input_tx, _server_input_rx) = input_queue::channel();
         let should_quit = Arc::new(AtomicBool::new(false));
         let handshake_quit = should_quit.clone();
         let handle = std::thread::spawn(move || {
@@ -668,44 +653,42 @@ new_tab = "ctrl+notakey"
     }
 
     #[test]
-    fn client_read_loop_rejects_oversized_input() {
+    fn client_read_loop_accepts_large_input() {
         let (mut client_stream, server_stream) = UnixStream::pair().expect("socket pair");
-        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
-        let (server_input_tx, _server_input_rx) = mpsc::unbounded_channel();
+        let (server_event_tx, _server_event_rx) = mpsc::channel(4);
+        let (server_input_tx, mut server_input_rx) = input_queue::channel();
         let should_quit = Arc::new(AtomicBool::new(false));
-        let read_quit = should_quit.clone();
         let handle = std::thread::spawn(move || {
             client_read_loop(
                 server_stream,
                 7,
                 &server_event_tx,
                 &server_input_tx,
-                &read_quit,
+                &should_quit,
             )
         });
 
+        let sent = vec![b'x'; 5 * 1024 * 1024];
         protocol::write_message(
             &mut client_stream,
-            &ClientMessage::Input {
-                data: vec![b'x'; MAX_INPUT_PAYLOAD + 1],
-            },
+            &ClientMessage::Input { data: sent.clone() },
         )
-        .expect("write oversized input");
-
-        match server_event_rx
-            .blocking_recv()
-            .expect("client disconnected event")
-        {
-            ServerEvent::ClientDisconnected { client_id } => assert_eq!(client_id, 7),
-            other => panic!("expected ClientDisconnected, got {other:?}"),
-        }
-
+        .expect("write large input");
         drop(client_stream);
-        should_quit.store(true, Ordering::Release);
         handle
             .join()
             .expect("read thread join")
             .expect("read thread result");
+
+        match server_input_rx.try_recv() {
+            Ok(ServerEvent::ClientInput {
+                client_id, data, ..
+            }) => {
+                assert_eq!(client_id, 7);
+                assert!(data == sent);
+            }
+            other => panic!("expected ClientInput, got {other:?}"),
+        }
     }
 
     #[test]
