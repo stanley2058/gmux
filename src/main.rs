@@ -5,7 +5,7 @@ use crossterm::event::{
     EnableFocusChange, EnableMouseCapture, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
-use crossterm::execute;
+use crossterm::{execute, queue};
 
 pub(crate) const GMUX_ENV_VAR: &str = "GMUX_ENV";
 pub(crate) const GMUX_ENV_VALUE: &str = "1";
@@ -330,6 +330,15 @@ fn exit_if_nested_disabled(config: &config::Config) {
 static KEYBOARD_MODE_PUSHED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+fn push_keyboard_mode(out: &mut impl io::Write) -> io::Result<()> {
+    queue!(
+        out,
+        PushKeyboardEnhancementFlags(crate::input::ime_compatible_keyboard_enhancement_flags())
+    )?;
+    KEYBOARD_MODE_PUSHED.store(true, std::sync::atomic::Ordering::Relaxed);
+    out.flush()
+}
+
 fn pop_keyboard_mode(out: &mut impl io::Write) {
     if KEYBOARD_MODE_PUSHED.swap(false, std::sync::atomic::Ordering::Relaxed) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
@@ -631,11 +640,7 @@ fn main() -> io::Result<()> {
             execute!(io::stdout(), DisableMouseCapture)?;
         }
         execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange)?;
-        KEYBOARD_MODE_PUSHED.store(true, std::sync::atomic::Ordering::Relaxed);
-        execute!(
-            io::stdout(),
-            PushKeyboardEnhancementFlags(crate::input::ime_compatible_keyboard_enhancement_flags())
-        )?;
+        push_keyboard_mode(&mut io::stdout())?;
         std::io::Write::write_all(
             &mut io::stdout(),
             crate::terminal_theme::ENABLE_APPEARANCE_REPORTS,
@@ -689,7 +694,10 @@ mod tests {
             String::from_utf8(out).unwrap()
         };
         assert_eq!(popped(), "");
-        KEYBOARD_MODE_PUSHED.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut full: &mut [u8] = &mut [];
+        assert!(push_keyboard_mode(&mut full).is_err());
+        assert_eq!(popped(), "");
+        push_keyboard_mode(&mut Vec::new()).unwrap();
         assert_eq!(popped(), "\x1b[<1u");
         assert_eq!(popped(), "");
     }
