@@ -19,6 +19,7 @@ use std::marker::PhantomData;
 use std::mem;
 use std::ops::RangeInclusive;
 use std::os::raw::c_char;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 use std::sync::{Once, OnceLock};
@@ -433,13 +434,16 @@ unsafe extern "C" fn write_pty_trampoline(
     if data.is_null() && len != 0 {
         return;
     }
-    let state = unsafe { &mut *(userdata.cast::<WritePtyCallbackState>()) };
-    let bytes = if len == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(data, len) }
-    };
-    (state.callback)(bytes);
+    // Unwinding out of an `extern "C"` function aborts the process.
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let state = unsafe { &mut *(userdata.cast::<WritePtyCallbackState>()) };
+        let bytes = if len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(data, len) }
+        };
+        (state.callback)(bytes);
+    }));
 }
 
 fn install_png_decoder_once() {
@@ -462,7 +466,7 @@ unsafe extern "C" fn decode_png_trampoline(
         return false;
     }
     let bytes = unsafe { slice::from_raw_parts(data, data_len) };
-    let Some(rgba) = decode_png_rgba(bytes) else {
+    let Ok(Some(rgba)) = catch_unwind(|| decode_png_rgba(bytes)) else {
         return false;
     };
     let ptr = unsafe { ffi::ghostty_alloc(allocator, rgba.data.len()) };
@@ -487,36 +491,68 @@ struct DecodedPng {
     data: Vec<u8>,
 }
 
+/// Matches the limits Ghostty applies to every Kitty image.
+const PNG_MAX_DIMENSION: u32 = 10_000;
+const PNG_MAX_DECODED_BYTES: usize = 400 * 1024 * 1024;
+const PNG_RGBA_CHANNELS: usize = 4;
+
+fn try_vec_with_capacity(capacity: usize) -> Option<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(capacity).ok()?;
+    Some(buffer)
+}
+
 fn decode_png_rgba(bytes: &[u8]) -> Option<DecodedPng> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    // The header is untrusted pane output: its dimensions must be checked before
+    // anything is sized from them, because a failed allocation aborts.
+    let mut decoder = png::Decoder::new_with_limits(
+        std::io::Cursor::new(bytes),
+        png::Limits {
+            bytes: PNG_MAX_DECODED_BYTES,
+        },
+    );
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf).ok()?;
-    let frame = &buf[..info.buffer_size()];
-    if info.bit_depth != png::BitDepth::Eight {
+    let (width, height) = reader.info().size();
+    if width > PNG_MAX_DIMENSION || height > PNG_MAX_DIMENSION {
+        tracing::warn!(width, height, "rejecting oversized kitty png");
+        return None;
+    }
+    let rgba_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(PNG_RGBA_CHANNELS)?;
+    let decoded_len = reader.output_buffer_size();
+    if rgba_len > PNG_MAX_DECODED_BYTES || decoded_len > PNG_MAX_DECODED_BYTES {
         return None;
     }
 
+    let mut buf = try_vec_with_capacity(decoded_len)?;
+    buf.resize(decoded_len, 0);
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.bit_depth != png::BitDepth::Eight || (info.width, info.height) != (width, height) {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+
     let data = match info.color_type {
-        png::ColorType::Rgba => frame.to_vec(),
+        png::ColorType::Rgba => buf,
         png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
-            for rgb in frame.chunks_exact(3) {
+            let mut out = try_vec_with_capacity(rgba_len)?;
+            for rgb in buf.chunks_exact(3) {
                 out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
             out
         }
         png::ColorType::Grayscale => {
-            let mut out = Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
-            for gray in frame {
+            let mut out = try_vec_with_capacity(rgba_len)?;
+            for gray in &buf {
                 out.extend_from_slice(&[*gray, *gray, *gray, 255]);
             }
             out
         }
         png::ColorType::GrayscaleAlpha => {
-            let mut out = Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
-            for ga in frame.chunks_exact(2) {
+            let mut out = try_vec_with_capacity(rgba_len)?;
+            for ga in buf.chunks_exact(2) {
                 out.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
             }
             out
@@ -525,8 +561,8 @@ fn decode_png_rgba(bytes: &[u8]) -> Option<DecodedPng> {
     };
 
     Some(DecodedPng {
-        width: info.width,
-        height: info.height,
+        width,
+        height,
         data,
     })
 }
@@ -2839,6 +2875,85 @@ mod tests {
         let output = responses.lock().unwrap().clone();
         assert!(!output.is_empty());
         assert!(String::from_utf8_lossy(&output).contains("R"));
+    }
+
+    fn png_with_claimed_size(width: u32, height: u32) -> Vec<u8> {
+        let mut png = Vec::new();
+        let encoder = png::Encoder::new(&mut png, width, height);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_chunk(png::chunk::IDAT, &[0x78, 0x9c]).unwrap();
+        drop(writer);
+        png
+    }
+
+    fn encode_png(color: png::ColorType, width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, width, height);
+        encoder.set_color(color);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(pixels)
+            .unwrap();
+        png
+    }
+
+    #[test]
+    fn png_with_oversized_claimed_dimensions_is_rejected_before_allocating() {
+        for (width, height) in [
+            (200_000, 200_000),
+            (PNG_MAX_DIMENSION + 1, 1),
+            (1, PNG_MAX_DIMENSION + 1),
+            (0x7fff_ffff, 0x7fff_ffff),
+        ] {
+            assert!(decode_png_rgba(&png_with_claimed_size(width, height)).is_none());
+        }
+    }
+
+    #[test]
+    fn png_decoder_expands_supported_color_types_to_rgba() {
+        for (color, pixels, expected) in [
+            (png::ColorType::Rgba, vec![1, 2, 3, 4], [1, 2, 3, 4]),
+            (png::ColorType::Rgb, vec![1, 2, 3], [1, 2, 3, 255]),
+            (png::ColorType::Grayscale, vec![7], [7, 7, 7, 255]),
+            (png::ColorType::GrayscaleAlpha, vec![7, 9], [7, 7, 7, 9]),
+        ] {
+            let decoded = decode_png_rgba(&encode_png(color, 1, 1, &pixels)).unwrap();
+            assert_eq!((decoded.width, decoded.height), (1, 1));
+            assert_eq!(decoded.data, expected);
+        }
+    }
+
+    #[test]
+    fn terminal_survives_kitty_png_with_oversized_dimensions() {
+        use base64::Engine;
+
+        let mut terminal = Terminal::new(10, 5, 0).unwrap();
+        terminal.enable_kitty_graphics().unwrap();
+        terminal.resize(10, 5, 8, 16).unwrap();
+        let png = base64::engine::general_purpose::STANDARD
+            .encode(png_with_claimed_size(200_000, 200_000));
+        terminal.write(format!("\x1b_Ga=T,f=100,t=d,i=7,q=2;{png}\x1b\\").as_bytes());
+
+        assert!(terminal.kitty_image_placements().unwrap().is_empty());
+    }
+
+    #[test]
+    fn panicking_write_pty_callback_does_not_unwind_into_ghostty() {
+        let mut terminal = Terminal::new(8, 3, 100).unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        terminal
+            .set_write_pty_callback(move |_| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                panic!("callback failure");
+            })
+            .unwrap();
+
+        terminal.write(b"\x1b[6n");
+        terminal.write(b"\x1b[6n");
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     #[test]
