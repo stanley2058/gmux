@@ -1,0 +1,50 @@
+diff --git a/vendor/libghostty-vt/src/datastruct/untouched_pool.zig b/vendor/libghostty-vt/src/datastruct/untouched_pool.zig
+--- a/vendor/libghostty-vt/src/datastruct/untouched_pool.zig
++++ b/vendor/libghostty-vt/src/datastruct/untouched_pool.zig
+@@ -144,13 +144,14 @@ pub fn UntouchedPool(comptime Item: type, comptime alignment: Alignment) type {
+ 
+         fn allocItem(self: *Self) Allocator.Error!ItemPtr {
+             assert(self.free.capacity > self.live);
+-            const memory = try self.allocator.alignedAlloc(
+-                u8,
+-                item_alignment,
++            // Not alignedAlloc: that fills the item with 0xAA in safe builds.
++            const memory = self.allocator.rawAlloc(
+                 item_size,
+-            );
++                item_alignment,
++                @returnAddress(),
++            ) orelse return error.OutOfMemory;
+             self.live += 1;
+-            return @ptrCast(memory.ptr);
++            return @ptrCast(@alignCast(memory));
+         }
+ 
+         fn bytes(item: ItemPtr) []align(item_alignment.toByteUnits()) u8 {
+@@ -204,6 +205,12 @@ test "UntouchedPool: create and destroy never touch items" {
+     defer testing.allocator.free(backing);
+     var fba: std.heap.FixedBufferAllocator = .init(backing);
+ 
++    // Laid down before preheat, which must not write either. The sentinel
++    // must differ from Zig's 0xAA undefined pattern so that any write is
++    // visible.
++    const sentinel: u8 = 0x5A;
++    @memset(backing, sentinel);
++
+     var pool: TestPool = try .initCapacity(
+         testing.allocator,
+         fba.allocator(),
+@@ -212,13 +219,6 @@ test "UntouchedPool: create and destroy never touch items" {
+     defer pool.deinit();
+     try testing.expectEqual(preheat * TestPool.item_size, fba.end_index);
+ 
+-    // Lay the sentinel down after preheat: allocation itself may write
+-    // (the Allocator interface fills fresh memory with undefined in
+-    // safe builds, which valgrind also tracks). The sentinel must differ
+-    // from Zig's 0xAA undefined pattern so that any write is visible.
+-    const sentinel: u8 = 0x5A;
+-    @memset(backing, sentinel);
+-
+     // Every preheated item comes out untouched and without allocating.
+     var items: [preheat]TestPool.ItemPtr = undefined;
+     for (&items) |*item| {

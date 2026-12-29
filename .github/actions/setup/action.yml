@@ -38,15 +38,21 @@ runs:
       shell: bash
       run: scripts/bootstrap_zig.sh
 
-    - name: Cache Cargo and Zig builds
+    # A cold library build takes minutes. Its cache has its own key, because an update to
+    # the library does not touch Cargo.lock and a matching key is never saved again.
+    - name: Cache libghostty-vt build
+      uses: actions/cache@v5
+      with:
+        path: vendor/libghostty-vt/.zig-cache
+        key: libghostty-vt-${{ inputs.cache-key }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.rs', 'vendor/zig-version', 'vendor/libghostty-vt.vendor.json', 'vendor/patches/**') }}
+
+    - name: Cache Cargo
       uses: actions/cache@v5
       with:
         path: |
           ~/.cargo/registry
           ~/.cargo/git
-          ~/.cache/zig
           target
-          vendor/libghostty-vt/.zig-cache
-        key: cargo-${{ inputs.cache-key }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'vendor/zig-version') }}-${{ hashFiles('Cargo.lock') }}
+        key: cargo-${{ inputs.cache-key }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
         restore-keys: |
-          cargo-${{ inputs.cache-key }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'vendor/zig-version') }}-
+          cargo-${{ inputs.cache-key }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-

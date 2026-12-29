@@ -1,7 +1,7 @@
 //! Random and mutated VT output with resizes, driven through the full pane path.
 //!
-//! `just stress-vt` runs this longer with the safety checks of libghostty-vt compiled in,
-//! so that a broken invariant aborts instead of corrupting memory.
+//! `just stress-vt` runs this longer. libghostty-vt keeps its safety checks by default, so
+//! a broken invariant aborts instead of corrupting memory.
 
 use base64::Engine;
 

@@ -66,7 +66,8 @@ fn main() {
     println!("cargo:rerun-if-changed=vendor/libghostty-vt/include");
     println!("cargo:rerun-if-changed=vendor/libghostty-vt/pkg");
     println!("cargo:rerun-if-changed=vendor/libghostty-vt/src");
-    println!("cargo:rerun-if-changed=vendor/libghostty-vt/VERSION");
+    println!("cargo:rerun-if-changed=vendor/libghostty-vt/LIB_VERSION");
+    println!("cargo:rerun-if-changed=vendor/libghostty-vt-deps");
     println!("cargo:rerun-if-changed=vendor/zig-version");
     println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_OPTIMIZE");
     println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_SIMD");
@@ -83,42 +84,51 @@ fn main() {
         .expect("failed to read vendor/zig-version")
         .trim()
         .to_string();
-    let zig = zig_command(&manifest_dir, &zig_version);
-    // Cargo reruns the build script every time when a watched path is missing.
-    if zig.exists() {
-        println!("cargo:rerun-if-changed={}", zig.display());
+    // Cargo treats a missing path as always changed.
+    let vendored_zig = format!("vendor/zig-{zig_version}/zig");
+    if manifest_dir.join(&vendored_zig).exists() {
+        println!("cargo:rerun-if-changed={vendored_zig}");
     }
 
     let vendored_dir = manifest_dir.join("vendor/libghostty-vt");
-    let optimize = env::var("LIBGHOSTTY_VT_OPTIMIZE").unwrap_or_else(|_| "ReleaseFast".into());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let prefix = out_dir.join("libghostty-vt");
+    // Panes parse untrusted output. A safety check that aborts is better than
+    // memory corruption, and costs about 15% of parse throughput.
+    let optimize = env::var("LIBGHOSTTY_VT_OPTIMIZE").unwrap_or_else(|_| "safe".into());
     let simd = env_bool("LIBGHOSTTY_VT_SIMD").unwrap_or(true);
     let target = env::var("TARGET").expect("TARGET");
     let zig_target = zig_target(&target);
-    let version_string = fs::read_to_string(vendored_dir.join("VERSION"))
-        .expect("failed to read vendored libghostty-vt VERSION")
+    // The committed packages keep the build offline.
+    let system_dir = env::var_os("LIBGHOSTTY_VT_ZIG_SYSTEM_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("vendor/libghostty-vt-deps"));
+    let zig = zig_command(&manifest_dir, &zig_version);
+
+    let version = fs::read_to_string(vendored_dir.join("LIB_VERSION"))
+        .expect("failed to read vendored libghostty-vt LIB_VERSION")
         .trim()
         .to_string();
 
-    // A separate prefix per build keeps profiles, targets and optimize modes from linking
-    // each other's library.
-    let prefix = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("libghostty-vt");
-
-    let mut command = Command::new(&zig);
-    command
+    let status = Command::new(&zig)
         .arg("build")
         .arg("-Demit-lib-vt")
+        .arg("-Demit-xcframework=false")
         .arg(format!("-Doptimize={optimize}"))
         .arg(format!("-Dsimd={simd}"))
+        // Without this the build asks git for a version and rejects gmux's tags.
+        .arg(format!("-Dversion-string={version}"))
         .arg(format!("-Dtarget={zig_target}"))
-        .arg(format!("-Dversion-string={version_string}"))
-        .arg("-Demit-xcframework=false")
+        .arg("--system")
+        .arg(system_dir)
         .arg("--prefix")
-        .arg(&prefix);
-    if let Ok(system_dir) = env::var("LIBGHOSTTY_VT_ZIG_SYSTEM_DIR") {
-        command.arg("--system").arg(system_dir);
-    }
-
-    let status = command
+        .arg(&prefix)
+        // Zig 0.17 crashes under --system when the user's global cache holds
+        // archives of ghostty packages that this build does not use.
+        .env(
+            "ZIG_GLOBAL_CACHE_DIR",
+            vendored_dir.join(".zig-cache/global"),
+        )
         .current_dir(&vendored_dir)
         .status()
         .unwrap_or_else(|err| {

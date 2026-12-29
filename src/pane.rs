@@ -24,6 +24,7 @@ use crate::pty::actor::{
     PtyReadResult,
 };
 
+mod compression;
 mod foreground;
 mod input;
 mod kitty_keyboard;
@@ -31,7 +32,6 @@ mod osc;
 mod shutdown;
 mod state;
 mod terminal;
-mod xtgettcap;
 
 pub(crate) use self::shutdown::wait_for_pane_shutdowns;
 use self::terminal::{GhosttyPaneTerminal, PaneTerminal};
@@ -775,9 +775,6 @@ impl PaneRuntime {
         let (response_tx, _response_rx) = mpsc::channel::<Bytes>(1);
         let mut terminal = crate::ghostty::Terminal::new(cols, rows, scrollback_limit_bytes)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        terminal
-            .enable_grapheme_cluster_mode()
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
         if crate::kitty_graphics::is_enabled() {
             terminal
                 .enable_kitty_graphics()
@@ -811,6 +808,7 @@ impl PaneRuntime {
             pane_terminal.seed_handoff_alternate_screen_ansi(ansi);
         }
         let terminal = Arc::new(PaneTerminal::new(pane_terminal));
+        terminal.start_idle_compression();
         let child_pid = Arc::new(AtomicU32::new(child_pid));
         let kitty_keyboard_flags = Arc::new(AtomicU16::new(keyboard_protocol_flags));
         let pty_debug_timings = Arc::new(Mutex::new(PtyDebugTimings::default()));
@@ -909,9 +907,6 @@ impl PaneRuntime {
         let (response_tx, _response_rx) = mpsc::channel::<Bytes>(1);
         let mut terminal = crate::ghostty::Terminal::new(cols, rows, scrollback_limit_bytes)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        terminal
-            .enable_grapheme_cluster_mode()
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
         if crate::kitty_graphics::is_enabled() {
             terminal
                 .enable_kitty_graphics()
@@ -923,6 +918,7 @@ impl PaneRuntime {
             pane_terminal.seed_history_ansi(ansi);
         }
         let terminal = Arc::new(PaneTerminal::new(pane_terminal));
+        terminal.start_idle_compression();
         let kitty_keyboard_flags = Arc::new(AtomicU16::new(0));
         let pty_debug_timings = Arc::new(Mutex::new(PtyDebugTimings::default()));
 
