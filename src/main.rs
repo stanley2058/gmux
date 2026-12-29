@@ -606,14 +606,6 @@ fn main() -> io::Result<()> {
         std::env::var_os("WEZTERM_PANE").is_some(),
     );
 
-    let original_hook = std::panic::take_hook();
-    let panic_resets_modify_other_keys = modify_other_keys_mode.is_some();
-    std::panic::set_hook(Box::new(move |info| {
-        tracing::error!("PANIC: {info}");
-        restore_local_terminal(panic_resets_modify_other_keys);
-        original_hook(info);
-    }));
-
     let config = &loaded_config.config;
     let config_diagnostic = config::config_diagnostic_summary(&loaded_config.diagnostics);
     logging::startup("app");
@@ -633,7 +625,15 @@ fn main() -> io::Result<()> {
         let _restore = LocalTerminalGuard {
             reset_modify_other_keys: modify_other_keys_mode.is_some(),
         };
+        let original_hook = std::panic::take_hook();
         let mut terminal = ratatui::init();
+        // Replaces the hook of ratatui, which leaves the alternate screen before
+        // the modes that belong to it are undone.
+        std::panic::set_hook(Box::new(move |info| {
+            tracing::error!("PANIC: {info}");
+            restore_local_terminal(modify_other_keys_mode.is_some());
+            original_hook(info);
+        }));
         if config.ui.mouse_capture {
             execute!(io::stdout(), EnableMouseCapture)?;
         } else {
