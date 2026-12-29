@@ -127,6 +127,9 @@ pub(super) fn keybind_help_groups(app: &AppState) -> Vec<HelpGroup> {
         help_entry(keybind_label(&kb.swap_pane_previous), "swap pane previous"),
         help_entry(keybind_label(&kb.swap_pane_next), "swap pane next"),
         help_entry(keybind_label(&kb.last_pane), "last pane"),
+        help_entry(keybind_label(&kb.paste_buffers), "paste copied text"),
+        help_entry(keybind_label(&kb.break_pane), "move pane to new tab"),
+        help_entry(keybind_label(&kb.synchronize_panes), "synchronize panes"),
     ];
     groups.push(("panes", panes));
 

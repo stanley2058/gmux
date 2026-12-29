@@ -21,6 +21,9 @@ pub struct SessionSnapshot {
     pub tabs: Vec<TabSnapshot>,
     #[serde(default)]
     pub active_tab: usize,
+    /// Keeps the numbers of closed panes from being given out again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_public_pane_number: Option<usize>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -87,6 +90,9 @@ pub struct PaneSnapshot {
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_argv: Option<Vec<String>>,
+    /// The number in the pane id that scripts use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_number: Option<usize>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -144,6 +150,8 @@ struct RawSessionSnapshot {
     #[serde(default)]
     active_tab: usize,
     #[serde(default)]
+    next_public_pane_number: Option<usize>,
+    #[serde(default)]
     workspaces: Vec<serde_json::Value>,
     #[serde(default)]
     active: Option<usize>,
@@ -167,6 +175,7 @@ fn migrate_snapshot(raw: RawSessionSnapshot) -> Result<SessionSnapshot, String> 
         version: raw.version,
         tabs,
         active_tab,
+        next_public_pane_number: raw.next_public_pane_number,
     })
 }
 
@@ -314,6 +323,7 @@ pub fn capture_unresolved(
                 version: SNAPSHOT_VERSION,
                 tabs: Vec::new(),
                 active_tab: 0,
+                next_public_pane_number: None,
             },
             shells: Vec::new(),
         };
@@ -321,7 +331,7 @@ pub fn capture_unresolved(
     let mut tabs: Vec<_> = session
         .tabs
         .iter()
-        .map(|tab| capture_tab(tab, terminals, terminal_runtimes))
+        .map(|tab| capture_tab(session, tab, terminals, terminal_runtimes))
         .collect();
     if let (Some(name), Some(first_tab)) = (session.custom_name.as_ref(), tabs.first_mut()) {
         first_tab.custom_name.get_or_insert_with(|| name.clone());
@@ -336,6 +346,7 @@ pub fn capture_unresolved(
             version: SNAPSHOT_VERSION,
             active_tab: session.active_tab.min(tabs.len().saturating_sub(1)),
             tabs,
+            next_public_pane_number: Some(session.next_public_pane_number),
         },
         shells,
     }
@@ -366,6 +377,7 @@ fn pane_shells(
 }
 
 fn capture_tab(
+    session: &SessionUiState,
     tab: &crate::workspace::Tab,
     terminals: &Terminals,
     terminal_runtimes: &TerminalRuntimeRegistry,
@@ -386,6 +398,7 @@ fn capture_tab(
                 cwd,
                 label,
                 launch_argv: None,
+                public_number: session.public_pane_number(id),
             },
         );
     }
@@ -525,6 +538,7 @@ pub(super) fn test_snapshot(name: &str) -> SessionSnapshot {
                     cwd: PathBuf::from("/tmp"),
                     label: None,
                     launch_argv: None,
+                    public_number: None,
                 },
             )]),
             zoomed: false,
@@ -532,6 +546,7 @@ pub(super) fn test_snapshot(name: &str) -> SessionSnapshot {
             root_pane: Some(1),
         }],
         active_tab: 0,
+        next_public_pane_number: None,
     }
 }
 
@@ -619,6 +634,7 @@ mod tests {
             version: SNAPSHOT_VERSION,
             tabs: vec![],
             active_tab: 0,
+            next_public_pane_number: None,
         };
         let json = serde_json::to_string(&snap).unwrap();
         let restored = parse_snapshot(&json).unwrap();
@@ -657,6 +673,7 @@ mod tests {
                 cwd: PathBuf::from("/home/can/Projects/gmux"),
                 label: None,
                 launch_argv: None,
+                public_number: None,
             },
         );
         panes.insert(
@@ -665,6 +682,7 @@ mod tests {
                 cwd: PathBuf::from("/home/can/Projects/website"),
                 label: Some("website".into()),
                 launch_argv: None,
+                public_number: None,
             },
         );
 
@@ -685,6 +703,7 @@ mod tests {
             tabs: tabs.clone(),
             active_tab: 0,
             version: SNAPSHOT_VERSION,
+            next_public_pane_number: Some(9),
         };
 
         let json = serde_json::to_string_pretty(&snap).unwrap();
@@ -699,6 +718,25 @@ mod tests {
             PathBuf::from("/home/can/Projects/gmux")
         );
         assert_eq!(restored.tabs[0].panes[&1].label.as_deref(), Some("website"));
+        assert_eq!(restored.next_public_pane_number, Some(9));
+    }
+
+    #[test]
+    fn capture_saves_public_pane_numbers() {
+        let mut state = AppState::test_new();
+        let mut session = Workspace::test_new("one");
+        let first = session.tabs[0].root_pane;
+        let second = session.test_split(Direction::Horizontal);
+        let third = session.test_split(Direction::Horizontal);
+        session.remove_pane(second);
+        state.sessions = vec![session];
+        state.active_session = Some(0);
+
+        let snap =
+            parse_snapshot(&serde_json::to_string(&capture_from_state(&state)).unwrap()).unwrap();
+        assert_eq!(snap.tabs[0].panes[&first.raw()].public_number, Some(1));
+        assert_eq!(snap.tabs[0].panes[&third.raw()].public_number, Some(3));
+        assert_eq!(snap.next_public_pane_number, Some(4));
     }
 
     #[test]
@@ -1088,6 +1126,7 @@ mod tests {
                 cwd: PathBuf::from("/tmp/this-directory-does-not-exist-for-gmux-test"),
                 label: None,
                 launch_argv: None,
+                public_number: None,
             },
         );
         panes.insert(
@@ -1098,6 +1137,7 @@ mod tests {
                     .unwrap_or_else(|_| PathBuf::from("/tmp")),
                 label: None,
                 launch_argv: None,
+                public_number: None,
             },
         );
 
@@ -1117,6 +1157,7 @@ mod tests {
                 root_pane: Some(0),
             }],
             active_tab: 0,
+            next_public_pane_number: None,
         };
 
         let json = serde_json::to_string(&snap).unwrap();

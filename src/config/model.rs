@@ -35,6 +35,29 @@ impl PanePanelScopeConfig {
     }
 }
 
+/// Which attached client decides how large the session is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowSizeConfig {
+    /// The client used last.
+    #[default]
+    Latest,
+    Largest,
+    Smallest,
+}
+
+impl WindowSizeConfig {
+    pub const ALL: [Self; 3] = [Self::Latest, Self::Largest, Self::Smallest];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Latest => "latest",
+            Self::Largest => "largest",
+            Self::Smallest => "smallest",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RightClickPassthroughModifierConfig(Option<KeyModifiers>);
 
@@ -246,6 +269,7 @@ pub(crate) enum ConfigUiPage {
     NewTerminalCwd,
     Interface,
     PanePanelScope,
+    WindowSize,
     Mouse,
     RightClickPassthroughModifier,
     Remote,
@@ -437,9 +461,11 @@ pub(crate) const CONFIG_FIELD_SPECS: &[ConfigFieldSpec] = &[
     text_field!("ui"."sidebar_max_width", Interface, "sidebar max width", "live"),
     text_field!("ui"."mobile_width_threshold", Interface, "mobile width threshold", "live"),
     subpage_field!("ui"."pane_panel_scope", Interface, "pane panel scope", "live", PanePanelScope),
+    subpage_field!("ui"."window_size", Interface, "window size", "with several clients", WindowSize),
     bool_field!("ui"."confirm_close", Interface, "confirm close", "live", "confirm close setting"),
     bool_field!("ui"."prompt_new_tab_name", Interface, "prompt new tab name", "live", "new tab prompt setting"),
     bool_field!("ui"."redraw_on_focus_gained", Interface, "redraw on focus gained", "live", "focus redraw setting"),
+    bool_field!("ui"."copy_search_smart_case", Interface, "copy search smart case", "lowercase ignores case", "copy search setting"),
     readonly_field!("ui"."accent", Interface, "legacy accent", "readonly", "edit config.toml", "legacy compatibility setting"),
     bool_field!("ui"."mouse_capture", Mouse, "mouse capture", "live", "mouse capture setting"),
     subpage_field!("ui"."right_click_passthrough_modifier", Mouse, "right-click passthrough modifier", "live", RightClickPassthroughModifier),
@@ -539,6 +565,12 @@ pub struct KeysConfig {
     pub swap_pane_next: BindingConfig,
     /// Focus the last focused pane across tabs. Unset by default.
     pub last_pane: BindingConfig,
+    /// Pick recently copied text to paste. Default: "prefix+=".
+    pub paste_buffers: BindingConfig,
+    /// Move the focused pane to a new tab. Default: unset.
+    pub break_pane: BindingConfig,
+    /// Send keyboard input to every pane of the tab. Default: unset.
+    pub synchronize_panes: BindingConfig,
     /// Split pane vertically (side by side). Default: "prefix+percent" with "prefix+v" as a legacy alias.
     pub split_vertical: BindingConfig,
     /// Split pane horizontally (stacked). Default: "prefix+double_quote" with "prefix+minus" as a legacy alias.
@@ -582,6 +614,8 @@ pub struct UiConfig {
     pub right_click_passthrough_modifier: RightClickPassthroughModifierConfig,
     /// Force a full host-terminal redraw when the outer terminal regains focus. Default: true.
     pub redraw_on_focus_gained: bool,
+    /// Ignore case in copy mode searches without uppercase letters. Default: false.
+    pub copy_search_smart_case: bool,
     /// Lines to scroll per mouse wheel notch. Default: 3.
     pub mouse_scroll_lines: Option<NonZeroUsize>,
     /// Ask for confirmation before closing a session item. Default: true.
@@ -590,6 +624,8 @@ pub struct UiConfig {
     pub prompt_new_tab_name: bool,
     /// Pane detail panel scope. Saved values are "current" or "all". Default: "all".
     pub pane_panel_scope: PanePanelScopeConfig,
+    /// Which attached client sets the session size. Default: "latest".
+    pub window_size: WindowSizeConfig,
     /// Accent color for highlights, borders, and navigation UI.
     /// Accepts hex (#89b4fa), named colors (cyan, blue), or RGB (rgb(137,180,250)).
     pub accent: String,
@@ -725,6 +761,9 @@ impl Default for KeysConfig {
             swap_pane_previous: BindingConfig::one("prefix+{"),
             swap_pane_next: BindingConfig::one("prefix+}"),
             last_pane: BindingConfig::empty(),
+            break_pane: BindingConfig::empty(),
+            paste_buffers: BindingConfig::one("prefix+="),
+            synchronize_panes: BindingConfig::empty(),
             split_vertical: BindingConfig::Many(vec!["prefix+percent".into(), "prefix+v".into()]),
             split_horizontal: BindingConfig::Many(vec![
                 "prefix+double_quote".into(),
@@ -750,10 +789,12 @@ impl Default for UiConfig {
             mouse_capture: true,
             right_click_passthrough_modifier: RightClickPassthroughModifierConfig::default(),
             redraw_on_focus_gained: true,
+            copy_search_smart_case: false,
             mouse_scroll_lines: None,
             confirm_close: true,
             prompt_new_tab_name: true,
             pane_panel_scope: PanePanelScopeConfig::All,
+            window_size: WindowSizeConfig::Latest,
             accent: "cyan".into(),
             toast: ToastConfig::default(),
             bell: BellConfig::default(),

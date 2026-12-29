@@ -1,10 +1,12 @@
 use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
-use regex::Regex;
-use unicode_width::UnicodeWidthChar;
 
 use crate::{
     app::{
-        state::{CopyModeSearchMatch, CopyModeSelection, CopyModeState},
+        copy_search::{
+            char_cell_width, display_width, next_match, query_ignores_case, CopySearchKey,
+            CopySearchScan, PendingCopySearch, SearchDirection,
+        },
+        state::{CopyModeSelection, CopyModeState},
         App, AppState, Mode,
     },
     input::TerminalKey,
@@ -42,6 +44,24 @@ impl App {
             {
                 tracing::warn!("failed to queue clipboard write event");
             }
+        }
+        if let Some(scan) = self.state.request_copy_search_scan.take() {
+            self.start_copy_search_scan(scan);
+        }
+    }
+
+    fn start_copy_search_scan(&mut self, mut scan: Box<CopySearchScan>) {
+        let tx = self.event_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("gmux-copy-search".into())
+            .spawn(move || {
+                if scan.run_to_end() {
+                    let _ = tx.blocking_send(crate::events::AppEvent::CopySearchFinished(scan));
+                }
+            });
+        if let Err(err) = spawned {
+            tracing::warn!(err = %err, "failed to start copy mode search thread");
+            self.state.copy_mode_search.pending = None;
         }
     }
 
@@ -175,9 +195,10 @@ impl AppState {
             return;
         };
         match ch {
-            '/' => self.begin_copy_mode_search(),
-            'n' => self.repeat_copy_mode_search(terminal_runtimes, SearchDirection::Forward),
-            'N' => self.repeat_copy_mode_search(terminal_runtimes, SearchDirection::Backward),
+            '/' => self.begin_copy_mode_search(SearchDirection::Forward),
+            '?' => self.begin_copy_mode_search(SearchDirection::Backward),
+            'n' => self.repeat_copy_mode_search(terminal_runtimes, false),
+            'N' => self.repeat_copy_mode_search(terminal_runtimes, true),
             'q' => self.exit_copy_mode(terminal_runtimes, false),
             'y' => self.exit_copy_mode(terminal_runtimes, true),
             'v' | ' ' => self.begin_copy_mode_selection(terminal_runtimes),
@@ -202,7 +223,8 @@ impl AppState {
         }
     }
 
-    fn begin_copy_mode_search(&mut self) {
+    fn begin_copy_mode_search(&mut self, direction: SearchDirection) {
+        self.copy_mode_search.prompt_direction = direction;
         self.copy_mode_search.query.clear();
         self.copy_mode_search.invalid_regex = None;
         self.copy_mode_search.active = true;
@@ -228,7 +250,8 @@ impl AppState {
                 self.copy_mode_search.active = false;
                 if !query.is_empty() {
                     self.copy_mode_search.last_query = query;
-                    self.repeat_copy_mode_search(terminal_runtimes, SearchDirection::Forward);
+                    self.copy_mode_search.direction = self.copy_mode_search.prompt_direction;
+                    self.repeat_copy_mode_search(terminal_runtimes, false);
                 }
             }
             KeyCode::Backspace => {
@@ -553,7 +576,7 @@ impl AppState {
         }
 
         self.copy_mode_visible_row_text(terminal_runtimes, copy_mode.cursor_row)
-            .map(|text| display_width_for_text(&text).saturating_sub(1))
+            .map(|text| display_width(&text).saturating_sub(1))
             .unwrap_or(0)
             .min(max_col)
     }
@@ -572,7 +595,7 @@ impl AppState {
         (start_row..=end_row).try_fold(0u16, |longest, row| {
             let row = usize::try_from(row).ok()?;
             let text = self.copy_mode_absolute_row_text(terminal_runtimes, copy_mode, info, row)?;
-            Some(longest.max(display_width_for_text(&text).saturating_sub(1)))
+            Some(longest.max(display_width(&text).saturating_sub(1)))
         })
     }
 
@@ -744,15 +767,112 @@ impl AppState {
             .extract_selection(&row_selection)
     }
 
+    /// Jump to the next match in the direction of the last search, or against it.
     fn repeat_copy_mode_search(
+        &mut self,
+        terminal_runtimes: &TerminalRuntimeRegistry,
+        reverse: bool,
+    ) {
+        let search = &mut self.copy_mode_search;
+        let query = search.last_query.clone();
+        if query.is_empty() {
+            return;
+        }
+        let direction = if reverse {
+            search.direction.reversed()
+        } else {
+            search.direction
+        };
+        if let Some(pending) = search.pending.as_mut() {
+            if pending.is_for_query(&query) {
+                pending.jumps.push(direction);
+                return;
+            }
+        }
+        search.pending = None;
+
+        let Some(copy_mode) = self.copy_mode else {
+            return;
+        };
+        let Some(width) = self
+            .pane_info_by_id(copy_mode.pane_id)
+            .map(|info| info.inner_rect.width)
+        else {
+            self.exit_copy_mode(terminal_runtimes, false);
+            return;
+        };
+        let Some(source) = self
+            .session_index()
+            .and_then(|ws_idx| {
+                self.runtime_for_pane_in_session_at(terminal_runtimes, ws_idx, copy_mode.pane_id)
+            })
+            .map(|runtime| runtime.history_source())
+        else {
+            return;
+        };
+        let key = CopySearchKey {
+            pane_id: copy_mode.pane_id,
+            ignore_case: self.copy_search_smart_case && query_ignores_case(&query),
+            query,
+            width,
+            revision: source.content_revision(),
+        };
+        if self.copy_mode_search.searched.as_ref() == Some(&key) {
+            self.jump_to_copy_mode_match(terminal_runtimes, direction);
+            return;
+        }
+
+        let mut scan = match CopySearchScan::new(key, source) {
+            Ok(scan) => Box::new(scan),
+            Err(err) => {
+                self.copy_mode_search.clear_matches();
+                self.copy_mode_search.invalid_regex = Some(err.to_string());
+                return;
+            }
+        };
+        self.copy_mode_search.invalid_regex = None;
+        let pending = PendingCopySearch::new(&scan, direction);
+        let finished = scan.run_inline();
+        self.copy_mode_search.pending = Some(pending);
+        if finished {
+            self.finish_copy_search_scan(terminal_runtimes, *scan);
+            return;
+        }
+        let same_query = self
+            .copy_mode_search
+            .searched
+            .as_ref()
+            .is_some_and(|searched| searched.query == scan.key.query);
+        if !same_query {
+            self.copy_mode_search.clear_matches();
+        }
+        self.request_copy_search_scan = Some(scan);
+    }
+
+    /// Take over the matches of a scan and make the jumps that waited for it.
+    /// Does nothing if the scan was given up in the meantime.
+    pub(crate) fn finish_copy_search_scan(
+        &mut self,
+        terminal_runtimes: &TerminalRuntimeRegistry,
+        scan: CopySearchScan,
+    ) {
+        let search = &mut self.copy_mode_search;
+        let Some(mut pending) = search.pending.take_if(|pending| pending.is_for_scan(&scan)) else {
+            return;
+        };
+        search.matches = scan.matches;
+        search.current_match = None;
+        search.searched = Some(scan.key);
+        for direction in std::mem::take(&mut pending.jumps) {
+            self.jump_to_copy_mode_match(terminal_runtimes, direction);
+        }
+    }
+
+    fn jump_to_copy_mode_match(
         &mut self,
         terminal_runtimes: &TerminalRuntimeRegistry,
         direction: SearchDirection,
     ) {
-        let query = self.copy_mode_search.last_query.clone();
-        if query.is_empty() {
-            return;
-        }
         let Some(copy_mode) = self.copy_mode else {
             return;
         };
@@ -763,117 +883,20 @@ impl AppState {
         if info.inner_rect.width == 0 || info.inner_rect.height == 0 {
             return;
         }
-
         let metrics = self.pane_scroll_metrics(terminal_runtimes, copy_mode.pane_id);
-        let current_row = Selection::absolute_row_for_viewport(copy_mode.cursor_row, metrics);
-        let total_rows = copy_mode_total_rows(metrics, info.inner_rect.height);
-        let matches = self.collect_copy_mode_search_matches(
-            terminal_runtimes,
-            copy_mode,
-            &info,
-            total_rows,
-            &query,
-        );
-        let matches = match matches {
-            Ok(matches) => matches,
-            Err(err) => {
-                self.copy_mode_search.matches.clear();
-                self.copy_mode_search.current_match = None;
-                self.copy_mode_search.invalid_regex = Some(err.to_string());
-                return;
-            }
-        };
-        self.copy_mode_search.invalid_regex = None;
-        let context = CopyModeSearchContext {
-            matches: &matches,
-            direction,
-        };
-        let Some(current_match) =
-            self.find_copy_mode_search_match(&context, current_row as usize, copy_mode.cursor_col)
-        else {
-            self.copy_mode_search.matches = matches;
-            self.copy_mode_search.current_match = None;
+        let row = Selection::absolute_row_for_viewport(copy_mode.cursor_row, metrics);
+        let search = &mut self.copy_mode_search;
+        search.current_match = next_match(&search.matches, direction, row, copy_mode.cursor_col);
+        let Some(found) = search.current_match.map(|index| search.matches[index]) else {
             return;
         };
-        let search_match = matches[current_match];
-        self.copy_mode_search.matches = matches;
-        self.copy_mode_search.current_match = Some(current_match);
-
         self.move_copy_mode_cursor_to_absolute_row(
             terminal_runtimes,
             copy_mode,
             info,
-            search_match.row as usize,
-            search_match.start_col,
+            found.row as usize,
+            found.start_col,
         );
-    }
-
-    fn find_copy_mode_search_match(
-        &self,
-        context: &CopyModeSearchContext<'_>,
-        current_row: usize,
-        cursor_col: u16,
-    ) -> Option<usize> {
-        if context.matches.is_empty() {
-            return None;
-        }
-        match context.direction {
-            SearchDirection::Forward => context
-                .matches
-                .iter()
-                .position(|search_match| {
-                    (search_match.row as usize) > current_row
-                        || ((search_match.row as usize) == current_row
-                            && search_match.start_col > cursor_col)
-                })
-                .or(Some(0)),
-            SearchDirection::Backward => context
-                .matches
-                .iter()
-                .rposition(|search_match| {
-                    (search_match.row as usize) < current_row
-                        || ((search_match.row as usize) == current_row
-                            && search_match.start_col < cursor_col)
-                })
-                .or_else(|| context.matches.len().checked_sub(1)),
-        }
-    }
-
-    fn collect_copy_mode_search_matches(
-        &self,
-        terminal_runtimes: &TerminalRuntimeRegistry,
-        copy_mode: CopyModeState,
-        info: &crate::layout::PaneInfo,
-        total_rows: usize,
-        query: &str,
-    ) -> Result<Vec<CopyModeSearchMatch>, regex::Error> {
-        let regex = Regex::new(query)?;
-        let mut matches = Vec::new();
-        for absolute_row in 0..total_rows {
-            let Some(text) =
-                self.copy_mode_absolute_row_text(terminal_runtimes, copy_mode, info, absolute_row)
-            else {
-                continue;
-            };
-            for regex_match in regex.find_iter(&text) {
-                if regex_match.is_empty() {
-                    continue;
-                }
-                let start_col = display_col_for_byte(&text, regex_match.start());
-                let width = display_width_for_text(regex_match.as_str());
-                if width == 0 {
-                    continue;
-                }
-                matches.push(CopyModeSearchMatch {
-                    row: absolute_row.try_into().unwrap_or(u32::MAX),
-                    start_col,
-                    end_col: start_col
-                        .saturating_add(width.saturating_sub(1))
-                        .min(info.inner_rect.width.saturating_sub(1)),
-                });
-            }
-        }
-        Ok(matches)
     }
 
     fn move_copy_mode_cursor_to_absolute_row(
@@ -964,17 +987,6 @@ impl AppState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SearchDirection {
-    Forward,
-    Backward,
-}
-
-struct CopyModeSearchContext<'a> {
-    matches: &'a [CopyModeSearchMatch],
-    direction: SearchDirection,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WordMotion {
     NextStart,
     PreviousStart,
@@ -1014,7 +1026,7 @@ fn word_motion_target(text: &str, cursor_col: u16, motion: WordMotion) -> Option
                 }
             })
             .or_else(|| {
-                display_width_for_text(text)
+                display_width(text)
                     .checked_sub(1)
                     .filter(|end_col| *end_col > cursor_col)
             }),
@@ -1060,28 +1072,6 @@ fn word_spans(text: &str) -> Vec<WordSpan> {
         });
     }
     spans
-}
-
-fn char_cell_width(ch: char) -> u16 {
-    UnicodeWidthChar::width(ch).unwrap_or(1).max(1) as u16
-}
-
-fn display_col_for_byte(text: &str, byte_idx: usize) -> u16 {
-    text[..byte_idx]
-        .chars()
-        .fold(0u16, |col, ch| col.saturating_add(char_cell_width(ch)))
-}
-
-fn display_width_for_text(text: &str) -> u16 {
-    text.chars()
-        .fold(0u16, |width, ch| width.saturating_add(char_cell_width(ch)))
-}
-
-fn copy_mode_total_rows(metrics: Option<crate::pane::ScrollMetrics>, pane_height: u16) -> usize {
-    metrics
-        .map(|metrics| metrics.max_offset_from_bottom + metrics.viewport_rows)
-        .unwrap_or(usize::from(pane_height))
-        .max(1)
 }
 
 fn copy_mode_page_lines(height: u16, half_page: bool) -> usize {
@@ -1147,6 +1137,7 @@ mod tests {
     use super::*;
     use crate::{events::AppEvent, workspace::Workspace};
     use ratatui::layout::Rect;
+    use std::time::Duration;
 
     fn app_with_copy_runtime(
         runtime: impl FnOnce(u16, u16) -> crate::terminal::TerminalRuntime,
@@ -1511,6 +1502,104 @@ mod tests {
         assert_eq!(app.state.copy_mode.expect("copy mode").cursor_row, 0);
         assert_eq!(app.state.copy_mode.expect("copy mode").cursor_col, 4);
         assert_eq!(app.state.copy_mode_search.current_match, Some(0));
+    }
+
+    fn press(app: &mut App, ch: char) {
+        app.handle_copy_mode_key(TerminalKey::new(KeyCode::Char(ch), KeyModifiers::empty()));
+    }
+
+    #[tokio::test]
+    async fn copy_mode_question_mark_searches_backward() {
+        let (mut app, _) = app_with_copy_screen(b"needle\r\nneedle\r\nneedle\r\n");
+        app.state.enter_copy_mode(&app.terminal_runtimes);
+        if let Some(copy_mode) = app.state.copy_mode.as_mut() {
+            copy_mode.cursor_row = 2;
+            copy_mode.cursor_col = 0;
+        }
+        let row = |app: &App| app.state.copy_mode.expect("copy mode").cursor_row;
+
+        press(&mut app, '?');
+        for ch in "needle".chars() {
+            press(&mut app, ch);
+        }
+        app.handle_copy_mode_key(TerminalKey::new(KeyCode::Enter, KeyModifiers::empty()));
+        assert_eq!(row(&app), 1);
+        press(&mut app, 'n');
+        assert_eq!(row(&app), 0);
+        press(&mut app, 'N');
+        assert_eq!(row(&app), 1);
+
+        enter_copy_mode_search(&mut app, "needle");
+        assert_eq!(row(&app), 2);
+        press(&mut app, 'n');
+        assert_eq!(row(&app), 0);
+    }
+
+    #[tokio::test]
+    async fn copy_mode_search_scans_again_only_after_output() {
+        let (mut app, pane_id) = app_with_copy_screen(b"needle\r\nneedle\r\n");
+        app.state.enter_copy_mode(&app.terminal_runtimes);
+        enter_copy_mode_search(&mut app, "needle");
+        let first = app.state.copy_mode_search.searched.clone();
+        assert!(first.is_some());
+        press(&mut app, 'n');
+        assert_eq!(app.state.copy_mode_search.searched, first);
+
+        app.state
+            .runtime_for_pane_in_session_at(&app.terminal_runtimes, 0, pane_id)
+            .expect("runtime")
+            .test_process_pty_bytes(b"needle\r\n");
+        press(&mut app, 'n');
+        assert_ne!(app.state.copy_mode_search.searched, first);
+        assert_eq!(app.state.copy_mode_search.matches.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn copy_mode_search_ignores_case_only_with_smart_case() {
+        for (smart_case, query, expected) in [
+            (false, "needle", 1),
+            (true, "needle", 2),
+            (true, "Needle", 1),
+        ] {
+            let (mut app, _) = app_with_copy_screen(b"needle\r\nNeedle\r\n");
+            app.state.copy_search_smart_case = smart_case;
+            app.state.enter_copy_mode(&app.terminal_runtimes);
+            enter_copy_mode_search(&mut app, query);
+            assert_eq!(app.state.copy_mode_search.matches.len(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn long_copy_mode_search_finishes_on_a_thread() {
+        let bytes = numbered_lines_bytes(100_000);
+        let (mut app, _) = app_with_copy_runtime(|cols, rows| {
+            crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
+                cols, rows, 10_000_000, &bytes,
+            )
+        });
+        app.state.enter_copy_mode(&app.terminal_runtimes);
+        enter_copy_mode_search(&mut app, r"\d+");
+        assert!(app.state.copy_mode_search.pending.is_some());
+        press(&mut app, 'n');
+
+        let event = tokio::time::timeout(Duration::from_secs(20), app.event_rx.recv())
+            .await
+            .expect("search result in time")
+            .expect("search result");
+        app.handle_internal_event(event);
+        let search = &app.state.copy_mode_search;
+        assert!(search.pending.is_none());
+        assert!(search.matches.len() > 10_000);
+        assert_eq!(search.current_match, Some(1));
+
+        enter_copy_mode_search(&mut app, "0");
+        app.handle_copy_mode_key(TerminalKey::new(KeyCode::Esc, KeyModifiers::empty()));
+        if let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(100), app.event_rx.recv()).await
+        {
+            app.handle_internal_event(event);
+        }
+        assert!(app.state.copy_mode_search.matches.is_empty());
     }
 
     #[tokio::test]

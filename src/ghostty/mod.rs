@@ -943,6 +943,7 @@ impl Terminal {
         })
     }
 
+    #[cfg(test)]
     pub fn screen_graphemes(&self, x: u16, y: u32) -> Result<Vec<u32>, Error> {
         let grid_ref = self.grid_ref(ghostty_screen_point(x, y))?;
         grid_ref_graphemes(&grid_ref)
@@ -1054,6 +1055,20 @@ impl Terminal {
             rectangle,
             FormatterFormat::Plain,
             true,
+            true,
+        )
+    }
+
+    /// Text of screen rows `first..=last`, one line per row even where a line
+    /// wraps. Blank cells at the end of a row and blank rows at the end of the
+    /// range are left out.
+    pub fn read_text_rows(&self, first: u32, last: u32) -> Result<String, Error> {
+        self.read_formatted_selection(
+            ghostty_screen_point(0, first),
+            ghostty_screen_point(self.cols()?.saturating_sub(1), last),
+            false,
+            FormatterFormat::Plain,
+            false,
             true,
         )
     }

@@ -8,7 +8,26 @@ pub(crate) enum ValueKind {
     SplitDirection,
     PaneDirection,
     RemoteKeybindings,
+    Terminal,
+    Buffer,
+    Shell,
+    Key,
+    Layout,
+    OnOff,
     Opaque,
+}
+
+impl ValueKind {
+    pub(crate) const fn placeholder(self) -> &'static str {
+        match self {
+            Self::Session => "<session>",
+            Self::Pane => "<pane>",
+            Self::Tab => "<tab>",
+            Self::Terminal => "<terminal>",
+            Self::Buffer => "<buffer>",
+            _ => "<value>",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,11 +66,16 @@ pub(crate) struct CommandSpec {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(test)]
 pub(crate) struct PublicCommandSpec {
     pub(crate) path: &'static [&'static str],
     pub(crate) usage: &'static str,
-    pub(crate) completion_required: bool,
+    pub(crate) options: &'static [OptionSpec],
+    pub(crate) args: &'static [ValueKind],
+    /// What may repeat after `args`, such as the words of a command. Options
+    /// end where it starts.
+    pub(crate) rest: Option<ValueKind>,
+    /// Extra lines in the help of a command group.
+    pub(crate) notes: &'static [&'static str],
 }
 
 pub(crate) const GLOBAL_SESSION_OPTION: OptionSpec = OptionSpec::value(
@@ -88,95 +112,136 @@ pub(crate) const TOP_LEVEL_COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("send-keys", "Send key names to a pane"),
     CommandSpec::new("split-pane", "Split a pane"),
     CommandSpec::new("kill-pane", "Close a pane"),
+    CommandSpec::new("last-pane", "Focus the previously focused pane"),
+    CommandSpec::new("swap-pane", "Swap two panes"),
+    CommandSpec::new("join-pane", "Move a pane next to another"),
+    CommandSpec::new("break-pane", "Move a pane to a new tab"),
+    CommandSpec::new("last-tab", "Focus the previously used tab"),
+    CommandSpec::new("move-tab", "Move a tab to another position"),
+    CommandSpec::new("select-layout", "Arrange a tab's panes"),
+    CommandSpec::new("synchronize-panes", "Type into all panes of a tab"),
+    CommandSpec::new("buffer", "Manage paste buffers"),
+    CommandSpec::new("list-buffers", "List paste buffers"),
+    CommandSpec::new("show-buffer", "Print a paste buffer"),
+    CommandSpec::new("set-buffer", "Store text in a paste buffer"),
+    CommandSpec::new("delete-buffer", "Delete a paste buffer"),
+    CommandSpec::new("paste-buffer", "Paste a buffer into a pane"),
     CommandSpec::new("completions", "Generate shell completions"),
     CommandSpec::new("completion", "Generate shell completions"),
 ];
 
-#[cfg(test)]
 pub(crate) const PUBLIC_COMMANDS: &[PublicCommandSpec] = &[
-    PublicCommandSpec::new(&["new"], "gmux new [-s name]"),
-    PublicCommandSpec::new(&["attach"], "gmux attach [-t name]"),
-    PublicCommandSpec::new(&["ls"], "gmux ls [--json]"),
-    PublicCommandSpec::new(&["kill-session"], "gmux kill-session [-t name] [--json]"),
+    PublicCommandSpec::new(&["new"], "gmux new [-s name]").options(SESSION_NAME_OPTIONS),
+    PublicCommandSpec::new(&["attach"], "gmux attach [-t name] [-r|--read-only] [-d|--detach-others]").options(ATTACH_OPTIONS),
+    PublicCommandSpec::new(&["ls"], "gmux ls [--json]").options(JSON_OPTIONS),
+    PublicCommandSpec::new(&["kill-session"], "gmux kill-session [-t name] [--json]").options(KILL_SESSION_OPTIONS),
     PublicCommandSpec::new(&["detach"], "gmux detach"),
-    PublicCommandSpec::new(&["status"], "gmux status [server|client] [--json]"),
-    PublicCommandSpec::new(&["status", "server"], "gmux status server [--json]"),
-    PublicCommandSpec::new(&["status", "client"], "gmux status client [--json]"),
+    PublicCommandSpec::new(&["status"], "gmux status [server|client] [--json]").options(JSON_OPTIONS),
+    PublicCommandSpec::new(&["status", "server"], "gmux status server [--json]").options(JSON_OPTIONS),
+    PublicCommandSpec::new(&["status", "client"], "gmux status client [--json]").options(JSON_OPTIONS),
     PublicCommandSpec::new(&["server"], "gmux server <subcommand>"),
     PublicCommandSpec::new(&["server", "stop"], "gmux server stop"),
     PublicCommandSpec::new(
         &["server", "live-handoff"],
         "gmux server live-handoff [--all-sessions] [--import-exe PATH] [--expected-protocol N] [--expected-version VERSION]",
-    ),
+    ).options(SERVER_LIVE_HANDOFF_OPTIONS),
     PublicCommandSpec::new(&["server", "reload-config"], "gmux server reload-config"),
-    PublicCommandSpec::new(&["session"], "gmux session <subcommand>"),
-    PublicCommandSpec::new(&["session", "list"], "gmux session list [--json]"),
-    PublicCommandSpec::new(&["session", "attach"], "gmux session attach <name>"),
-    PublicCommandSpec::new(&["session", "stop"], "gmux session stop <name> [--json]"),
-    PublicCommandSpec::new(&["session", "rename"], "gmux session rename <old> <new> [--json]"),
-    PublicCommandSpec::new(&["session", "delete"], "gmux session delete <name> [--json]"),
+    PublicCommandSpec::new(&["session"], "gmux session <subcommand>").notes(&["rename and delete only support stopped sessions","use 'default' as <name> to target the default session"]),
+    PublicCommandSpec::new(&["session", "list"], "gmux session list [--json]").options(JSON_OPTIONS),
+    PublicCommandSpec::new(&["session", "attach"], "gmux session attach <name> [-r|--read-only] [-d|--detach-others]").options(SESSION_ATTACH_OPTIONS).args(&[ValueKind::Session]),
+    PublicCommandSpec::new(&["session", "stop"], "gmux session stop <name> [--json]").options(JSON_OPTIONS).args(&[ValueKind::Session]),
+    PublicCommandSpec::new(&["session", "rename"], "gmux session rename <old> <new> [--json]").options(JSON_OPTIONS).args(&[ValueKind::Session, ValueKind::Opaque]),
+    PublicCommandSpec::new(&["session", "delete"], "gmux session delete <name> [--json]").options(JSON_OPTIONS).args(&[ValueKind::Session]),
     PublicCommandSpec::new(&["tab"], "gmux tab <subcommand>"),
     PublicCommandSpec::new(&["tab", "list"], "gmux tab list"),
     PublicCommandSpec::new(
         &["tab", "create"],
         "gmux tab create [--cwd PATH] [--label TEXT] [--focus] [--no-focus] [command ...]",
-    ),
-    PublicCommandSpec::new(&["tab", "get"], "gmux tab get <tab_id>"),
-    PublicCommandSpec::new(&["tab", "focus"], "gmux tab focus <tab_id>"),
-    PublicCommandSpec::new(&["tab", "rename"], "gmux tab rename <tab_id> <label>"),
-    PublicCommandSpec::new(&["tab", "close"], "gmux tab close <tab_id>"),
+    ).options(TAB_CREATE_OPTIONS).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["tab", "get"], "gmux tab get <tab_id>").args(&[ValueKind::Tab]),
+    PublicCommandSpec::new(&["tab", "focus"], "gmux tab focus <tab_id>").args(&[ValueKind::Tab]),
+    PublicCommandSpec::new(&["tab", "rename"], "gmux tab rename <tab_id> <label>").args(&[ValueKind::Tab]).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["tab", "close"], "gmux tab close <tab_id>").args(&[ValueKind::Tab]),
+    PublicCommandSpec::new(&["tab", "last"], "gmux tab last"),
+    PublicCommandSpec::new(&["tab", "move"], "gmux tab move [-s tab] -t number").options(MOVE_TAB_OPTIONS),
+    PublicCommandSpec::new(&["tab", "layout"], "gmux tab layout [-t tab] <even-horizontal|even-vertical|main-vertical|tiled>").options(TAB_TARGET_OPTIONS).args(&[ValueKind::Layout]),
+    PublicCommandSpec::new(&["tab", "synchronize"], "gmux tab synchronize [-t tab] [on|off]").options(TAB_TARGET_OPTIONS).args(&[ValueKind::OnOff]),
     PublicCommandSpec::new(&["pane"], "gmux pane <subcommand>"),
     PublicCommandSpec::new(&["pane", "list"], "gmux pane list"),
-    PublicCommandSpec::new(&["pane", "get"], "gmux pane get <pane_id>"),
+    PublicCommandSpec::new(&["pane", "get"], "gmux pane get <pane_id>").args(&[ValueKind::Pane]),
     PublicCommandSpec::new(
         &["pane", "read"],
-        "gmux pane read <pane_id> [--source visible|recent|recent-unwrapped] [--lines N] [--format text|ansi] [--ansi] [--raw]",
-    ),
-    PublicCommandSpec::new(&["pane", "rename"], "gmux pane rename <pane_id> <label>|--clear"),
+        "gmux pane read <pane_id> [--source visible|recent|recent-unwrapped] [--lines N|-] [--format text|ansi] [--ansi] [--raw]",
+    ).options(PANE_READ_OPTIONS).args(&[ValueKind::Pane]),
+    PublicCommandSpec::new(&["pane", "rename"], "gmux pane rename <pane_id> <label>|--clear").options(PANE_RENAME_OPTIONS).args(&[ValueKind::Pane]).rest(ValueKind::Opaque),
     PublicCommandSpec::new(
         &["pane", "split"],
         "gmux pane split <pane_id> --direction right|down [--cwd PATH] [--focus] [--no-focus] [command ...]",
-    ),
+    ).options(PANE_SPLIT_OPTIONS).args(&[ValueKind::Pane]).rest(ValueKind::Opaque),
     PublicCommandSpec::new(
         &["pane", "popup"],
         "gmux pane popup <pane_id> [--width N|N%] [--height N|N%] [--x N|N%|C] [--y N|N%|C] [--cwd PATH] [--focus] [--no-focus] [command ...]",
-    ),
-    PublicCommandSpec::new(&["pane", "close"], "gmux pane close <pane_id>"),
-    PublicCommandSpec::new(&["pane", "send-text"], "gmux pane send-text <pane_id> <text>"),
-    PublicCommandSpec::new(&["pane", "send-keys"], "gmux pane send-keys <pane_id> <key> [key ...]"),
-    PublicCommandSpec::new(&["pane", "run"], "gmux pane run <pane_id> <command>"),
-    PublicCommandSpec::new(&["terminal"], "gmux terminal <subcommand>"),
-    PublicCommandSpec::new(&["terminal", "attach"], "gmux terminal attach <terminal_id> [--takeover]"),
+    ).options(PANE_POPUP_OPTIONS).args(&[ValueKind::Pane]).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["pane", "close"], "gmux pane close <pane_id>").args(&[ValueKind::Pane]),
+    PublicCommandSpec::new(&["pane", "send-text"], "gmux pane send-text <pane_id> <text>").args(&[ValueKind::Pane]).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["pane", "send-keys"], "gmux pane send-keys <pane_id> <key> [key ...]").args(&[ValueKind::Pane]).rest(ValueKind::Key),
+    PublicCommandSpec::new(&["pane", "run"], "gmux pane run <pane_id> <command>").args(&[ValueKind::Pane]).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["pane", "last"], "gmux pane last"),
+    PublicCommandSpec::new(&["pane", "zoom"], "gmux pane zoom [-t pane] [--on|--off]").options(ZOOM_PANE_OPTIONS),
+    PublicCommandSpec::new(&["pane", "swap"], "gmux pane swap [-s pane] [-t pane] [-U|-D]").options(SWAP_PANE_OPTIONS),
+    PublicCommandSpec::new(&["pane", "join"], "gmux pane join -s pane [-t pane] [-h|-v] [-d]").options(JOIN_PANE_OPTIONS),
+    PublicCommandSpec::new(&["pane", "break"], "gmux pane break [-s pane] [-n name] [-d]").options(BREAK_PANE_OPTIONS),
+    PublicCommandSpec::new(&["buffer"], "gmux buffer <subcommand>").notes(&["set takes the text from stdin when it is -"]),
+    PublicCommandSpec::new(&["buffer", "list"], "gmux buffer list"),
+    PublicCommandSpec::new(&["buffer", "show"], "gmux buffer show [-b buffer]").options(BUFFER_OPTIONS),
+    PublicCommandSpec::new(&["buffer", "set"], "gmux buffer set [-b buffer] <text>|-").options(BUFFER_OPTIONS).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["buffer", "delete"], "gmux buffer delete [-b buffer]").options(BUFFER_OPTIONS),
+    PublicCommandSpec::new(&["buffer", "paste"], "gmux buffer paste [-b buffer] [-t pane]").options(PASTE_BUFFER_OPTIONS),
+    PublicCommandSpec::new(&["terminal"], "gmux terminal <subcommand>").notes(&["detach from direct attach with ctrl+b d; send literal ctrl+b with ctrl+b ctrl+b"]),
+    PublicCommandSpec::new(&["terminal", "attach"], "gmux terminal attach <terminal_id> [--takeover]").options(TERMINAL_ATTACH_OPTIONS).args(&[ValueKind::Terminal]),
     PublicCommandSpec::new(&["wait"], "gmux wait <subcommand>"),
     PublicCommandSpec::new(
         &["wait", "output"],
         "gmux wait output <pane_id> --match <text> [--source visible|recent|recent-unwrapped] [--lines N] [--timeout MS] [--regex] [--raw]",
-    ),
+    ).options(WAIT_OUTPUT_OPTIONS).args(&[ValueKind::Pane]),
     PublicCommandSpec::new(&["config"], "gmux config <subcommand>"),
     PublicCommandSpec::new(&["config", "reset-keys"], "gmux config reset-keys"),
     PublicCommandSpec::new(&["list-tabs"], "gmux list-tabs"),
     PublicCommandSpec::new(
         &["new-tab"],
         "gmux new-tab [-n name] [-c cwd] [--label TEXT] [--focus|--no-focus] [command ...]",
-    ),
-    PublicCommandSpec::new(&["select-tab"], "gmux select-tab -t tab"),
-    PublicCommandSpec::new(&["rename-tab"], "gmux rename-tab -t tab <name>"),
-    PublicCommandSpec::new(&["kill-tab"], "gmux kill-tab [-t tab]"),
+    ).options(NEW_TAB_OPTIONS).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["select-tab"], "gmux select-tab -t tab").options(TAB_TARGET_OPTIONS).args(&[ValueKind::Tab]),
+    PublicCommandSpec::new(&["rename-tab"], "gmux rename-tab -t tab <name>").options(TAB_TARGET_OPTIONS).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["kill-tab"], "gmux kill-tab [-t tab]").options(TAB_TARGET_OPTIONS).args(&[ValueKind::Tab]),
     PublicCommandSpec::new(
         &["capture-pane"],
-        "gmux capture-pane [-t pane] [-S lines] [-e|--ansi] [--raw] [--source visible|recent|recent-unwrapped] [--format text|ansi]",
-    ),
-    PublicCommandSpec::new(&["select-pane"], "gmux select-pane [-L|-R|-U|-D|-t pane]"),
-    PublicCommandSpec::new(&["resize-pane"], "gmux resize-pane [-L|-R|-U|-D [N]] [--amount N]"),
-    PublicCommandSpec::new(&["send-text"], "gmux send-text [-t pane] <text>"),
-    PublicCommandSpec::new(&["send-keys"], "gmux send-keys [-t pane] <key> [key ...]"),
+        "gmux capture-pane [-t pane] [-S lines|-] [-e|--ansi] [--raw] [--source visible|recent|recent-unwrapped] [--format text|ansi]",
+    ).options(CAPTURE_PANE_OPTIONS),
+    PublicCommandSpec::new(&["select-pane"], "gmux select-pane [-L|-R|-U|-D|-t pane]").options(SELECT_PANE_OPTIONS).args(&[ValueKind::Pane]),
+    PublicCommandSpec::new(&["resize-pane"], "gmux resize-pane [-L|-R|-U|-D [N]] [--amount N] | -Z [-t pane]").options(RESIZE_PANE_OPTIONS).args(&[ValueKind::Opaque]),
+    PublicCommandSpec::new(&["send-text"], "gmux send-text [-t pane] <text>").options(PANE_TARGET_OPTIONS).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["send-keys"], "gmux send-keys [-t pane] <key> [key ...]").options(PANE_TARGET_OPTIONS).rest(ValueKind::Key),
     PublicCommandSpec::new(
         &["split-pane"],
         "gmux split-pane [-t pane] [-h|-v|--direction right|down] [-c|--cwd PATH] [--focus|--no-focus] [command ...]",
-    ),
-    PublicCommandSpec::new(&["kill-pane"], "gmux kill-pane [-t pane]"),
-    PublicCommandSpec::new(&["completions"], "gmux completions <bash|zsh|fish>"),
-    PublicCommandSpec::new(&["completion"], "gmux completion <bash|zsh|fish>"),
+    ).options(SPLIT_PANE_OPTIONS).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["kill-pane"], "gmux kill-pane [-t pane]").options(PANE_TARGET_OPTIONS).args(&[ValueKind::Pane]),
+    PublicCommandSpec::new(&["last-pane"], "gmux last-pane"),
+    PublicCommandSpec::new(&["swap-pane"], "gmux swap-pane [-s pane] [-t pane] [-U|-D]").options(SWAP_PANE_OPTIONS),
+    PublicCommandSpec::new(&["join-pane"], "gmux join-pane -s pane [-t pane] [-h|-v] [-d]").options(JOIN_PANE_OPTIONS),
+    PublicCommandSpec::new(&["break-pane"], "gmux break-pane [-s pane] [-n name] [-d]").options(BREAK_PANE_OPTIONS),
+    PublicCommandSpec::new(&["last-tab"], "gmux last-tab"),
+    PublicCommandSpec::new(&["move-tab"], "gmux move-tab [-s tab] -t number").options(MOVE_TAB_OPTIONS),
+    PublicCommandSpec::new(&["select-layout"], "gmux select-layout [-t tab] <even-horizontal|even-vertical|main-vertical|tiled>").options(TAB_TARGET_OPTIONS).args(&[ValueKind::Layout]),
+    PublicCommandSpec::new(&["synchronize-panes"], "gmux synchronize-panes [-t tab] [on|off]").options(TAB_TARGET_OPTIONS).args(&[ValueKind::OnOff]),
+    PublicCommandSpec::new(&["list-buffers"], "gmux list-buffers"),
+    PublicCommandSpec::new(&["show-buffer"], "gmux show-buffer [-b buffer]").options(BUFFER_OPTIONS),
+    PublicCommandSpec::new(&["set-buffer"], "gmux set-buffer [-b buffer] <text>|-").options(BUFFER_OPTIONS).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["delete-buffer"], "gmux delete-buffer [-b buffer]").options(BUFFER_OPTIONS),
+    PublicCommandSpec::new(&["paste-buffer"], "gmux paste-buffer [-b buffer] [-t pane]").options(PASTE_BUFFER_OPTIONS),
+    PublicCommandSpec::new(&["completions"], "gmux completions <bash|zsh|fish>").args(&[ValueKind::Shell]),
+    PublicCommandSpec::new(&["completion"], "gmux completion <bash|zsh|fish>").args(&[ValueKind::Shell]),
 ];
 
 pub(crate) const SESSION_COMMANDS: &[CommandSpec] = &[
@@ -202,6 +267,10 @@ pub(crate) const TAB_COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("focus", "Focus a tab"),
     CommandSpec::new("rename", "Rename a tab"),
     CommandSpec::new("close", "Close a tab"),
+    CommandSpec::new("last", "Focus the previously used tab"),
+    CommandSpec::new("move", "Move a tab to another position"),
+    CommandSpec::new("layout", "Arrange the tab's panes"),
+    CommandSpec::new("synchronize", "Type into all panes of the tab"),
     CommandSpec::new("help", "Show tab help"),
 ];
 
@@ -216,6 +285,11 @@ pub(crate) const PANE_COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("send-text", "Send literal text"),
     CommandSpec::new("send-keys", "Send key names"),
     CommandSpec::new("run", "Run command in pane"),
+    CommandSpec::new("last", "Focus the previously focused pane"),
+    CommandSpec::new("zoom", "Zoom or unzoom a pane"),
+    CommandSpec::new("swap", "Swap two panes"),
+    CommandSpec::new("join", "Move a pane next to another"),
+    CommandSpec::new("break", "Move a pane to a new tab"),
     CommandSpec::new("help", "Show pane help"),
 ];
 
@@ -232,6 +306,20 @@ pub(crate) const TERMINAL_COMMANDS: &[CommandSpec] = &[
 pub(crate) const CONFIG_COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("reset-keys", "Remove custom keybindings"),
     CommandSpec::new("help", "Show config help"),
+];
+
+pub(crate) const BUFFER_COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("list", "List paste buffers"),
+    CommandSpec::new("show", "Print a paste buffer"),
+    CommandSpec::new("set", "Store text in a paste buffer"),
+    CommandSpec::new("delete", "Delete a paste buffer"),
+    CommandSpec::new("paste", "Paste a buffer into a pane"),
+    CommandSpec::new("help", "Show buffer help"),
+];
+
+pub(crate) const STATUS_COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("server", "Show server status"),
+    CommandSpec::new("client", "Show client status"),
 ];
 
 pub(crate) const SHELL_COMMANDS: &[CommandSpec] = &[
@@ -263,11 +351,21 @@ pub(crate) const SESSION_NAME_OPTIONS: &[OptionSpec] = &[OptionSpec::value(
     ValueKind::Session,
 )];
 
-pub(crate) const SESSION_TARGET_OPTIONS: &[OptionSpec] = &[OptionSpec::value(
-    &["-t", "--target"],
-    "Target session",
-    ValueKind::Session,
-)];
+pub(crate) const ATTACH_OPTIONS: &[OptionSpec] = &[
+    OptionSpec::value(&["-t", "--target"], "Target session", ValueKind::Session),
+    READ_ONLY_OPTION,
+    DETACH_OTHERS_OPTION,
+];
+
+pub(crate) const SESSION_ATTACH_OPTIONS: &[OptionSpec] = &[READ_ONLY_OPTION, DETACH_OTHERS_OPTION];
+
+const READ_ONLY_OPTION: OptionSpec = OptionSpec::flag(
+    &["-r", "--read-only"],
+    "Watch without sending input or changing the size",
+);
+
+const DETACH_OTHERS_OPTION: OptionSpec =
+    OptionSpec::flag(&["-d", "--detach-others"], "Detach the other clients");
 
 pub(crate) const KILL_SESSION_OPTIONS: &[OptionSpec] = &[
     OptionSpec::value(&["-t", "--target"], "Target session", ValueKind::Session),
@@ -351,6 +449,8 @@ pub(crate) const SELECT_PANE_OPTIONS: &[OptionSpec] = &[
 ];
 
 pub(crate) const RESIZE_PANE_OPTIONS: &[OptionSpec] = &[
+    OptionSpec::flag(&["-Z", "--zoom"], "Zoom or unzoom the pane"),
+    OptionSpec::value(&["-t", "--target"], "Pane to zoom", ValueKind::Pane),
     OptionSpec::flag(&["-L", "--left"], "Resize left"),
     OptionSpec::flag(&["-R", "--right"], "Resize right"),
     OptionSpec::flag(&["-U", "--up"], "Resize up"),
@@ -375,6 +475,51 @@ pub(crate) const SPLIT_PANE_OPTIONS: &[OptionSpec] = &[
     OptionSpec::value(&["-c", "--cwd"], "Working directory", ValueKind::Opaque),
     OptionSpec::flag(&["--focus"], "Focus new pane"),
     OptionSpec::flag(&["--no-focus"], "Leave focus unchanged"),
+];
+
+const BUFFER_OPTION: OptionSpec = OptionSpec::value(
+    &["-b", "--buffer"],
+    "Buffer name; the newest if missing",
+    ValueKind::Buffer,
+);
+
+pub(crate) const BUFFER_OPTIONS: &[OptionSpec] = &[BUFFER_OPTION];
+
+pub(crate) const PASTE_BUFFER_OPTIONS: &[OptionSpec] = &[
+    BUFFER_OPTION,
+    OptionSpec::value(&["-t", "--target"], "Target pane", ValueKind::Pane),
+];
+
+pub(crate) const ZOOM_PANE_OPTIONS: &[OptionSpec] = &[
+    OptionSpec::value(&["-t", "--target"], "Target pane", ValueKind::Pane),
+    OptionSpec::flag(&["--on"], "Zoom even if already zoomed"),
+    OptionSpec::flag(&["--off"], "Unzoom"),
+];
+
+pub(crate) const SWAP_PANE_OPTIONS: &[OptionSpec] = &[
+    OptionSpec::value(&["-s", "--source"], "First pane", ValueKind::Pane),
+    OptionSpec::value(&["-t", "--target"], "Second pane", ValueKind::Pane),
+    OptionSpec::flag(&["-U", "--previous"], "Swap with the pane before"),
+    OptionSpec::flag(&["-D", "--next"], "Swap with the pane after"),
+];
+
+pub(crate) const JOIN_PANE_OPTIONS: &[OptionSpec] = &[
+    OptionSpec::value(&["-s", "--source"], "Pane to move", ValueKind::Pane),
+    OptionSpec::value(&["-t", "--target"], "Pane to split", ValueKind::Pane),
+    OptionSpec::flag(&["-h", "--horizontal"], "Place it on the right"),
+    OptionSpec::flag(&["-v", "--vertical"], "Place it below"),
+    OptionSpec::flag(&["-d", "--no-focus"], "Leave focus unchanged"),
+];
+
+pub(crate) const BREAK_PANE_OPTIONS: &[OptionSpec] = &[
+    OptionSpec::value(&["-s", "--source"], "Pane to move", ValueKind::Pane),
+    OptionSpec::value(&["-n", "--name"], "Tab name", ValueKind::Opaque),
+    OptionSpec::flag(&["-d", "--no-focus"], "Leave focus unchanged"),
+];
+
+pub(crate) const MOVE_TAB_OPTIONS: &[OptionSpec] = &[
+    OptionSpec::value(&["-s", "--source"], "Tab to move", ValueKind::Tab),
+    OptionSpec::value(&["-t", "--target"], "New tab number", ValueKind::Opaque),
 ];
 
 pub(crate) const SERVER_LIVE_HANDOFF_OPTIONS: &[OptionSpec] = &[
@@ -414,15 +559,90 @@ impl CommandSpec {
     }
 }
 
-#[cfg(test)]
 impl PublicCommandSpec {
     pub(crate) const fn new(path: &'static [&'static str], usage: &'static str) -> Self {
         Self {
             path,
             usage,
-            completion_required: true,
+            options: &[],
+            args: &[],
+            rest: None,
+            notes: &[],
         }
     }
+
+    const fn options(mut self, options: &'static [OptionSpec]) -> Self {
+        self.options = options;
+        self
+    }
+
+    const fn args(mut self, args: &'static [ValueKind]) -> Self {
+        self.args = args;
+        self
+    }
+
+    const fn rest(mut self, rest: ValueKind) -> Self {
+        self.rest = Some(rest);
+        self
+    }
+
+    const fn notes(mut self, notes: &'static [&'static str]) -> Self {
+        self.notes = notes;
+        self
+    }
+
+    pub(crate) fn option(&self, name: &str) -> Option<&'static OptionSpec> {
+        self.options
+            .iter()
+            .find(|option| option.names.contains(&name))
+    }
+}
+
+/// The command that `words` starts with, and how many words name it.
+pub(crate) fn resolve(words: &[String]) -> Option<(&'static PublicCommandSpec, usize)> {
+    PUBLIC_COMMANDS
+        .iter()
+        .filter(|command| {
+            command.path.len() <= words.len()
+                && command
+                    .path
+                    .iter()
+                    .zip(words)
+                    .all(|(part, word)| part == word)
+        })
+        .max_by_key(|command| command.path.len())
+        .map(|command| (command, command.path.len()))
+}
+
+/// Names and descriptions of a group's subcommands.
+pub(crate) fn subcommand_list(group: &PublicCommandSpec) -> &'static [CommandSpec] {
+    match group.path {
+        ["session"] => SESSION_COMMANDS,
+        ["server"] => SERVER_COMMANDS,
+        ["status"] => STATUS_COMMANDS,
+        ["tab"] => TAB_COMMANDS,
+        ["pane"] => PANE_COMMANDS,
+        ["buffer"] => BUFFER_COMMANDS,
+        ["wait"] => WAIT_COMMANDS,
+        ["terminal"] => TERMINAL_COMMANDS,
+        ["config"] => CONFIG_COMMANDS,
+        _ => &[],
+    }
+}
+
+pub(crate) fn command(path: &str) -> Option<&'static PublicCommandSpec> {
+    PUBLIC_COMMANDS
+        .iter()
+        .find(|command| command.path.iter().copied().eq(path.split(' ')))
+}
+
+pub(crate) fn subcommands(
+    group: &PublicCommandSpec,
+) -> impl Iterator<Item = &'static PublicCommandSpec> {
+    let path = group.path;
+    PUBLIC_COMMANDS
+        .iter()
+        .filter(move |command| command.path.len() > path.len() && command.path.starts_with(path))
 }
 
 pub(crate) fn is_top_level_command(name: &str) -> bool {
@@ -466,11 +686,6 @@ mod tests {
                 command.path
             );
             assert!(
-                command.completion_required,
-                "completion metadata must be explicit for {:?}",
-                command.path
-            );
-            assert!(
                 paths.insert(command.path),
                 "duplicate public command path {:?}",
                 command.path
@@ -483,21 +698,14 @@ mod tests {
         for command in TOP_LEVEL_COMMANDS {
             assert_public_path(&[command.name]);
         }
-        assert_nested_public_paths("session", SESSION_COMMANDS);
-        assert_nested_public_paths("server", SERVER_COMMANDS);
-        assert_nested_public_paths("tab", TAB_COMMANDS);
-        assert_nested_public_paths("pane", PANE_COMMANDS);
-        assert_nested_public_paths("wait", WAIT_COMMANDS);
-        assert_nested_public_paths("terminal", TERMINAL_COMMANDS);
-        assert_nested_public_paths("config", CONFIG_COMMANDS);
-    }
-
-    fn assert_nested_public_paths(parent: &'static str, commands: &[CommandSpec]) {
-        for command in commands {
-            if command.name == "help" {
-                continue;
-            }
-            assert_public_path(&[parent, command.name]);
+        for group in PUBLIC_COMMANDS {
+            let listed: HashSet<_> = subcommand_list(group)
+                .iter()
+                .map(|command| command.name)
+                .filter(|name| *name != "help")
+                .collect();
+            let public: HashSet<_> = subcommands(group).map(|command| command.path[1]).collect();
+            assert_eq!(listed, public, "subcommands of {:?}", group.path);
         }
     }
 

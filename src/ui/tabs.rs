@@ -62,10 +62,14 @@ fn tab_wants_attention(tab: &Tab) -> bool {
 
 fn tab_bar_label(tab: &Tab) -> String {
     let mark = if tab_wants_attention(tab) { "• " } else { "" };
-    match &tab.custom_name {
+    let mut label = match &tab.custom_name {
         Some(name) => format!("{mark}{}: {}", tab.number, name),
         None => format!("{mark}{}", tab.number),
+    };
+    if tab.synchronized {
+        label.push_str(" [sync]");
     }
+    label
 }
 
 fn tab_width(tab: &Tab) -> u16 {

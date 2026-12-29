@@ -72,18 +72,15 @@ impl App {
     /// Handles the key events that never trigger a gmux binding: releases,
     /// modifiers and locks. Panes that did not ask for them see nothing.
     pub(crate) fn pass_through_key_event(&mut self, key: TerminalKey) -> PassThrough {
-        let focused = || {
-            (self.state.mode == Mode::Terminal)
-                .then(|| self.state.session()?.focused_pane_id())
-                .flatten()
-        };
+        let focused = (self.state.mode == Mode::Terminal)
+            .then(|| self.state.session()?.focused_pane_id())
+            .flatten();
         let pane = if key.kind == KeyEventKind::Release {
-            let focused = focused();
             self.suppressed_repeat_keys
                 .remove(&(key.code, key.modifiers));
             self.held_keys.take(&key).unwrap_or(focused)
         } else if is_state_key(key.code) {
-            let pane = focused();
+            let pane = focused;
             if key.kind == KeyEventKind::Press {
                 self.held_keys.press(&key, pane);
             }
@@ -91,6 +88,9 @@ impl App {
         } else {
             return PassThrough::NotApplicable;
         };
+        if pane.is_some() && pane == focused {
+            self.send_to_synchronized_panes(|runtime| runtime.encode_terminal_key(key));
+        }
         pane.and_then(|pane| self.send_key_unnoticed(pane, key))
             .map_or(PassThrough::Dropped, |terminal_id| PassThrough::Forwarded {
                 terminal_id,
@@ -153,6 +153,24 @@ mod tests {
             app.route_client_input(b"a\x1b[97;1:3u".to_vec());
             assert_eq!(received(&mut rx), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn releases_reach_synchronized_panes_that_asked() {
+        let (mut app, mut focused_rx) = app_with_pane(b"");
+        let session = &mut app.state.sessions[0];
+        let focused = session.tabs[0].root_pane;
+        let other = session.test_split(ratatui::layout::Direction::Vertical);
+        session.tabs[0].layout.focus_pane(focused);
+        session.tabs[0].synchronized = true;
+        let (runtime, mut other_rx) = TerminalRuntime::test_with_channel(80, 24);
+        runtime.test_process_pty_bytes(b"\x1b[>3u");
+        let terminal_id = session.terminal_id(other).cloned().unwrap();
+        app.terminal_runtimes.insert(terminal_id, runtime);
+
+        app.route_client_input(b"a\x1b[97;1:3u".to_vec());
+        assert_eq!(received(&mut focused_rx), "a");
+        assert_eq!(received(&mut other_rx), "a\\x1b[97;1:3u");
     }
 
     #[tokio::test]

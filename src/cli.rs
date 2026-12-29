@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -9,8 +10,12 @@ use crate::api::schema::{
     TabListParams,
 };
 
+mod args;
+mod arrange;
+mod buffer;
 mod completions;
 mod pane;
+mod preflight;
 mod server;
 pub(crate) mod spec;
 mod status;
@@ -20,11 +25,34 @@ pub(crate) fn is_known_top_level_command(command: &str) -> bool {
     spec::is_top_level_command(command)
 }
 
-pub(super) fn is_help_request(args: &[String]) -> bool {
-    matches!(
-        args,
-        [arg] if matches!(arg.as_str(), "help" | "--help" | "-h")
-    )
+/// A mistake in how a command was typed, reported with exit code 2.
+#[derive(Debug)]
+struct UsageError(String);
+
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UsageError {}
+
+fn usage_error(message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, UsageError(message.into()))
+}
+
+fn print_usage(path: &str) {
+    if let Some(command) = spec::command(path) {
+        eprintln!("usage: {}", command.usage);
+    }
+}
+
+/// Report a group called without a known subcommand.
+fn print_group_help(path: &str) -> i32 {
+    if let Some(command) = spec::command(path) {
+        eprint!("{}", preflight::group_help(command));
+    }
+    2
 }
 
 pub enum CommandOutcome {
@@ -33,6 +61,23 @@ pub enum CommandOutcome {
 }
 
 pub fn maybe_run(args: &[String]) -> std::io::Result<CommandOutcome> {
+    let Some((program, rest)) = args.split_first() else {
+        return Ok(CommandOutcome::NotCli);
+    };
+    let args = match preflight::check(rest) {
+        preflight::Preflight::Exit(code) => return Ok(CommandOutcome::Handled(code)),
+        preflight::Preflight::Run(rest) => [std::slice::from_ref(program), &rest].concat(),
+    };
+    match run_command(&args) {
+        Err(err) if err.get_ref().is_some_and(|inner| inner.is::<UsageError>()) => {
+            eprintln!("{err}");
+            Ok(CommandOutcome::Handled(2))
+        }
+        result => result,
+    }
+}
+
+fn run_command(args: &[String]) -> std::io::Result<CommandOutcome> {
     let Some(command) = args.get(1).map(|arg| arg.as_str()) else {
         return Ok(CommandOutcome::NotCli);
     };
@@ -61,6 +106,20 @@ pub fn maybe_run(args: &[String]) -> std::io::Result<CommandOutcome> {
         "send-keys" => send_keys_alias(&args[2..])?,
         "split-pane" => split_pane_alias(&args[2..])?,
         "kill-pane" => kill_pane_alias(&args[2..])?,
+        "buffer" => buffer::run_buffer_command(&args[2..])?,
+        "list-buffers" => buffer::list()?,
+        "show-buffer" => buffer::show(&args[2..])?,
+        "set-buffer" => buffer::set(&args[2..])?,
+        "delete-buffer" => buffer::delete(&args[2..])?,
+        "paste-buffer" => buffer::paste(&args[2..])?,
+        "last-pane" => arrange::last_pane()?,
+        "swap-pane" => arrange::swap_pane(&args[2..])?,
+        "join-pane" => arrange::join_pane(&args[2..])?,
+        "break-pane" => arrange::break_pane(&args[2..])?,
+        "last-tab" => arrange::last_tab()?,
+        "move-tab" => arrange::move_tab(&args[2..])?,
+        "select-layout" => arrange::select_layout(&args[2..])?,
+        "synchronize-panes" => arrange::synchronize_panes(&args[2..])?,
         "detach" => detach_alias(&args[2..])?,
         "tab" => tab::run_tab_command(&args[2..])?,
         "terminal" => run_terminal_command(&args[2..])?,
@@ -91,10 +150,6 @@ fn kill_session_alias(args: &[String]) -> std::io::Result<i32> {
                 json = true;
                 index += 1;
             }
-            "help" | "--help" | "-h" => {
-                eprintln!("usage: gmux kill-session [-t name] [--json]");
-                return Ok(0);
-            }
             other => {
                 eprintln!("unknown option: {other}");
                 return Ok(2);
@@ -110,16 +165,6 @@ fn kill_session_alias(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn new_tab_alias(args: &[String]) -> std::io::Result<i32> {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("help" | "--help" | "-h")
-    ) {
-        eprintln!(
-            "usage: gmux new-tab [-n name] [-c cwd] [--label TEXT] [--focus|--no-focus] [command ...]"
-        );
-        return Ok(0);
-    }
-
     let mut tab_args = vec!["create".to_string(), "--focus".to_string()];
     let mut index = 0;
     while index < args.len() {
@@ -201,15 +246,8 @@ fn new_tab_alias(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn list_tabs_alias(args: &[String]) -> std::io::Result<i32> {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("help" | "--help" | "-h")
-    ) {
-        eprintln!("usage: gmux list-tabs");
-        return Ok(0);
-    }
     if !args.is_empty() {
-        eprintln!("usage: gmux list-tabs");
+        print_usage("list-tabs");
         return Ok(2);
     }
     tab::run_tab_command(&["list".to_string()])
@@ -225,18 +263,11 @@ fn select_tab_alias(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn rename_tab_alias(args: &[String]) -> std::io::Result<i32> {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("help" | "--help" | "-h")
-    ) {
-        eprintln!("usage: gmux rename-tab -t tab <name>");
-        return Ok(0);
-    }
     let mut target = None;
     let mut label_start = 0;
     if matches!(args.first().map(String::as_str), Some("-t" | "--target")) {
         let Some(value) = args.get(1) else {
-            eprintln!("usage: gmux rename-tab -t tab <name>");
+            print_usage("rename-tab");
             return Ok(2);
         };
         target = Some(normalize_session_tab_target(value));
@@ -254,11 +285,11 @@ fn rename_tab_alias(args: &[String]) -> std::io::Result<i32> {
         label_start = 1;
         normalize_session_tab_target(value)
     } else {
-        eprintln!("usage: gmux rename-tab -t tab <name>");
+        print_usage("rename-tab");
         return Ok(2);
     };
     if args.len() <= label_start {
-        eprintln!("usage: gmux rename-tab -t tab <name>");
+        print_usage("rename-tab");
         return Ok(2);
     }
     let mut tab_args = vec!["rename".to_string(), tab_id];
@@ -307,14 +338,6 @@ fn focused_tab_id() -> std::io::Result<Result<String, i32>> {
 }
 
 fn parse_tab_target_alias(args: &[String], usage: &str) -> Result<Option<String>, i32> {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("help" | "--help" | "-h")
-    ) {
-        eprintln!("{usage}");
-        return Ok(None);
-    }
-
     let target = match args {
         [value] if value.starts_with("--target=") => value
             .split_once('=')
@@ -345,16 +368,6 @@ fn normalize_session_tab_target(value: &str) -> String {
 }
 
 fn capture_pane_alias(args: &[String]) -> std::io::Result<i32> {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("help" | "--help" | "-h")
-    ) {
-        eprintln!(
-            "usage: gmux capture-pane [-t pane] [-S lines] [-e|--ansi] [--raw] [--source visible|recent|recent-unwrapped] [--format text|ansi]"
-        );
-        return Ok(0);
-    }
-
     let mut target = None;
     let mut pane_args = Vec::new();
     let mut index = 0;
@@ -418,14 +431,6 @@ fn capture_pane_alias(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn select_pane_alias(args: &[String]) -> std::io::Result<i32> {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("help" | "--help" | "-h")
-    ) {
-        eprintln!("usage: gmux select-pane [-L|-R|-U|-D|-t pane]");
-        return Ok(0);
-    }
-
     let mut target = None;
     let mut direction = None;
     let mut index = 0;
@@ -473,14 +478,14 @@ fn select_pane_alias(args: &[String]) -> std::io::Result<i32> {
                 index += 1;
             }
             _ => {
-                eprintln!("usage: gmux select-pane [-L|-R|-U|-D|-t pane]");
+                print_usage("select-pane");
                 return Ok(2);
             }
         }
     }
 
     if target.is_some() && direction.is_some() {
-        eprintln!("usage: gmux select-pane [-L|-R|-U|-D|-t pane]");
+        print_usage("select-pane");
         return Ok(2);
     }
 
@@ -500,7 +505,7 @@ fn select_pane_alias(args: &[String]) -> std::io::Result<i32> {
             direction: Some(direction),
         })
     } else {
-        eprintln!("usage: gmux select-pane [-L|-R|-U|-D|-t pane]");
+        print_usage("select-pane");
         return Ok(2);
     };
 
@@ -511,12 +516,12 @@ fn select_pane_alias(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn resize_pane_alias(args: &[String]) -> std::io::Result<i32> {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("help" | "--help" | "-h")
-    ) {
-        eprintln!("usage: gmux resize-pane [-L|-R|-U|-D [N]] [--amount N]");
-        return Ok(0);
+    let parsed = args::Args::parse(spec::RESIZE_PANE_OPTIONS, args);
+    if parsed.flag("--zoom") {
+        return arrange::zoom(parsed.value("--target"), None);
+    }
+    if parsed.flag("--target") {
+        return Err(usage_error("-t only works with -Z"));
     }
 
     let mut direction = None;
@@ -568,7 +573,7 @@ fn resize_pane_alias(args: &[String]) -> std::io::Result<i32> {
     }
 
     let Some(direction) = direction else {
-        eprintln!("usage: gmux resize-pane [-L|-R|-U|-D [N]] [--amount N]");
+        print_usage("resize-pane");
         return Ok(2);
     };
 
@@ -613,14 +618,6 @@ fn parse_pane_target_and_payload(
     args: &[String],
     usage: &str,
 ) -> std::io::Result<PaneAliasParseResult> {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("help" | "--help" | "-h")
-    ) {
-        eprintln!("{usage}");
-        return Ok(Ok(None));
-    }
-
     let mut target = None;
     let mut payload = Vec::new();
     let mut index = 0;
@@ -700,11 +697,6 @@ fn pane_target_or_focused(target: Option<String>) -> std::io::Result<Result<Stri
 }
 
 fn split_pane_alias(args: &[String]) -> std::io::Result<i32> {
-    if matches!(args.first().map(String::as_str), Some("help" | "--help")) {
-        eprintln!("usage: gmux split-pane [-t pane] [-h|-v|--direction right|down] [-c|--cwd PATH] [--focus|--no-focus] [command ...]");
-        return Ok(0);
-    }
-
     let mut target = None;
     let mut direction = None;
     let mut cwd = None;
@@ -813,13 +805,6 @@ fn looks_like_pane_target(value: &str) -> bool {
 }
 
 fn kill_pane_alias(args: &[String]) -> std::io::Result<i32> {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("help" | "--help" | "-h")
-    ) {
-        eprintln!("usage: gmux kill-pane [-t pane]");
-        return Ok(0);
-    }
     let target = match parse_optional_target(args, "usage: gmux kill-pane [-t pane]") {
         Ok(target) => target,
         Err(code) => return Ok(code),
@@ -853,13 +838,8 @@ fn parse_optional_target(args: &[String], usage: &str) -> Result<Option<String>,
 }
 
 fn detach_alias(args: &[String]) -> std::io::Result<i32> {
-    if !args.is_empty()
-        && !matches!(
-            args.first().map(String::as_str),
-            Some("help" | "--help" | "-h")
-        )
-    {
-        eprintln!("usage: gmux detach");
+    if !args.is_empty() {
+        print_usage("detach");
         return Ok(2);
     }
     eprintln!("Use the detach keybinding inside gmux: prefix+d.");
@@ -868,30 +848,18 @@ fn detach_alias(args: &[String]) -> std::io::Result<i32> {
 
 fn run_config_command(args: &[String]) -> std::io::Result<i32> {
     let Some(subcommand) = args.first().map(|arg| arg.as_str()) else {
-        print_config_help();
-        return Ok(2);
+        return Ok(print_group_help("config"));
     };
 
     match subcommand {
         "reset-keys" => config_reset_keys(&args[1..]),
-        "help" | "--help" | "-h" => {
-            print_config_help();
-            Ok(0)
-        }
-        _ => {
-            print_config_help();
-            Ok(2)
-        }
+        _ => Ok(print_group_help("config")),
     }
 }
 
 fn config_reset_keys(args: &[String]) -> std::io::Result<i32> {
-    if is_help_request(args) {
-        eprintln!("usage: gmux config reset-keys");
-        return Ok(0);
-    }
     if !args.is_empty() {
-        eprintln!("usage: gmux config reset-keys");
+        print_usage("config reset-keys");
         return Ok(2);
     }
 
@@ -972,86 +940,47 @@ fn key_config_backup_path(path: &std::path::Path) -> std::path::PathBuf {
 
 fn run_terminal_command(args: &[String]) -> std::io::Result<i32> {
     let Some(subcommand) = args.first().map(|arg| arg.as_str()) else {
-        print_terminal_help();
-        return Ok(2);
+        return Ok(print_group_help("terminal"));
     };
 
     match subcommand {
         "attach" => terminal_attach(&args[1..]),
-        "help" | "--help" | "-h" => {
-            print_terminal_help();
-            Ok(0)
-        }
-        _ => {
-            print_terminal_help();
-            Ok(2)
-        }
+        _ => Ok(print_group_help("terminal")),
     }
 }
 
 fn run_wait_command(args: &[String]) -> std::io::Result<i32> {
     let Some(subcommand) = args.first().map(|arg| arg.as_str()) else {
-        print_wait_help();
-        return Ok(2);
+        return Ok(print_group_help("wait"));
     };
 
     match subcommand {
         "output" => wait_output(&args[1..]),
-        "help" | "--help" | "-h" => {
-            print_wait_help();
-            Ok(0)
-        }
-        _ => {
-            print_wait_help();
-            Ok(2)
-        }
+        _ => Ok(print_group_help("wait")),
     }
 }
 
 fn run_session_command(args: &[String]) -> std::io::Result<i32> {
     let Some(subcommand) = args.first().map(|arg| arg.as_str()) else {
-        print_session_help();
-        return Ok(2);
+        return Ok(print_group_help("session"));
     };
 
     match subcommand {
         "list" => session_list(&args[1..], "usage: gmux session list [--json]"),
-        "attach" => session_attach_help(&args[1..]),
+        "attach" => session_attach_help(),
         "stop" => session_stop(&args[1..]),
         "rename" => session_rename(&args[1..]),
         "delete" => session_delete(&args[1..]),
-        "help" | "--help" | "-h" => {
-            print_session_help();
-            Ok(0)
-        }
-        _ => {
-            print_session_help();
-            Ok(2)
-        }
+        _ => Ok(print_group_help("session")),
     }
 }
 
-fn session_attach_help(args: &[String]) -> std::io::Result<i32> {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("help" | "--help" | "-h")
-    ) {
-        eprintln!("usage: gmux session attach <name>");
-        return Ok(0);
-    }
-    eprintln!("usage: gmux session attach <name>");
+fn session_attach_help() -> std::io::Result<i32> {
+    print_usage("session attach");
     Ok(2)
 }
 
 fn session_list(args: &[String], usage: &str) -> std::io::Result<i32> {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("help" | "--help" | "-h")
-    ) {
-        eprintln!("{usage}");
-        return Ok(0);
-    }
-
     let json = match parse_session_json_only(args, usage) {
         Ok(json) => json,
         Err(code) => return Ok(code),
@@ -1069,10 +998,6 @@ fn session_list(args: &[String], usage: &str) -> std::io::Result<i32> {
 }
 
 fn session_stop(args: &[String]) -> std::io::Result<i32> {
-    if is_help_request(args) {
-        eprintln!("usage: gmux session stop <name> [--json]");
-        return Ok(0);
-    }
     let (name, json) =
         match parse_session_name_and_json(args, "usage: gmux session stop <name> [--json]") {
             Ok(parsed) => parsed,
@@ -1132,10 +1057,6 @@ fn session_rename(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn session_delete(args: &[String]) -> std::io::Result<i32> {
-    if is_help_request(args) {
-        eprintln!("usage: gmux session delete <name> [--json]");
-        return Ok(0);
-    }
     let (name, json) =
         match parse_session_name_and_json(args, "usage: gmux session delete <name> [--json]") {
             Ok(parsed) => parsed,
@@ -1162,10 +1083,6 @@ fn session_delete(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn terminal_attach(args: &[String]) -> std::io::Result<i32> {
-    if is_help_request(args) {
-        eprintln!("usage: gmux terminal attach <terminal_id> [--takeover]");
-        return Ok(0);
-    }
     let (terminal_id, takeover) = match parse_attach_target(
         args,
         "usage: gmux terminal attach <terminal_id> [--takeover]",
@@ -1186,10 +1103,6 @@ pub(super) fn parse_attach_target(args: &[String], usage: &str) -> Result<(Strin
     for arg in &args[1..] {
         match arg.as_str() {
             "--takeover" => takeover = true,
-            "help" | "--help" | "-h" => {
-                eprintln!("{usage}");
-                return Err(0);
-            }
             other => {
                 eprintln!("unknown option: {other}");
                 return Err(2);
@@ -1200,12 +1113,8 @@ pub(super) fn parse_attach_target(args: &[String], usage: &str) -> Result<(Strin
 }
 
 fn wait_output(args: &[String]) -> std::io::Result<i32> {
-    if is_help_request(args) {
-        eprintln!("usage: gmux wait output <pane_id> --match <text> [--source visible|recent|recent-unwrapped] [--lines N] [--timeout MS] [--regex] [--raw]");
-        return Ok(0);
-    }
     let Some(raw_pane_id) = args.first() else {
-        eprintln!("usage: gmux wait output <pane_id> --match <text> [--source visible|recent|recent-unwrapped] [--lines N] [--timeout MS] [--regex] [--raw]");
+        print_usage("wait output");
         return Ok(2);
     };
 
@@ -1299,6 +1208,18 @@ fn wait_output(args: &[String]) -> std::io::Result<i32> {
     Ok(0)
 }
 
+/// Print text as it is. A closed pipe, as in `| head`, is not an error.
+fn print_text(text: &str) -> std::io::Result<i32> {
+    let mut stdout = std::io::stdout().lock();
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Err(err) if err.kind() != std::io::ErrorKind::BrokenPipe => Err(err),
+        _ => Ok(0),
+    }
+}
+
 pub(super) fn print_response(response: &serde_json::Value) -> std::io::Result<i32> {
     if response.get("error").is_some() {
         eprintln!("{}", serde_json::to_string(response).unwrap());
@@ -1362,9 +1283,7 @@ pub(super) fn parse_split_direction(value: &str) -> std::io::Result<SplitDirecti
     match value {
         "right" => Ok(SplitDirection::Right),
         "down" => Ok(SplitDirection::Down),
-        _ => Err(std::io::Error::other(format!(
-            "invalid split direction: {value}"
-        ))),
+        _ => Err(usage_error(format!("invalid split direction: {value}"))),
     }
 }
 
@@ -1374,9 +1293,7 @@ pub(super) fn parse_pane_direction(value: &str) -> std::io::Result<PaneDirection
         "right" => Ok(PaneDirection::Right),
         "up" => Ok(PaneDirection::Up),
         "down" => Ok(PaneDirection::Down),
-        _ => Err(std::io::Error::other(format!(
-            "invalid pane direction: {value}"
-        ))),
+        _ => Err(usage_error(format!("invalid pane direction: {value}"))),
     }
 }
 
@@ -1385,9 +1302,7 @@ pub(super) fn parse_read_source(value: &str) -> std::io::Result<ReadSource> {
         "visible" => Ok(ReadSource::Visible),
         "recent" => Ok(ReadSource::Recent),
         "recent-unwrapped" | "recent_unwrapped" => Ok(ReadSource::RecentUnwrapped),
-        _ => Err(std::io::Error::other(format!(
-            "invalid read source: {value}"
-        ))),
+        _ => Err(usage_error(format!("invalid read source: {value}"))),
     }
 }
 
@@ -1395,28 +1310,26 @@ pub(super) fn parse_read_format(value: &str) -> std::io::Result<ReadFormat> {
     match value {
         "text" => Ok(ReadFormat::Text),
         "ansi" => Ok(ReadFormat::Ansi),
-        _ => Err(std::io::Error::other(format!(
-            "invalid read format: {value}"
-        ))),
+        _ => Err(usage_error(format!("invalid read format: {value}"))),
     }
 }
 
 pub(super) fn parse_u32_flag(flag: &str, value: &str) -> std::io::Result<u32> {
     value
         .parse::<u32>()
-        .map_err(|_| std::io::Error::other(format!("invalid value for {flag}: {value}")))
+        .map_err(|_| usage_error(format!("invalid value for {flag}: {value}")))
 }
 
 pub(super) fn parse_u16_flag(flag: &str, value: &str) -> std::io::Result<u16> {
     value
         .parse::<u16>()
-        .map_err(|_| std::io::Error::other(format!("invalid value for {flag}: {value}")))
+        .map_err(|_| usage_error(format!("invalid value for {flag}: {value}")))
 }
 
 pub(super) fn parse_u64_flag(flag: &str, value: &str) -> std::io::Result<u64> {
     value
         .parse::<u64>()
-        .map_err(|_| std::io::Error::other(format!("invalid value for {flag}: {value}")))
+        .map_err(|_| usage_error(format!("invalid value for {flag}: {value}")))
 }
 
 fn parse_session_json_only(args: &[String], usage: &str) -> Result<bool, i32> {
@@ -1453,14 +1366,6 @@ fn parse_session_name_and_json(args: &[String], usage: &str) -> Result<(String, 
 
 fn parse_session_rename_args(args: &[String]) -> Result<(String, String, bool), i32> {
     let usage = "usage: gmux session rename <old> <new> [--json]";
-    if matches!(
-        args.first().map(String::as_str),
-        Some("help" | "--help" | "-h")
-    ) {
-        eprintln!("{usage}");
-        return Err(0);
-    }
-
     let mut old_name = None;
     let mut new_name = None;
     let mut json = false;
@@ -1512,37 +1417,6 @@ fn print_session_error(code: &str, message: &str) {
         }))
         .unwrap()
     );
-}
-
-fn print_config_help() {
-    eprintln!("gmux config commands:");
-    eprintln!("  gmux config reset-keys  back up config.toml and remove custom keybindings");
-}
-
-fn print_terminal_help() {
-    eprintln!("gmux terminal commands:");
-    eprintln!("  gmux terminal attach <terminal_id> [--takeover]");
-    eprintln!("  detach from direct attach with ctrl+b d; send literal ctrl+b with ctrl+b ctrl+b");
-}
-
-fn print_wait_help() {
-    eprintln!("gmux wait commands:");
-    eprintln!("  gmux wait output <pane_id> --match <text> [--source visible|recent|recent-unwrapped] [--lines N] [--timeout MS] [--regex] [--raw]");
-}
-
-fn print_session_help() {
-    eprintln!("gmux session commands:");
-    eprintln!("  gmux ls [--json]");
-    eprintln!("  gmux new [-s name]");
-    eprintln!("  gmux attach [-t name]");
-    eprintln!("  gmux kill-session [-t name] [--json]");
-    eprintln!("  gmux session list [--json]");
-    eprintln!("  gmux session attach <name>");
-    eprintln!("  gmux session stop <name> [--json]");
-    eprintln!("  gmux session rename <old> <new> [--json]");
-    eprintln!("  gmux session delete <name> [--json]");
-    eprintln!("  rename and delete only support stopped sessions");
-    eprintln!("  use 'default' as <name> to target the default session");
 }
 
 fn _print_json<T: Serialize>(value: &T) {

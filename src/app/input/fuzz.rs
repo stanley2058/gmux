@@ -37,6 +37,7 @@ const SETTINGS_PAGES: &[SettingsPage] = &[
     SettingsPage::NewTerminalCwd,
     SettingsPage::Interface,
     SettingsPage::PanePanelScope,
+    SettingsPage::WindowSize,
     SettingsPage::Mouse,
     SettingsPage::RightClickPassthroughModifier,
     SettingsPage::Remote,
@@ -376,6 +377,7 @@ fn every_overlay_renders_at_every_tiny_size() {
         Mode::GlobalMenu,
         Mode::KeybindHelp,
         Mode::Navigator,
+        Mode::PasteBuffers,
         Mode::UpdateConfirm,
         Mode::UpdateMessage,
     ];

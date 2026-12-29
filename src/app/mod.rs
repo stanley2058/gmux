@@ -7,10 +7,13 @@
 pub(crate) mod actions;
 mod api;
 mod api_helpers;
+mod arrange;
 mod config_io;
+pub(crate) mod copy_search;
 mod creation;
 mod ids;
 mod input;
+mod paste_buffers;
 mod runtime;
 mod session;
 pub(crate) mod settings_catalog;
@@ -54,6 +57,7 @@ use crate::events::AppEvent;
 use crate::host_state::HostState;
 use crate::render_signal::RenderSignal;
 
+pub(crate) use self::paste_buffers::MAX_BUFFER_BYTES as MAX_PASTE_BUFFER_BYTES;
 pub use state::{AppState, Mode, ToastKind, ViewState};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -509,6 +513,7 @@ impl App {
             request_start_self_update: false,
             request_client_config_reload: false,
             request_clipboard_write: None,
+            request_copy_search_scan: None,
             request_new_session_cwd: None,
             request_switch_session_name: None,
             request_navigator_session_candidates: None,
@@ -567,6 +572,10 @@ impl App {
             right_click_passthrough_modifiers: config.ui.right_click_passthrough_modifiers(),
             right_click_passthrough: None,
             redraw_on_focus_gained: config.ui.redraw_on_focus_gained,
+            copy_search_smart_case: config.ui.copy_search_smart_case,
+            window_size: config.ui.window_size,
+            paste_buffers: Default::default(),
+            paste_buffer_picker: Default::default(),
             mouse_scroll_lines: config.ui.mouse_scroll_lines(),
             confirm_close: config.ui.confirm_close,
             prompt_new_tab_name: config.ui.prompt_new_tab_name,
@@ -1200,6 +1209,8 @@ impl App {
                     self.state.request_client_config_reload = true;
                 }
                 self.state.redraw_on_focus_gained = config.ui.redraw_on_focus_gained;
+                self.state.copy_search_smart_case = config.ui.copy_search_smart_case;
+                self.state.window_size = config.ui.window_size;
                 self.state.mouse_scroll_lines = config.ui.mouse_scroll_lines();
                 self.state.right_click_passthrough_modifiers =
                     config.ui.right_click_passthrough_modifiers();
@@ -1411,26 +1422,14 @@ impl App {
                     if self.handle_copy_mode_paste(&text) {
                         result.visual_change = true;
                     } else if self.state.mode == Mode::Terminal {
-                        if let Some(runtime) = self
-                            .state
-                            .focused_runtime_in_session(&self.terminal_runtimes)
-                        {
-                            let sent = runtime.try_send_bytes(runtime.paste_payload(text));
-                            match sent {
-                                Ok(()) => {
-                                    if let Some(terminal_id) = self.focused_terminal_id_string() {
-                                        self.arm_input_render_bypass_for_terminal(&terminal_id);
-                                        result.record_forwarded_terminal(terminal_id);
-                                    } else {
-                                        result.forwarded_to_pty = true;
-                                    }
-                                }
-                                Err(mpsc::error::TrySendError::Full(_)) => {
-                                    self.show_refused_input_feedback();
-                                    result.visual_change = true;
-                                }
-                                Err(mpsc::error::TrySendError::Closed(_)) => {}
+                        if self.paste_into_focused_pane(&text) {
+                            if let Some(terminal_id) = self.focused_terminal_id_string() {
+                                result.record_forwarded_terminal(terminal_id);
+                            } else {
+                                result.forwarded_to_pty = true;
                             }
+                        } else {
+                            result.visual_change = true;
                         }
                     }
                 }
@@ -1540,6 +1539,9 @@ impl App {
             }
             Mode::Settings => {
                 self.handle_settings_key(key_event);
+            }
+            Mode::PasteBuffers => {
+                self.handle_paste_buffer_key(key_event);
             }
             Mode::Navigator => {
                 input::handle_navigator_key(&mut self.state, &self.terminal_runtimes, key_event);
