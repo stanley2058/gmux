@@ -44,6 +44,7 @@ mod render_prof;
 mod selection;
 mod server;
 mod session;
+mod sync;
 mod terminal;
 mod terminal_notify;
 mod terminal_theme;

@@ -1904,7 +1904,7 @@ impl HeadlessServer {
                     "client connected"
                 );
                 let last_activity = self.allocate_activity_stamp();
-                let connection = ClientConnection::new_with_mode(
+                let connection = match ClientConnection::new_with_mode(
                     ClientConnectionMode::App,
                     keybindings,
                     (cols, rows),
@@ -1918,7 +1918,13 @@ impl HeadlessServer {
                     render_encoding,
                     direct_attach_requested,
                     Some(writer),
-                );
+                ) {
+                    Ok(connection) => connection,
+                    Err(err) => {
+                        warn!(client_id, err = %err, "rejected client: failed to start render thread");
+                        return false;
+                    }
+                };
                 self.clients.insert(client_id, connection);
                 let became_foreground =
                     !direct_attach_requested && self.foreground_client_id.is_none();
@@ -5951,7 +5957,8 @@ next_tab = ""
                 RenderEncoding::SemanticFrame,
                 false,
                 None,
-            ),
+            )
+            .expect("test client"),
         );
 
         server
@@ -6025,7 +6032,8 @@ next_tab = ""
                 RenderEncoding::SemanticFrame,
                 false,
                 None,
-            ),
+            )
+            .expect("test client"),
         );
 
         for _ in 0..(PRIORITY_INPUT_DRAIN_LIMIT + 10) {
@@ -6092,7 +6100,8 @@ next_tab = ""
                 RenderEncoding::SemanticFrame,
                 false,
                 None,
-            ),
+            )
+            .expect("test client"),
         );
 
         server
@@ -6195,7 +6204,8 @@ next_tab = ""
                 RenderEncoding::TerminalAnsi,
                 false,
                 None,
-            ),
+            )
+            .expect("test client"),
         );
 
         server

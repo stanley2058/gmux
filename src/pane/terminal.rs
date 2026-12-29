@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -12,6 +12,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::layout::PaneId;
 use crate::protocol::{self, CellData};
+use crate::sync::RecoveringMutex;
 
 use super::{
     input::{
@@ -105,9 +106,11 @@ pub(crate) struct ProcessBytesResult {
 }
 
 pub(crate) struct GhosttyPaneTerminal {
-    pub core: Mutex<GhosttyPaneCore>,
-    key_encoder: Mutex<crate::ghostty::KeyEncoder>,
-    pending_pty_responses: Arc<Mutex<Vec<Bytes>>>,
+    // A panic cannot interrupt a libghostty call, so the terminal is consistent
+    // whenever this lock is released.
+    pub core: RecoveringMutex<GhosttyPaneCore>,
+    key_encoder: RecoveringMutex<crate::ghostty::KeyEncoder>,
+    pending_pty_responses: Arc<RecoveringMutex<Vec<Bytes>>>,
 }
 
 pub(crate) struct GhosttyPaneCore {
@@ -333,7 +336,7 @@ impl GhosttyPaneTerminal {
         mut terminal: crate::ghostty::Terminal,
         _response_writer: mpsc::Sender<Bytes>,
     ) -> std::io::Result<Self> {
-        let pending_pty_responses = Arc::new(Mutex::new(Vec::new()));
+        let pending_pty_responses = Arc::new(RecoveringMutex::new(Vec::new()));
         let callback_responses = pending_pty_responses.clone();
         terminal
             .set_write_pty_callback(move |bytes| {
@@ -355,7 +358,7 @@ impl GhosttyPaneTerminal {
             crate::ghostty::KeyEncoder::new().map_err(|e| std::io::Error::other(e.to_string()))?;
         key_encoder.set_from_terminal(&terminal);
         Ok(Self {
-            core: Mutex::new(GhosttyPaneCore {
+            core: RecoveringMutex::new(GhosttyPaneCore {
                 terminal,
                 render_state,
                 kitty_keyboard: KittyKeyboardTracker::default(),
@@ -370,7 +373,7 @@ impl GhosttyPaneTerminal {
                 osc52_forwarder: Osc52Forwarder::default(),
                 xtgettcap_query_tracker: XtgettcapQueryTracker::default(),
             }),
-            key_encoder: Mutex::new(key_encoder),
+            key_encoder: RecoveringMutex::new(key_encoder),
             pending_pty_responses,
         })
     }
