@@ -151,6 +151,8 @@ impl ServerFrameDebugContext {
 // Constants
 // ---------------------------------------------------------------------------
 
+/// Longer than a pane may take to write out its queued input.
+const HANDOFF_PAUSE_TIMEOUT: Duration = Duration::from_secs(4);
 /// Default shared runtime size (columns, rows) when no clients are attached.
 const MIN_COLS: u16 = 80;
 const MIN_ROWS: u16 = 24;
@@ -918,7 +920,7 @@ impl HeadlessServer {
         let mut paused_terminal_ids = Vec::new();
         for terminal_id in pane_by_terminal.keys() {
             if let Some(runtime) = self.app.terminal_runtimes.get(terminal_id) {
-                if let Err(err) = runtime.pause_handoff_reader(Duration::from_secs(2)) {
+                if let Err(err) = runtime.pause_handoff_reader(HANDOFF_PAUSE_TIMEOUT) {
                     self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
                     return Err(err);
                 }

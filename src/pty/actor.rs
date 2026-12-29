@@ -507,6 +507,9 @@ impl PtyIoActorRunner {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                if self.drop_unread_replies() {
+                    break;
+                }
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "timed out draining PTY writes before handoff",
@@ -517,6 +520,26 @@ impl PtyIoActorRunner {
         }
         self.state = ActorState::Quiesced;
         Ok(())
+    }
+
+    /// A program that never reads its input must not block an upgrade of all
+    /// panes, but only replies it did not wait for may be lost. Returns whether
+    /// nothing else is left.
+    fn drop_unread_replies(&mut self) -> bool {
+        let only_replies = self.user_writes.is_empty()
+            && self
+                .pending_writes
+                .iter()
+                .all(|write| write.source == PendingWriteSource::TerminalResponse);
+        if only_replies {
+            debug!(
+                pane = self.pane_id,
+                bytes = self.pending_response_bytes,
+                "dropped terminal replies nobody reads before a handoff"
+            );
+            self.clear_pending_writes();
+        }
+        only_replies
     }
 
     fn apply_pending_controls(&mut self) {
@@ -1320,6 +1343,55 @@ mod tests {
             .begin_handoff(Duration::from_secs(10))
             .expect("handoff drains the input");
         drop(program.join().expect("program"));
+        handle.shutdown();
+    }
+
+    /// A PTY with a program that never reads, and more replies than it can hold.
+    fn actor_with_unread_replies() -> (PtyIoActorHandle, std::fs::File) {
+        let (master_fd, mut slave) = raw_pty();
+        let (read_tx, read_rx) = std_mpsc::channel();
+        let handle = PtyIoActor::spawn(PtyIoActorConfig {
+            pane_id: 1,
+            master_fd,
+            initially_quiesced: false,
+            debug_timings: test_debug_timings(),
+            on_read: Box::new(move |_| {
+                let _ = read_tx.send(());
+                PtyReadResult {
+                    terminal_responses: vec![Bytes::from(vec![b'r'; 512 * 1024])],
+                }
+            }),
+            on_reader_exit: None,
+        })
+        .expect("actor spawn");
+        slave.write_all(b"query").expect("query");
+        read_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("query is read");
+        (handle, slave)
+    }
+
+    #[test]
+    fn replies_nobody_reads_do_not_block_a_handoff() {
+        let (handle, _slave) = actor_with_unread_replies();
+
+        handle
+            .begin_handoff(Duration::from_secs(10))
+            .expect("replies are dropped");
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_handoff_does_not_drop_unread_user_input() {
+        let (handle, _slave) = actor_with_unread_replies();
+        handle
+            .try_write_user_input(Bytes::from_static(b"typed"))
+            .expect("input accepted");
+
+        let err = handle.begin_handoff(Duration::from_secs(10)).unwrap_err();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         handle.shutdown();
     }
 
