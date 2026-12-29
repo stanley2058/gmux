@@ -12,6 +12,7 @@
 //! - Forwards OSC 52 clipboard writes from server to its own stdout
 //! - Displays toast notifications forwarded from server
 
+mod color_depth;
 mod debug_overlay;
 mod input;
 mod output;
@@ -866,6 +867,7 @@ async fn run_client_loop(
         output: output.clone(),
         writer: io::stdout(),
         kitty_graphics_enabled,
+        color_depth: color_depth::ColorDepth::detect(),
         debug_overlay: debug_overlay.clone(),
     };
     std::thread::spawn(move || terminal.run());
