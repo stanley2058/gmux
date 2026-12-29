@@ -23,7 +23,7 @@
 
 ### Fixed
 
-- `gmux server live-handoff` keeps scrollback, pane ids and open popups. The scrollback of all panes together is limited to 256 MiB, shared between them. A server of version 0.1.5 passes on only the last 8 KB of scrollback of each pane, and fails to hand off popups or more than 64 panes.
+- `gmux server live-handoff` keeps scrollback, pane ids and open popups. The scrollback of all panes together is limited to 256 MiB, shared between them. A server of version 0.1.5 passes on only the last 8 KB of scrollback of each pane, can change pane ids, and fails to hand off popups or more than 64 panes.
 - `gmux --remote <host> --session <name>` checks, stops and upgrades the server of that session instead of the default one.
 - A program that never reads terminal replies no longer grows the server's memory.
 

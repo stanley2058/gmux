@@ -233,7 +233,7 @@ gmux --default-config
 
 gmux supports theme, terminal, remote, mouse, toast, and keybinding settings. Logs are written under `~/.config/gmux/`; in persistent session mode, `gmux-client.log` and `gmux-server.log` are usually the useful files.
 
-When clients of different sizes share a session, `window_size` under `[ui]` picks the size: `latest` follows the client used last and is the default, `largest` and `smallest` use the largest or smallest width and height of all clients. With `largest`, a smaller client shows the top left part.
+When clients of different sizes share a session, `window_size` under `[ui]` picks the size: `latest` follows the client used last and is the default, `largest` and `smallest` use the largest or smallest width and height of all clients. Read-only clients and clients of `gmux terminal attach` do not count. With `largest`, a smaller client shows the top left part.
 
 Custom keybindings can run shell commands. For example, bind `prefix+alt+g` to open `lazygit` in a popup over the active pane:
 
@@ -245,7 +245,7 @@ description = "Open lazygit in a popup"
 command = "${GMUX_BIN_PATH:-gmux} pane popup $GMUX_ACTIVE_PANE_ID --width 80% --height 80% -- lazygit"
 ```
 
-On Linux, gmux asks the systemd user manager to run the server and each pane in their own scope. A program that runs out of memory in one pane then does not take the others down. Where that is not possible, for example over SSH for a user who does not linger, everything stays in the scope the server was started in. Set `systemd_scopes = false` under `[advanced]` to turn this off from the next server start.
+On Linux, gmux asks the systemd user manager to run the server and each pane in their own scope, so that a program that runs out of memory in one pane is less likely to take the others down. A process that cannot be moved stays in the scope it was started in, for example over SSH for a user who does not linger. Set `systemd_scopes = false` under `[advanced]` to turn this off from the next server start.
 
 Panes describe gmux, not the terminal it runs in: `TERM_PROGRAM` is `gmux`, and variables that identify the outer terminal are removed.
 
@@ -266,15 +266,16 @@ Attached clients restart with the command they were started with, and reattach. 
 `gmux --remote workbox --handoff` does the same for the server on a remote host before it attaches. If the handoff fails there, gmux asks whether to stop the remote server instead, which ends its panes. When the two versions cannot talk to each other, Enter means yes.
 
 - Panes keep their processes, ids, and scrollback, and popups stay open.
-- The scrollback of all panes together may take 256 MiB. Each pane gets an equal share, plus what the panes before it did not use. A pane over its share loses its oldest lines, and a full-screen program over its share is blank until it redraws. `gmux-server.log` names the affected panes. If the scrollback cannot be written to a temporary file, each pane keeps only its last 8 KB.
+- The scrollback of all panes together may take 256 MiB, which is shared between them. A pane over its share loses its oldest lines, and a full-screen program over its share is blank until it redraws. `gmux-server.log` names the affected panes.
+- If the scrollback cannot be written to a temporary file, each pane keeps at most its last 8 KB, and a pane that shows a full-screen program keeps no scrollback.
 - After a handoff, gmux cannot see the exit status of programs that were already running on macOS, or on Linux before 6.15.
-- A 0.1.5 server passes on only the last 8 KB of scrollback of each pane, and none for a pane that shows a full-screen program. Close popups before you upgrade it, and have at most 64 panes open, or the handoff fails.
+- A 0.1.5 server passes on only the last 8 KB of scrollback of each pane, and none for a pane that shows a full-screen program. Pane ids can change, so list them again after the upgrade. Close popups before you upgrade it, and have at most 64 panes open, or the handoff fails.
 
 ### Recovering a session
 
-gmux saves the layout of each session in `session.json` in its data directory: `~/.config/gmux`, or `~/.config/gmux/sessions/<name>` for a named session. The `session-backups` directory next to it holds earlier copies:
+gmux saves the layout of each session in `session.json` in its data directory: `~/.config/gmux`, or `~/.config/gmux/sessions/<name>` for a named session. If `XDG_CONFIG_HOME` is set, it takes the place of `~/.config`. The `session-backups` directory next to it holds earlier copies:
 
-- `last-good.json` is the version before the most recent save.
+- `last-good.json` is the newest layout that a later save replaced and that gmux could read.
 - `<time>-session-before-panic.json` was saved when the server recovered from an internal error.
 - Other files with `-session-` in the name could not be read or restored completely.
 - Files with `-history-` in the name hold pane contents that could not be read. They are not layouts.

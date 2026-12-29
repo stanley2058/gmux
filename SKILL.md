@@ -21,7 +21,7 @@ Use the installed `gmux` binary in `PATH`. Commands talk to the running gmux ser
 
 **Popups** are floating panes created over a target pane. Use them for transient tools such as `lazygit`, pagers, scratch shells, or quick commands.
 
-**Ids** are compact public ids for the current live session. Commands print tab ids like `t_1` and pane ids like `p_1`; the forms `1:1` and `1-1` name the same tab and pane. Re-read ids from `gmux tab list`, `gmux pane list`, or command JSON responses before targeting a pane or tab. A pane keeps its id until it closes, also after a server restart or live handoff, and a closed pane's id is never reused while the session runs. Tab ids are positions, so they shift when tabs close or move.
+**Ids** are compact public ids for the current live session. Commands print tab ids like `t_1` and pane ids like `p_1`; the forms `1:1` and `1-1` name the same tab and pane. Re-read ids from `gmux tab list`, `gmux pane list`, or command JSON responses before targeting a pane or tab. A pane keeps its id until it closes, also after a server restart or live handoff (except an upgrade from 0.1.5), and a closed pane's id is never reused while the session runs. Tab ids are positions, so they shift when tabs close or move.
 
 There are no public `workspace` commands and no public `wait agent-status` command in current gmux. Coordinate by reading panes and waiting for output.
 
@@ -229,7 +229,7 @@ gmux pane join -s p_4 -t p_1 -v -d
 gmux pane break -s p_2 -n logs -d
 ```
 
-`pane join` moves a pane next to the target, also from another tab. `pane break` moves a pane to a new tab. `-d` leaves focus where it is. The process keeps running and the pane keeps its id.
+`pane join` moves a pane next to the target, also from another tab. `pane break` moves a pane to a new tab. `-d` does not focus the moved pane. If `pane join` takes the only pane of the active tab, that tab closes and the target's tab becomes active. The process keeps running and the pane keeps its id.
 
 Send input:
 
@@ -301,7 +301,7 @@ gmux --session work server live-handoff
 gmux server live-handoff --all-sessions
 ```
 
-It moves running panes to a new server. Without `--session`, it upgrades the session you are in. Attached clients restart with the command they were started with and reattach, except those of `gmux terminal attach`.
+It moves running panes to a new server. Without `--session`, it upgrades the session you are in. Attached clients restart with the command they were started with and reattach, except those of `gmux terminal attach`. If that command still runs an older version that the new server does not accept, start the new `gmux` yourself.
 
 Back up `config.toml` and remove custom keybindings:
 
