@@ -208,13 +208,15 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
 }
 
-pub fn session_processes(child_pid: u32) -> Vec<u32> {
-    let Some(session) = read_proc_stat(child_pid).map(|stat| stat.session) else {
+/// Processes in the session led by a pane's shell. The shell may already be
+/// gone, but its PID cannot be reused while its session has members.
+pub fn session_processes(shell_pid: u32) -> Vec<u32> {
+    if shell_pid == 0 {
         return Vec::new();
-    };
+    }
     all_pids()
         .into_iter()
-        .filter(|pid| read_proc_stat(*pid).is_some_and(|stat| stat.session == session))
+        .filter(|pid| read_proc_stat(*pid).is_some_and(|stat| stat.session == shell_pid as i32))
         .collect()
 }
 
@@ -240,11 +242,10 @@ pub fn process_exists(pid: u32) -> bool {
         return false;
     }
     let result = unsafe { libc::kill(pid as i32, 0) };
-    if result == 0 {
-        true
-    } else {
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
+    let present =
+        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    // A zombie runs no code and only waits for its parent.
+    present && !read_proc_stat(pid).is_some_and(|stat| matches!(stat.state, 'Z' | 'X'))
 }
 
 pub fn write_clipboard(bytes: &[u8]) -> bool {

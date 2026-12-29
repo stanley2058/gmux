@@ -210,12 +210,7 @@ impl App {
 
         changed |= self.clear_due_selection_highlight(now);
 
-        if self
-            .session_save_deadline
-            .is_some_and(|deadline| now >= deadline)
-        {
-            self.save_session_now();
-        }
+        self.save_session_if_due(now);
 
         changed |= self.refresh_shown_foreground_name(now, true);
 
@@ -421,6 +416,7 @@ impl App {
             self.copy_feedback_deadline,
             self.next_animation_tick,
             self.session_save_deadline,
+            self.next_periodic_save(),
             self.selection_autoscroll_deadline,
             self.selection_highlight_clear_deadline,
             self.foreground_name_refresh.map(|(_, due)| due),

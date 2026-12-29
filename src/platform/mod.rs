@@ -91,6 +91,8 @@ pub(crate) fn read_limited_reader(
     }
 }
 
+mod hangup;
+pub use hangup::{hangup_received_within, survive_hangup};
 mod reap;
 pub use reap::spawn_and_reap;
 

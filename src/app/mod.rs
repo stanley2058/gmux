@@ -248,6 +248,7 @@ pub struct App {
     pub(crate) selection_autoscroll_deadline: Option<Instant>,
     pub(crate) selection_highlight_clear_deadline: Option<Instant>,
     pub(crate) session_save_deadline: Option<Instant>,
+    pub(crate) persistence: session::SessionPersistence,
     /// Pane whose foreground program name is on screen, and its next check.
     pub(crate) foreground_name_refresh: Option<(crate::layout::PaneId, Instant)>,
     pub(crate) persist_pane_history: bool,
@@ -385,10 +386,9 @@ impl App {
         let mut restored_terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
         let restored_session = if no_session {
             None
-        } else if let Some(snap) = crate::persist::load() {
-            let history = config
-                .experimental
-                .pane_history
+        } else if let Some(loaded) = crate::persist::load() {
+            let snap = loaded.snapshot;
+            let history = (config.experimental.pane_history && !loaded.from_backup)
                 .then(crate::persist::load_history)
                 .flatten();
             let (restored_session, terminals, terminal_runtimes) = crate::persist::restore(
@@ -408,6 +408,10 @@ impl App {
                 render_dirty.clone(),
             );
             restored_terminals = terminals;
+            let saved_panes: usize = snap.tabs.iter().map(|tab| tab.panes.len()).sum();
+            if !loaded.from_backup && terminal_runtimes.len() < saved_panes {
+                crate::persist::keep_partially_restored_session();
+            }
             restored_terminal_runtimes = terminal_runtimes.into();
             if let Some(restored_session) = restored_session {
                 let restored_tabs = restored_session.tabs.len();
@@ -598,6 +602,7 @@ impl App {
             next_resize_poll: Instant::now() + RESIZE_POLL_INTERVAL,
             next_animation_tick: None,
             session_save_deadline: None,
+            persistence: session::SessionPersistence::default(),
             foreground_name_refresh: None,
             selection_autoscroll_deadline: None,
             selection_highlight_clear_deadline: None,
@@ -972,10 +977,7 @@ impl App {
             }
         }
 
-        // Save session on exit (skip in --no-session mode)
-        if !self.no_session {
-            self.save_session_now();
-        }
+        self.finish_session_persistence();
 
         Ok(())
     }
@@ -1157,7 +1159,7 @@ impl App {
             self.persist_pane_history = config.experimental.pane_history;
             self.state.pane_history_persistence = config.experimental.pane_history;
             if !self.persist_pane_history {
-                crate::persist::clear_history();
+                self.clear_saved_pane_history();
             }
         }
 

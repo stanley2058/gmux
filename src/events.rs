@@ -8,7 +8,11 @@ use crate::layout::PaneId;
 #[derive(Debug)]
 pub enum AppEvent {
     /// A pane's child process exited.
-    PaneDied { pane_id: PaneId },
+    PaneDied {
+        pane_id: PaneId,
+        /// A signal ended it, so the user may not have meant to close the pane.
+        interrupted: bool,
+    },
     /// The visible pane's foreground program has a new display name.
     ForegroundProgramChanged,
     /// A pane child emitted a valid OSC 52 clipboard write. The main loop

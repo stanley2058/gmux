@@ -1668,7 +1668,7 @@ fn is_trailing_token_wrapper(ch: char) -> bool {
 impl AppState {
     pub fn handle_app_event(&mut self, event: AppEvent) {
         match event {
-            AppEvent::PaneDied { pane_id } => {
+            AppEvent::PaneDied { pane_id, .. } => {
                 self.handle_pane_died(pane_id);
             }
             // Intercepted in App::handle_internal_event before reaching this
@@ -3189,7 +3189,10 @@ mod tests {
             TerminalState::new(popup_terminal_id.clone(), std::path::PathBuf::from("/tmp")),
         );
 
-        state.handle_app_event(AppEvent::PaneDied { pane_id: root_pane });
+        state.handle_app_event(AppEvent::PaneDied {
+            pane_id: root_pane,
+            interrupted: false,
+        });
 
         assert_eq!(state.sessions[0].tabs.len(), 1);
         assert!(!state.terminals.contains_key(&root_terminal_id));

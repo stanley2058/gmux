@@ -396,7 +396,7 @@ impl HeadlessServer {
     pub async fn run(&mut self) -> io::Result<()> {
         crate::logging::startup("server");
 
-        // Register SIGINT handler for graceful shutdown.
+        // Register signal handlers for graceful shutdown.
         let should_quit = self.should_quit.clone();
         let quit_notify = self.server_event_tx.clone();
         ctrlc_handler(should_quit, quit_notify);
@@ -529,7 +529,11 @@ impl HeadlessServer {
                 crate::render_prof::event("full_render_cause.self_update");
             }
 
-            if latest_app_client(&self.clients).is_some() && self.app.ensure_default_session() {
+            if latest_app_client(&self.clients).is_some()
+                && self
+                    .app
+                    .without_ending_interrupted_hold(|app| app.ensure_default_session())
+            {
                 needs_render = true;
                 needs_full_render = true;
                 crate::render_prof::event("full_render_cause.default_session");
@@ -643,10 +647,7 @@ impl HeadlessServer {
             }
         }
 
-        // Save session on exit.
-        if !self.app.no_session {
-            self.app.save_session_now();
-        }
+        self.app.finish_session_persistence();
 
         info!("headless server exiting");
         Ok(())
@@ -887,6 +888,7 @@ impl HeadlessServer {
         }
 
         self.handoff_in_progress = true;
+        self.app.release_session_files();
         self.disconnect_all_clients_for_handoff();
         let _ = reject_pending_client_connections(&self.client_listener);
 
@@ -1106,6 +1108,7 @@ impl HeadlessServer {
             }
         }
         self.handoff_in_progress = false;
+        self.app.state.session_dirty = true;
         let _ = std::fs::remove_file(socket_path);
     }
 
@@ -1536,7 +1539,10 @@ impl HeadlessServer {
                 }
                 true
             }
-            AppEvent::PaneDied { pane_id } => {
+            AppEvent::PaneDied {
+                pane_id,
+                interrupted,
+            } => {
                 let pane_id_val = pane_id;
                 let terminal_id = self.app.state.session_tab_entries().find_map(|entry| {
                     entry
@@ -1546,8 +1552,10 @@ impl HeadlessServer {
                         .map(|pane| pane.attached_terminal_id.to_string())
                 });
 
-                self.app
-                    .handle_internal_event(AppEvent::PaneDied { pane_id });
+                self.app.handle_internal_event(AppEvent::PaneDied {
+                    pane_id,
+                    interrupted,
+                });
 
                 if self.app.find_pane(pane_id_val).is_none() {
                     if let Some(terminal_id) = terminal_id {
@@ -3418,13 +3426,7 @@ impl HeadlessServer {
 
         changed |= self.app.clear_due_selection_highlight(now);
 
-        if self
-            .app
-            .session_save_deadline
-            .is_some_and(|deadline| now >= deadline)
-        {
-            self.app.save_session_now();
-        }
+        self.app.save_session_if_due(now);
 
         changed |= self
             .app
@@ -3441,6 +3443,7 @@ impl HeadlessServer {
         }
         info!("server shutdown initiated");
         self.shutting_down = true;
+        self.app.finish_session_persistence();
 
         // Clear client-local host graphics, then send ServerShutdown to all connected clients.
         self.send_all_clients_graphics_cleanup();
@@ -3526,14 +3529,18 @@ impl Drop for HeadlessServer {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Installs a Ctrl+C handler that sets the should_quit flag and wakes up
+/// Installs a SIGINT and SIGTERM handler that sets the should_quit flag and wakes up
 /// the event loop by sending a QuitSignal on the server event channel.
 fn ctrlc_handler(should_quit: Arc<AtomicBool>, server_event_tx: mpsc::Sender<ServerEvent>) {
-    let _ = ctrlc::set_handler(move || {
+    if let Err(err) = ctrlc::set_handler(move || {
         should_quit.store(true, Ordering::Release);
         // Wake up the event loop so the quit flag is checked promptly.
         let _ = server_event_tx.try_send(ServerEvent::QuitSignal);
-    });
+    }) {
+        warn!(err = %err, "failed to handle termination signals");
+    }
+    // ctrlc also claims SIGHUP, but the server outlives its login session.
+    crate::platform::survive_hangup();
 }
 
 /// Sleep until a deadline, or return pending if none.
@@ -3564,8 +3571,12 @@ fn is_keybinding_config_diagnostic(diagnostic: &str) -> bool {
 // Entry point
 // ---------------------------------------------------------------------------
 
+/// Longer than one pane takes to go from hangup to kill.
+const PANE_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1500);
+
 /// Run the headless server. This is the entry point called from main.rs.
 pub fn run_server() -> io::Result<()> {
+    crate::platform::survive_hangup();
     init_logging();
     crate::platform::raise_server_nofile_limit();
 
@@ -3646,6 +3657,7 @@ pub fn run_server() -> io::Result<()> {
     });
 
     rt.shutdown_timeout(Duration::from_millis(100));
+    crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     crate::logging::shutdown("server");
     result
 }
@@ -3716,6 +3728,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
     });
 
     rt.shutdown_timeout(Duration::from_millis(100));
+    crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     crate::logging::shutdown("server");
     result
 }
@@ -5707,7 +5720,12 @@ next_tab = ""
         );
         assert_eq!(server.terminal_attach_owners.get(&terminal_id), Some(&7));
 
-        assert!(server.handle_internal_event_with_forwarding(AppEvent::PaneDied { pane_id }));
+        assert!(
+            server.handle_internal_event_with_forwarding(AppEvent::PaneDied {
+                pane_id,
+                interrupted: false
+            })
+        );
 
         assert!(!server.clients.contains_key(&7));
         assert!(!server.terminal_attach_owners.contains_key(&terminal_id));
@@ -5757,6 +5775,7 @@ next_tab = ""
         drop(runtime);
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+        crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     }
 
     #[test]
@@ -5831,6 +5850,7 @@ next_tab = ""
 
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+        crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     }
 
     #[test]
@@ -5899,6 +5919,7 @@ next_tab = ""
 
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+        crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     }
 
     #[test]
@@ -5964,6 +5985,7 @@ next_tab = ""
 
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+        crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     }
 
     #[test]
@@ -6007,6 +6029,7 @@ next_tab = ""
         drop(runtime);
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+        crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     }
 
     #[test]
@@ -6063,6 +6086,7 @@ next_tab = ""
         drop(server);
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+        crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     }
 
     #[test]
@@ -6105,6 +6129,7 @@ next_tab = ""
         drop(runtime);
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+        crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     }
 
     #[test]
@@ -6151,6 +6176,7 @@ next_tab = ""
         drop(runtime);
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+        crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     }
 
     #[test]
@@ -7289,6 +7315,7 @@ next_tab = ""
         drop(server);
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+        crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     }
 
     #[test]
