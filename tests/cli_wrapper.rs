@@ -704,6 +704,7 @@ fn typing_mistakes_exit_with_two_and_report_on_stderr() {
         &["pane", "nope"],
         &["nope"],
         &["--nope"],
+        &["--no-session", "ls"],
     ] {
         let output = run_cli(Path::new("/nonexistent/gmux.sock"), args);
         let line = args.join(" ");

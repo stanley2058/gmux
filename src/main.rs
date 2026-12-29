@@ -532,11 +532,13 @@ fn main() -> io::Result<()> {
             eprintln!("run 'gmux --help' for usage");
             std::process::exit(2);
         }
-        if !arg.starts_with('-')
-            && !matches!(arg.as_str(), "client" | "remote-client-bridge")
-            && !cli::is_known_top_level_command(arg)
-        {
-            eprintln!("unknown command: {arg}");
+        // A command in its place was handled above.
+        if !arg.starts_with('-') {
+            if cli::is_known_top_level_command(arg) {
+                eprintln!("{} cannot be combined with a command: {arg}", args[1]);
+            } else {
+                eprintln!("unknown command: {arg}");
+            }
             eprintln!("run 'gmux --help' for usage");
             std::process::exit(2);
         }
