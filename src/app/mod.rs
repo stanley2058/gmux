@@ -1304,9 +1304,10 @@ impl App {
                         continue;
                     }
 
+                    let mut visual_change = mouse.kind != crossterm::event::MouseEventKind::Moved;
                     let forwarded_terminal_id = if self.state.mouse_capture {
                         let forwarded_terminal_id = self.mouse_event_forwarded_terminal_id(mouse);
-                        self.handle_mouse_event_headless(mouse);
+                        visual_change = self.handle_mouse_for_view(mouse);
                         forwarded_terminal_id
                     } else {
                         self.state
@@ -1318,7 +1319,7 @@ impl App {
                         self.arm_input_render_bypass_for_terminal(&terminal_id);
                         result.record_forwarded_terminal(terminal_id);
                     } else {
-                        result.visual_change = true;
+                        result.visual_change |= visual_change;
                     }
                 }
                 crate::raw_input::RawInputEvent::Paste(text) => {
@@ -1484,10 +1485,6 @@ impl App {
     /// Delegates to the same mouse handling logic used in the monolithic
     /// mode (hit-testing against the rendered UI), which works because
     /// the server's AppState maintains view geometry from virtual rendering.
-    fn handle_mouse_event_headless(&mut self, mouse: crossterm::event::MouseEvent) {
-        self.handle_mouse(mouse);
-    }
-
     fn focused_terminal_id_string(&self) -> Option<String> {
         let pane_id = self.state.session().and_then(|ws| ws.focused_pane_id())?;
         self.state
