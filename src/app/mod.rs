@@ -825,7 +825,7 @@ impl App {
         if self.input_rx.is_none() {
             self.input_rx = Some(crate::raw_input::spawn_input_reader());
         }
-        self.query_host_terminal_theme();
+        self.query_host_terminal_theme(false);
 
         let mut needs_render = true;
         let mut host_mouse_capture_active = self.state.mouse_capture;
@@ -1411,7 +1411,8 @@ impl App {
                     }
                 }
                 crate::raw_input::RawInputEvent::OuterFocusGained
-                | crate::raw_input::RawInputEvent::OuterFocusLost => {}
+                | crate::raw_input::RawInputEvent::OuterFocusLost
+                | crate::raw_input::RawInputEvent::HostAppearanceChanged(_) => {}
                 crate::raw_input::RawInputEvent::HostDefaultColor { kind, color } => {
                     if apply_host_terminal_theme {
                         result.visual_change |= self.update_host_terminal_theme(kind, color);

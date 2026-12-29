@@ -573,6 +573,10 @@ fn main() -> io::Result<()> {
             let _ = crate::kitty_graphics::clear_all_host_graphics();
         }
         let _ = crate::host_state::write_reset(&mut io::stdout());
+        let _ = std::io::Write::write_all(
+            &mut io::stdout(),
+            crate::terminal_theme::DISABLE_APPEARANCE_REPORTS,
+        );
         let _ = execute!(
             io::stdout(),
             PopKeyboardEnhancementFlags,
@@ -606,6 +610,10 @@ fn main() -> io::Result<()> {
             EnableFocusChange,
             PushKeyboardEnhancementFlags(crate::input::ime_compatible_keyboard_enhancement_flags())
         )?;
+        std::io::Write::write_all(
+            &mut io::stdout(),
+            crate::terminal_theme::ENABLE_APPEARANCE_REPORTS,
+        )?;
 
         // Some hosts do not honor Kitty keyboard enhancement pushes for
         // Shift+Enter. Enable xterm modifyOtherKeys only on hosts where we
@@ -637,6 +645,10 @@ fn main() -> io::Result<()> {
             crate::kitty_graphics::clear_all_host_graphics()?;
         }
         crate::host_state::write_reset(&mut io::stdout())?;
+        std::io::Write::write_all(
+            &mut io::stdout(),
+            crate::terminal_theme::DISABLE_APPEARANCE_REPORTS,
+        )?;
         execute!(
             io::stdout(),
             PopKeyboardEnhancementFlags,

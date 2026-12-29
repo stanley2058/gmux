@@ -71,6 +71,7 @@ pub(super) struct CallbackState {
     write_pty: Option<Box<WritePtyCallback>>,
     effect: Option<Box<EffectCallback>>,
     clipboard_write: Option<Box<ClipboardWriteCallback>>,
+    dark: Option<bool>,
     /// Set during a write that captures the frame a render hold keeps on screen.
     held_frame: Option<ffi::GhosttyRenderState>,
     captured_frame: bool,
@@ -160,6 +161,26 @@ unsafe extern "C" fn progress_trampoline(
             percent: u8::try_from(report.progress).ok(),
         }));
     }
+}
+
+unsafe extern "C" fn color_scheme_trampoline(
+    _terminal: ffi::GhosttyTerminal,
+    userdata: *mut c_void,
+    scheme: *mut ffi::GhosttyColorScheme,
+) -> bool {
+    let (Some(state), Some(scheme)) = (unsafe { (callback_state(userdata), scheme.as_mut()) })
+    else {
+        return false;
+    };
+    let Some(dark) = state.dark else {
+        return false;
+    };
+    *scheme = if dark {
+        ffi::GhosttyColorScheme_GHOSTTY_COLOR_SCHEME_DARK
+    } else {
+        ffi::GhosttyColorScheme_GHOSTTY_COLOR_SCHEME_LIGHT
+    };
+    true
 }
 
 unsafe extern "C" fn render_hold_trampoline(
@@ -301,6 +322,17 @@ impl Terminal {
             (*self.callbacks).held_frame = None;
             (*self.callbacks).captured_frame
         }
+    }
+
+    /// Answer programs that ask (`CSI ? 996 n`) whether colors are light or dark.
+    pub fn set_dark(&mut self, dark: Option<bool>) -> Result<(), Error> {
+        // SAFETY: as in `set_write_pty_callback`.
+        unsafe { (*self.callbacks).dark = dark };
+        let trampoline: ffi::GhosttyTerminalColorSchemeFn = Some(color_scheme_trampoline);
+        self.set_callback(
+            ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_COLOR_SCHEME,
+            trampoline.map_or(std::ptr::null(), |f| f as *const c_void),
+        )
     }
 
     /// Pass text a program copies (OSC 52, OSC 5522 or OSC 1337 Copy) to

@@ -333,6 +333,7 @@ fn setup_terminal_with_capabilities(
             EnableFocusChange,
             PushKeyboardEnhancementFlags(crate::input::ime_compatible_keyboard_enhancement_flags())
         )?;
+        io::stdout().write_all(crate::terminal_theme::ENABLE_APPEARANCE_REPORTS)?;
     } else if mouse_capture {
         execute!(io::stdout(), EnableMouseCapture)?;
     } else {
@@ -377,6 +378,7 @@ fn write_terminal_restore_postlude(writer: &mut impl io::Write) -> io::Result<()
 fn restore_terminal_state(reset_modify_other_keys: bool) {
     let _ = clear_received_kitty_graphics(&mut io::stdout());
     let _ = crate::host_state::write_reset(&mut io::stdout());
+    let _ = io::stdout().write_all(crate::terminal_theme::DISABLE_APPEARANCE_REPORTS);
 
     // Reset modifyOtherKeys if we enabled it.
     if reset_modify_other_keys {
@@ -1346,7 +1348,7 @@ fn query_host_terminal_theme() {
 }
 
 fn write_host_terminal_theme_query(mut writer: impl io::Write) -> io::Result<()> {
-    writer.write_all(crate::terminal_theme::HOST_COLOR_QUERY_SEQUENCE.as_bytes())?;
+    writer.write_all(crate::terminal_theme::color_query(false).as_bytes())?;
     writer.flush()
 }
 
@@ -1490,10 +1492,7 @@ mod tests {
     fn write_host_terminal_theme_query_emits_osc_queries() {
         let mut output = Vec::new();
         write_host_terminal_theme_query(&mut output).unwrap();
-        assert_eq!(
-            output,
-            crate::terminal_theme::HOST_COLOR_QUERY_SEQUENCE.as_bytes()
-        );
+        assert_eq!(output, crate::terminal_theme::color_query(false).as_bytes());
     }
 
     #[test]

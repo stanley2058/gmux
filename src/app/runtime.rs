@@ -170,6 +170,13 @@ impl App {
                 self.state.outer_terminal_focus = Some(false);
                 false
             }
+            crate::raw_input::RawInputEvent::HostAppearanceChanged(appearance) => {
+                self.query_host_terminal_theme(self.focused_host_state().cursor_color.is_some());
+                self.set_host_terminal_theme(crate::terminal_theme::TerminalTheme {
+                    reported_appearance: Some(appearance),
+                    ..self.state.host_terminal_theme
+                })
+            }
             crate::raw_input::RawInputEvent::HostDefaultColor { kind, color } => {
                 self.update_host_terminal_theme(kind, color)
             }

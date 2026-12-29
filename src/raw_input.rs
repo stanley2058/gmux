@@ -95,7 +95,9 @@ use std::os::fd::AsRawFd;
 use tokio::sync::mpsc;
 
 use crate::input::{parse_kitty_composed_text, parse_terminal_key_sequence, TerminalKey};
-use crate::terminal_theme::{parse_default_color_response, DefaultColorKind, RgbColor};
+use crate::terminal_theme::{
+    parse_appearance_report, parse_default_color_response, Appearance, DefaultColorKind, RgbColor,
+};
 
 const ESC: u8 = 0x1b;
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
@@ -108,6 +110,8 @@ pub enum RawInputEvent {
     Mouse(MouseEvent),
     OuterFocusGained,
     OuterFocusLost,
+    /// The outer terminal switched between light and dark.
+    HostAppearanceChanged(Appearance),
     HostDefaultColor {
         kind: DefaultColorKind,
         color: RgbColor,
@@ -519,6 +523,10 @@ fn extract_one_event(buffer: &[u8]) -> Option<(RawInputEvent, usize)> {
 
         if let Some((kind, color)) = parse_default_color_response(seq) {
             return Some((RawInputEvent::HostDefaultColor { kind, color }, seq_len));
+        }
+
+        if let Some(appearance) = parse_appearance_report(seq) {
+            return Some((RawInputEvent::HostAppearanceChanged(appearance), seq_len));
         }
 
         match seq {

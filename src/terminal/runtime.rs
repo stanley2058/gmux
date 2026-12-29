@@ -319,6 +319,10 @@ impl TerminalRuntime {
         self.0.encode_terminal_key(key)
     }
 
+    pub fn report_color_scheme(&self) {
+        self.0.report_color_scheme();
+    }
+
     pub fn host_state(&self) -> crate::host_state::HostState {
         self.0.host_state()
     }

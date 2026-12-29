@@ -1279,6 +1279,15 @@ impl HeadlessServer {
         client_id: u64,
         events: &[crate::raw_input::RawInputEvent],
     ) -> bool {
+        let appearance_changed = events.iter().any(|event| {
+            matches!(
+                event,
+                crate::raw_input::RawInputEvent::HostAppearanceChanged(_)
+            )
+        });
+        if appearance_changed {
+            self.send_to_client(client_id, ServerMessage::QueryHostColors);
+        }
         let Some(client) = self.clients.get_mut(&client_id) else {
             return false;
         };
@@ -6626,6 +6635,7 @@ next_tab = ""
                         g: 0x22,
                         b: 0x33,
                     }),
+                    ..Default::default()
                 },
                 None,
                 1,
@@ -6649,6 +6659,7 @@ next_tab = ""
                         g: 0xee,
                         b: 0xff,
                     }),
+                    ..Default::default()
                 },
                 None,
                 2,
@@ -8457,6 +8468,50 @@ next_tab = ""
                 .is_err(),
             "background client should not receive clipboard writes"
         );
+    }
+
+    #[tokio::test]
+    async fn a_host_appearance_change_reaches_programs_after_its_colors() {
+        let mut server = test_headless_server();
+        let (writer, control_rx, _render_rx) = test_client_writer();
+        server.clients.insert(
+            1,
+            ClientConnection::new(
+                (80, 24),
+                crate::kitty_graphics::HostCellSize::default(),
+                crate::terminal_theme::TerminalTheme::default(),
+                None,
+                1,
+                RenderEncoding::SemanticFrame,
+                Some(writer),
+            ),
+        );
+        server.foreground_client_id = Some(1);
+        let (asked, mut asked_rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        asked.test_process_pty_bytes(b"\x1b[?2031h");
+        let (other, mut other_rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        for runtime in [asked, other] {
+            server
+                .app
+                .terminal_runtimes
+                .insert(crate::terminal::TerminalId::alloc(), runtime);
+        }
+        let mut input = |bytes: &[u8]| {
+            let events = crate::raw_input::parse_raw_input_bytes(bytes);
+            server.update_client_host_theme_from_events(1, &events);
+        };
+
+        input(b"\x1b]11;rgb:00/00/00\x1b\\");
+        assert_eq!(&asked_rx.try_recv().unwrap()[..], b"\x1b[?997;1n");
+        input(b"\x1b[?997;2n");
+        assert!(asked_rx.try_recv().is_err());
+        assert_eq!(
+            read_server_message(control_rx.recv().unwrap()),
+            ServerMessage::QueryHostColors
+        );
+        input(b"\x1b]11;rgb:ff/ff/ff\x1b\\");
+        assert_eq!(&asked_rx.try_recv().unwrap()[..], b"\x1b[?997;2n");
+        assert!(other_rx.try_recv().is_err());
     }
 
     #[tokio::test]

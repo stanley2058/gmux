@@ -241,21 +241,41 @@ pub(super) fn should_restore_host_terminal_theme(
         && foreground_job_is_shell(foreground_job, shell_pid)
 }
 
+fn ghostty_color(color: crate::terminal_theme::RgbColor) -> crate::ghostty::RgbColor {
+    crate::ghostty::RgbColor {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+    }
+}
+
+/// Applies the colors that a program can set without gmux taking them back.
+pub(super) fn write_host_accent_colors(
+    terminal: &mut crate::ghostty::Terminal,
+    theme: crate::terminal_theme::TerminalTheme,
+) {
+    let cursor = theme.cursor.map_or(Ok(()), |color| {
+        terminal.set_default_cursor_color(ghostty_color(color))
+    });
+    let palette = terminal.set_default_named_colors(&theme.palette.map(|c| c.map(ghostty_color)));
+    let dark = theme
+        .appearance()
+        .map(|appearance| appearance == crate::terminal_theme::Appearance::Dark);
+    if let Err(err) = cursor.and(palette).and(terminal.set_dark(dark)) {
+        warn!(%err, "failed to apply host terminal colors");
+    }
+}
+
 pub(super) fn write_host_terminal_theme(
     terminal: &mut crate::ghostty::Terminal,
     theme: crate::terminal_theme::TerminalTheme,
 ) {
-    let color = |color: crate::terminal_theme::RgbColor| crate::ghostty::RgbColor {
-        r: color.r,
-        g: color.g,
-        b: color.b,
-    };
-    let foreground = theme
-        .foreground
-        .map_or(Ok(()), |value| terminal.reset_foreground(color(value)));
-    let background = theme
-        .background
-        .map_or(Ok(()), |value| terminal.reset_background(color(value)));
+    let foreground = theme.foreground.map_or(Ok(()), |value| {
+        terminal.reset_foreground(ghostty_color(value))
+    });
+    let background = theme.background.map_or(Ok(()), |value| {
+        terminal.reset_background(ghostty_color(value))
+    });
     if let Err(err) = foreground.and(background) {
         warn!(%err, "failed to apply host terminal default colors");
     }
@@ -271,7 +291,8 @@ pub(super) fn restore_host_terminal_theme_if_needed(
     let Some(owner_pgid) = core.transient_default_color_owner_pgid else {
         return false;
     };
-    if core.host_terminal_theme.is_empty() {
+    let theme = core.host_terminal_theme;
+    if theme.foreground.is_none() && theme.background.is_none() {
         return false;
     }
     if !should_restore_host_terminal_theme(owner_pgid, shell_pid, alternate_screen, foreground_job)
@@ -317,6 +338,7 @@ mod tests {
                 g: colors.background.g,
                 b: colors.background.b,
             }),
+            ..Default::default()
         }
     }
 
@@ -496,6 +518,7 @@ mod tests {
                 g: 0x22,
                 b: 0x33,
             }),
+            ..Default::default()
         };
 
         pane.apply_host_terminal_theme(host_theme);

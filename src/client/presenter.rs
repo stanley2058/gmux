@@ -51,6 +51,11 @@ impl Presenter {
             ServerMessage::Clipboard { data } => self.copy(&data),
             ServerMessage::MouseCapture { enabled } => self.set_mouse_capture(enabled),
             ServerMessage::Bell => self.output.control(b"\x07".to_vec()),
+            ServerMessage::QueryHostColors => {
+                let cursor_color_changed = self.host_state.cursor_color.is_some();
+                let query = crate::terminal_theme::color_query(cursor_color_changed);
+                self.output.control(query.into_bytes());
+            }
             ServerMessage::HostState(state) => self.apply_host_state(state),
             message => return Some(ClientLoopEvent::ServerMessage(message)),
         }

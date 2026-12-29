@@ -497,6 +497,9 @@ pub enum ServerMessage {
 
     /// What the outer terminal should show for the focused pane.
     HostState(crate::host_state::HostState),
+
+    /// Ask the outer terminal for its colors again, because they changed.
+    QueryHostColors,
 }
 
 // ---------------------------------------------------------------------------

@@ -31,7 +31,7 @@ use super::{
         contains_scrollback_clear_sequence, current_transient_default_color_owner,
         foreground_job_for_scrollback_clear, is_default_color_set_osc,
         maybe_filter_primary_screen_scrollback_clear, restore_host_terminal_theme_if_needed,
-        write_host_terminal_theme, OscTracker,
+        write_host_accent_colors, write_host_terminal_theme, OscTracker,
     },
     render_hold::{HoldWatch, RenderHold},
 };
@@ -365,6 +365,10 @@ impl PaneTerminal {
         self.ghostty.host_state()
     }
 
+    pub fn color_scheme_report(&self) -> Option<&'static [u8]> {
+        self.ghostty.color_scheme_report()
+    }
+
     pub fn encode_mouse_button(
         &self,
         kind: crossterm::event::MouseEventKind,
@@ -473,9 +477,15 @@ impl GhosttyPaneTerminal {
 
     pub fn apply_host_terminal_theme(&self, theme: crate::terminal_theme::TerminalTheme) {
         if let Ok(mut core) = self.core.lock() {
-            core.host_terminal_theme = theme;
-            core.transient_default_color_owner_pgid = None;
-            write_host_terminal_theme(&mut core.terminal, theme);
+            let previous = std::mem::replace(&mut core.host_terminal_theme, theme);
+            write_host_accent_colors(&mut core.terminal, theme);
+            let defaults =
+                |theme: crate::terminal_theme::TerminalTheme| (theme.foreground, theme.background);
+            // Applying these drops what the program set.
+            if defaults(theme) != defaults(previous) {
+                core.transient_default_color_owner_pgid = None;
+                write_host_terminal_theme(&mut core.terminal, theme);
+            }
         }
     }
 
@@ -663,6 +673,20 @@ impl GhosttyPaneTerminal {
             clipboard_writes,
             alerts,
             terminal_responses,
+        }
+    }
+
+    /// What to send a program that asked to hear when colors switch between light
+    /// and dark.
+    pub fn color_scheme_report(&self) -> Option<&'static [u8]> {
+        let core = self.core.lock().ok()?;
+        let asked = core
+            .terminal
+            .mode_get(crate::ghostty::MODE_COLOR_SCHEME_REPORTS)
+            .unwrap_or(false);
+        match core.host_terminal_theme.appearance().filter(|_| asked)? {
+            crate::terminal_theme::Appearance::Dark => Some(b"\x1b[?997;1n"),
+            crate::terminal_theme::Appearance::Light => Some(b"\x1b[?997;2n"),
         }
     }
 
@@ -2510,6 +2534,7 @@ mod tests {
                     g: 0x22,
                     b: 0x33,
                 }),
+                ..Default::default()
             };
         }
         let core = pane.core.lock().unwrap();
@@ -2536,6 +2561,7 @@ mod tests {
                     g: 0x22,
                     b: 0x33,
                 }),
+                ..Default::default()
             };
         }
         let core = pane.core.lock().unwrap();
@@ -3761,6 +3787,7 @@ mod tests {
                 g: 0x2b,
                 b: 0x36,
             }),
+            ..Default::default()
         });
 
         let result = pane.process_pty_bytes(pane_id, 0, b"\x1bP+q5463\x1b\\\x1b]11;?\x07", &tx);
@@ -3959,6 +3986,7 @@ mod tests {
                 g: 0x2b,
                 b: 0x36,
             }),
+            ..Default::default()
         });
 
         let result = pane.process_pty_bytes(pane_id, 0, b"\x1b]11;?\x07\x1b[c", &tx);
@@ -4050,6 +4078,48 @@ mod tests {
         assert_eq!(state.cursor_color, Some([1, 2, 3]));
         write(&pane, b"\x1b[<u\x1b]9;4;0\x1b\\\x1b]112\x1b\\");
         assert_eq!(pane.host_state(), crate::host_state::HostState::default());
+    }
+
+    #[test]
+    fn color_queries_are_answered_with_the_host_colors() {
+        use crate::terminal_theme::{DefaultColorKind, RgbColor, TerminalTheme};
+
+        let pane = pane();
+        let color = |value| RgbColor {
+            r: value,
+            g: value,
+            b: value,
+        };
+        let query = b"\x1b]12;?\x07\x1b]4;3;?\x07\x1b[?996n";
+        assert_eq!(pane.color_scheme_report(), None);
+        let builtin = write(&pane, query).terminal_responses;
+        assert_eq!(builtin.len(), 1, "{builtin:?}");
+
+        let theme = TerminalTheme::default()
+            .with_color(DefaultColorKind::Background, color(0xf0))
+            .with_color(DefaultColorKind::Cursor, color(0x11))
+            .with_color(DefaultColorKind::Palette(3), color(0x22));
+        pane.apply_host_terminal_theme(theme);
+        assert_eq!(
+            write(&pane, query).terminal_responses.concat(),
+            b"\x1b]12;rgb:1111/1111/1111\x07\x1b]4;3;rgb:2222/2222/2222\x07\x1b[?997;2n"
+        );
+        assert_eq!(pane.host_state().cursor_color, None);
+
+        // Only programs that asked are told.
+        assert_eq!(pane.color_scheme_report(), None);
+        write(&pane, b"\x1b[?2031h");
+        assert_eq!(pane.color_scheme_report(), Some(&b"\x1b[?997;2n"[..]));
+
+        // An unrelated change keeps what the program set.
+        write(&pane, b"\x1b]11;rgb:01/01/01\x07\x1b]4;3;rgb:33/33/33\x07");
+        pane.apply_host_terminal_theme(theme.with_color(DefaultColorKind::Palette(3), color(0x44)));
+        assert_eq!(
+            write(&pane, b"\x1b]11;?\x07\x1b]4;3;?\x07")
+                .terminal_responses
+                .concat(),
+            b"\x1b]11;rgb:0101/0101/0101\x07\x1b]4;3;rgb:3333/3333/3333\x07"
+        );
     }
 
     #[test]
@@ -4177,6 +4247,7 @@ mod tests {
                 g: 0x2b,
                 b: 0x36,
             }),
+            ..Default::default()
         });
 
         let result = pane.process_pty_bytes(pane_id, 0, b"\x1b]4;0;?\x07\x1b]11;?\x07\x1b[c", &tx);
@@ -4207,6 +4278,7 @@ mod tests {
                 g: 0x2b,
                 b: 0x36,
             }),
+            ..Default::default()
         });
 
         let result = pane.process_pty_bytes(pane_id, 0, b"\x1b]11;?\x07", &tx);
@@ -4235,6 +4307,7 @@ mod tests {
                 g: 0xf6,
                 b: 0xe3,
             }),
+            ..Default::default()
         });
 
         let result = pane.process_pty_bytes(pane_id, 0, b"\x1b]10;?\x07\x1b]11;?\x07", &tx);
@@ -4262,6 +4335,7 @@ mod tests {
                 g: 0xf6,
                 b: 0xe3,
             }),
+            ..Default::default()
         });
 
         let result = pane.process_pty_bytes(pane_id, 0, b"\x1b]11", &tx);
@@ -4292,6 +4366,7 @@ mod tests {
                 g: 0xf6,
                 b: 0xe3,
             }),
+            ..Default::default()
         });
 
         let result =
@@ -4326,6 +4401,7 @@ mod tests {
                 g: 0x22,
                 b: 0x33,
             }),
+            ..Default::default()
         };
         pane.apply_host_terminal_theme(host_theme);
         {
@@ -4364,6 +4440,7 @@ mod tests {
                 g: 0x22,
                 b: 0x33,
             }),
+            ..Default::default()
         };
         pane.apply_host_terminal_theme(host_theme);
         {
@@ -4401,6 +4478,7 @@ mod tests {
                 g: 0x22,
                 b: 0x33,
             }),
+            ..Default::default()
         };
         pane.apply_host_terminal_theme(host_theme);
         {
@@ -4438,6 +4516,7 @@ mod tests {
                 g: 0x22,
                 b: 0x33,
             }),
+            ..Default::default()
         };
         pane.apply_host_terminal_theme(host_theme);
         {

@@ -180,6 +180,7 @@ pub const MODE_MOUSE_SGR_PIXELS: u16 = 1016;
 pub const MODE_BRACKETED_PASTE: u16 = 2004;
 pub const MODE_SYNCHRONIZED_OUTPUT: u16 = 2026;
 pub const MODE_GRAPHEME_CLUSTER: u16 = 2027;
+pub const MODE_COLOR_SCHEME_REPORTS: u16 = 2031;
 
 const KITTY_IMAGE_STORAGE_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 const APC_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -335,6 +336,16 @@ pub struct RgbColor {
     pub r: u8,
     pub g: u8,
     pub b: u8,
+}
+
+impl From<RgbColor> for ffi::GhosttyColorRgb {
+    fn from(value: RgbColor) -> Self {
+        Self {
+            r: value.r,
+            g: value.g,
+            b: value.b,
+        }
+    }
 }
 
 impl From<ffi::GhosttyColorRgb> for RgbColor {
@@ -757,6 +768,38 @@ impl Terminal {
         )
     }
 
+    /// Set the default cursor color, keeping one the program set.
+    pub fn set_default_cursor_color(&mut self, color: RgbColor) -> Result<(), Error> {
+        self.set_option(
+            ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_COLOR_CURSOR,
+            &ffi::GhosttyColorRgb::from(color),
+        )
+    }
+
+    /// Change the first colors of the default palette where `colors` has one.
+    /// Colors the program set stay.
+    pub fn set_default_named_colors(&mut self, colors: &[Option<RgbColor>]) -> Result<(), Error> {
+        let mut palette = [ffi::GhosttyColorRgb::default(); 256];
+        // SAFETY: the library writes all 256 colors.
+        unsafe {
+            ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_COLOR_PALETTE_DEFAULT,
+                palette.as_mut_ptr().cast(),
+            )
+            .into_result()?;
+        }
+        for (entry, color) in palette.iter_mut().zip(colors) {
+            if let Some(color) = color {
+                *entry = (*color).into();
+            }
+        }
+        self.set_option(
+            ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_COLOR_PALETTE,
+            &palette,
+        )
+    }
+
     fn reset_dynamic_color(
         &mut self,
         option: ffi::GhosttyTerminalOption,
@@ -764,14 +807,7 @@ impl Terminal {
         color: RgbColor,
         reset_sequence: &[u8],
     ) -> Result<(), Error> {
-        self.set_option(
-            option,
-            &ffi::GhosttyColorRgb {
-                r: color.r,
-                g: color.g,
-                b: color.b,
-            },
-        )?;
+        self.set_option(option, &ffi::GhosttyColorRgb::from(color))?;
         // Only an escape sequence can drop an override. Writing one could cut
         // into a sequence the program is halfway through, so skip it if possible.
         if self.color(effective)? != Some(color) {

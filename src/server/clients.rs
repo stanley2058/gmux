@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::protocol::FrameDebugTiming;
+use crate::raw_input::RawInputEvent;
 
 #[cfg(test)]
 use crate::protocol::RenderEncoding;
@@ -219,8 +220,14 @@ impl ClientConnection {
     ) -> bool {
         let mut next_theme = self.host_terminal_theme;
         for event in events {
-            if let crate::raw_input::RawInputEvent::HostDefaultColor { kind, color } = event {
-                next_theme = next_theme.with_color(*kind, *color);
+            match event {
+                RawInputEvent::HostDefaultColor { kind, color } => {
+                    next_theme = next_theme.with_color(*kind, *color);
+                }
+                RawInputEvent::HostAppearanceChanged(appearance) => {
+                    next_theme.reported_appearance = Some(*appearance);
+                }
+                _ => {}
             }
         }
 

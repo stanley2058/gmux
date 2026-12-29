@@ -1232,6 +1232,14 @@ impl PaneRuntime {
             .encode_terminal_key(key, self.keyboard_protocol())
     }
 
+    pub fn report_color_scheme(&self) {
+        if let Some(report) = self.terminal.color_scheme_report() {
+            if let Err(err) = self.try_send_bytes(Bytes::from_static(report)) {
+                warn!(%err, "failed to report the color scheme to a pane");
+            }
+        }
+    }
+
     pub fn host_state(&self) -> crate::host_state::HostState {
         self.terminal.host_state()
     }
