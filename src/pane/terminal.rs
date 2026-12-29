@@ -279,6 +279,11 @@ impl PaneTerminal {
         self.ghostty.recent_unwrapped_ansi(lines)
     }
 
+    pub fn reported_cwd(&self) -> Option<String> {
+        let core = self.ghostty.core.lock().ok()?;
+        core.terminal.reported_cwd().ok()
+    }
+
     /// The nearest row before or after `row` where a shell prompt starts,
     /// counted from the top of the scrollback.
     pub fn prompt_row(&self, row: usize, backward: bool) -> Option<usize> {

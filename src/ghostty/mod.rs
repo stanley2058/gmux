@@ -982,6 +982,26 @@ impl Terminal {
         Ok(prompt == ffi::GhosttyRowSemanticPrompt_GHOSTTY_ROW_SEMANTIC_PROMPT)
     }
 
+    /// The working directory as the program reported it, usually a URL. Empty
+    /// when it reported none.
+    pub fn reported_cwd(&self) -> Result<String, Error> {
+        let mut cwd = ffi::GhosttyString::default();
+        // SAFETY: the value is documented as a GhosttyString, borrowed until the
+        // terminal changes.
+        unsafe {
+            ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_PWD,
+                (&mut cwd as *mut ffi::GhosttyString).cast(),
+            )
+            .into_result()?;
+            if cwd.ptr.is_null() {
+                return Ok(String::new());
+            }
+            Ok(String::from_utf8_lossy(slice::from_raw_parts(cwd.ptr, cwd.len)).into_owned())
+        }
+    }
+
     fn grid_ref(&self, point: ffi::GhosttyPoint) -> Result<ffi::GhosttyGridRef, Error> {
         let mut grid_ref = ffi::GhosttyGridRef::default();
         unsafe {

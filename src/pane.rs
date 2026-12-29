@@ -34,6 +34,7 @@ mod kitty_keyboard;
 mod kitty_notification;
 mod osc;
 mod render_hold;
+mod reported_cwd;
 mod shutdown;
 mod state;
 mod terminal;
@@ -1173,11 +1174,11 @@ impl PaneRuntime {
         (pid > 0).then_some(pid)
     }
 
-    pub fn extract_selection(&self, selection: &crate::selection::Selection) -> Option<String> {
     pub fn prompt_row(&self, row: usize, backward: bool) -> Option<usize> {
         self.terminal.prompt_row(row, backward)
     }
 
+    pub fn extract_selection(&self, selection: &crate::selection::Selection) -> Option<String> {
         self.terminal.extract_selection(selection)
     }
 
@@ -1449,10 +1450,12 @@ impl PaneRuntime {
         )))
     }
 
-    /// Get the current working directory of the child shell process.
+    /// Get the current working directory of the child shell process, or the one
+    /// it reported when the process has none to offer.
     pub fn cwd(&self) -> Option<std::path::PathBuf> {
         let pid = self.child_pid.load(Ordering::Relaxed);
-        crate::platform::process_cwd(pid)
+        usable_process_cwd(pid)
+            .or_else(|| reported_cwd::local_directory(&self.terminal.reported_cwd()?))
     }
 
     /// Get the current working directory of the process group controlling the pane PTY.
