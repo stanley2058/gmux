@@ -659,11 +659,13 @@ impl Terminal {
         install_png_decoder_once();
         self.set_kitty_image_storage_limit(KITTY_IMAGE_STORAGE_LIMIT_BYTES)?;
         self.set_option(
-            ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
-            &false,
-        )?;
-        self.set_option(
             ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM,
+            &true,
+        )?;
+        // Files stay off: opening a FIFO that a program names blocks for good,
+        // and that would freeze every pane of the server.
+        self.set_option(
+            ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
             &false,
         )?;
         // SAFETY: this option takes the allowed directory, and null disables the medium.

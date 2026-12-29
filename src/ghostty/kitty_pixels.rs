@@ -158,4 +158,34 @@ mod tests {
             &placements[0].data,
             &placements[1].data
         ));
-    }}
+    }
+    #[test]
+    fn images_load_from_shared_memory_but_not_from_files() {
+        let name = std::ffi::CString::new(format!("/gmux-image-{}", std::process::id())).unwrap();
+        let pixels = [1u8, 2, 3, 255];
+        // SAFETY: the name is a valid C string and the buffer covers its length.
+        unsafe {
+            let mode = libc::S_IRUSR | libc::S_IWUSR;
+            let fd = libc::shm_open(name.as_ptr(), libc::O_CREAT | libc::O_RDWR, mode);
+            assert!(fd >= 0);
+            assert_eq!(libc::ftruncate(fd, pixels.len() as libc::off_t), 0);
+            assert_eq!(libc::write(fd, pixels.as_ptr().cast(), pixels.len()), 4);
+            libc::close(fd);
+        }
+        let encode = |text: &[u8]| base64::engine::general_purpose::STANDARD.encode(text);
+        let mut terminal = terminal();
+
+        let file = encode(format!("/dev/shm{}", name.to_str().unwrap()).as_bytes());
+        terminal.write(format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=8,q=2;{file}\x1b\\").as_bytes());
+        assert!(terminal.kitty_image_placements().unwrap().is_empty());
+
+        let shared = encode(name.as_bytes());
+        terminal.write(format!("\x1b_Ga=T,t=s,f=32,s=1,v=1,i=9,q=2;{shared}\x1b\\").as_bytes());
+        let placements = terminal.kitty_image_placements().unwrap();
+        // SAFETY: the name is a valid C string.
+        let left_over = unsafe { libc::shm_unlink(name.as_ptr()) } == 0;
+        assert_eq!(placements.len(), 1);
+        assert_eq!(*placements[0].data, pixels);
+        assert!(!left_over, "the terminal should remove what it read");
+    }
+}
