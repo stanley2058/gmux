@@ -3611,6 +3611,7 @@ fn is_keybinding_config_diagnostic(diagnostic: &str) -> bool {
 /// Run the headless server. This is the entry point called from main.rs.
 pub fn run_server() -> io::Result<()> {
     init_logging();
+    crate::server::crash_report::install_panic_hook();
     crate::platform::raise_server_nofile_limit();
 
     let args: Vec<String> = std::env::args().collect();
