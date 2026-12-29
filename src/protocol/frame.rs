@@ -59,10 +59,12 @@ pub struct FrameData {
 }
 
 impl FrameData {
+    #[cfg(test)]
     pub fn cell(&self, x: u16, y: u16) -> &CellData {
         &self.rows[usize::from(y)][usize::from(x)]
     }
 
+    #[cfg(test)]
     pub fn cells(&self) -> impl Iterator<Item = &CellData> {
         self.rows.iter().flat_map(|row| row.iter())
     }
@@ -114,6 +116,8 @@ pub struct FrameUpdate {
     pub hyperlinks: Vec<String>,
     /// Kitty graphics protocol bytes to apply after the text frame.
     pub graphics: Vec<u8>,
+    /// Whether the client shows Kitty images once `graphics` is applied.
+    pub images_shown: bool,
     /// Optional timing metadata for client debug overlays.
     pub debug_timing: Option<FrameDebugTiming>,
 }
@@ -153,6 +157,7 @@ impl FrameUpdate {
             cursor: frame.cursor.clone(),
             hyperlinks: frame.hyperlinks.clone(),
             graphics: Vec::new(),
+            images_shown: false,
             debug_timing: None,
         }
     }

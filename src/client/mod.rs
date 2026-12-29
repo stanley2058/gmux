@@ -54,6 +54,8 @@ struct ClientState {
     blit_encoder: render_ansi::BlitEncoder,
     /// Last semantic frame and its sequence number, the base for the next update.
     frame: Option<(u64, Arc<crate::protocol::FrameData>)>,
+    /// Whether the host terminal may still show Kitty images.
+    images_shown: bool,
     /// Whether host mouse capture is currently active.
     mouse_capture_active: bool,
     /// The terminal size we reported to the server in our last Hello/Resize.
@@ -787,6 +789,7 @@ async fn run_client_loop(
     let mut state = ClientState {
         blit_encoder: render_ansi::BlitEncoder::new(),
         frame: None,
+        images_shown: false,
         mouse_capture_active,
         reported_size: (cols, rows),
         kitty_graphics_enabled,
@@ -971,7 +974,12 @@ async fn run_client_loop(
                     let frame_bytes = update.rows.iter().map(|row| row.cells.len()).sum();
                     let server_timing = update.debug_timing;
                     let encode_started = Instant::now();
-                    let encoded = state.blit_encoder.encode(&frame_data, false);
+                    let encoded = state.blit_encoder.encode(
+                        frame_data.clone(),
+                        !(state.images_shown
+                            || update.images_shown
+                            || state.debug_overlay.enabled()),
+                    );
                     let encode_duration = encode_started.elapsed();
                     let encoded_bytes = encoded.bytes.len();
                     let full = encoded.full;
@@ -1000,7 +1008,7 @@ async fn run_client_loop(
                         let _ = state.debug_overlay.write(&mut stdout);
                         let _ = stdout.flush();
                     }
-                    state.blit_encoder.commit(frame_data.clone(), encoded);
+                    state.images_shown = update.images_shown;
                     state.frame = Some((update.seq, frame_data));
                 }
                 ServerMessage::Terminal(frame) => {

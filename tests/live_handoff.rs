@@ -46,6 +46,7 @@ struct FrameWire {
     cursor: Option<CursorWire>,
     hyperlinks: Vec<String>,
     graphics: Vec<u8>,
+    images_shown: bool,
     debug_timing: Option<FrameDebugTimingWire>,
 }
 

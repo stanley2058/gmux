@@ -38,6 +38,8 @@ pub(crate) struct RenderJob {
     pub(crate) frame: Arc<FrameData>,
     /// Kitty graphics protocol bytes to apply with the frame.
     pub(crate) graphics: Vec<u8>,
+    /// Whether the client shows Kitty images once `graphics` is applied.
+    pub(crate) images_shown: bool,
     /// Set when `graphics` assumes the client has received everything before it.
     pub(crate) graphics_base: Option<GraphicsBase>,
     pub(crate) target_size: (u16, u16),
@@ -371,6 +373,7 @@ pub(crate) mod testing {
                     .expect("client should have the update's base frame");
                 let mut full = FrameUpdate::new(update.seq, None, &next);
                 full.graphics = update.graphics;
+                full.images_shown = update.images_shown;
                 full.debug_timing = update.debug_timing;
                 *frame = Some((update.seq, next));
                 return Ok(protocol::encode_message(&ServerMessage::Frame(full)).unwrap());
@@ -401,6 +404,7 @@ mod tests {
         RenderJob {
             frame: frame.clone(),
             graphics: Vec::new(),
+            images_shown: false,
             graphics_base: None,
             target_size: (frame.width, frame.height),
             debug_timing: None,

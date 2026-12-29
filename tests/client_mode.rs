@@ -196,6 +196,7 @@ struct FrameWire {
     cursor: Option<CursorWire>,
     hyperlinks: Vec<String>,
     graphics: Vec<u8>,
+    images_shown: bool,
     debug_timing: Option<FrameDebugTimingWire>,
 }
 
@@ -291,7 +292,7 @@ fn frame_contains_text(frame: &FrameWire, needle: &str) -> bool {
         }
         text.push('\n');
     }
-    let _ = (frame.height, frame.graphics.len());
+    let _ = (frame.height, frame.graphics.len(), frame.images_shown);
     if let Some(cursor) = frame.cursor.as_ref() {
         let _ = (cursor.x, cursor.y, cursor.visible, cursor.shape);
     }

@@ -22,6 +22,8 @@ use crate::terminal::TerminalRuntimeRegistry;
 pub(crate) struct ClientRenderState {
     seq: u64,
     baseline: Baseline,
+    /// Whether the client may still show Kitty images.
+    images_shown: bool,
 }
 
 enum Baseline {
@@ -35,6 +37,7 @@ impl ClientRenderState {
     pub(crate) fn new(render_encoding: RenderEncoding) -> Self {
         Self {
             seq: 0,
+            images_shown: false,
             baseline: match render_encoding {
                 RenderEncoding::SemanticFrame => Baseline::Semantic(None),
                 RenderEncoding::TerminalAnsi => Baseline::TerminalAnsi(BlitEncoder::new()),
@@ -59,12 +62,15 @@ impl ClientRenderState {
         let RenderJob {
             frame,
             graphics,
+            images_shown,
             graphics_base: _,
             target_size: (cols, rows),
             mut debug_timing,
         } = job;
         let frame = fit_frame_to_client_size(&frame, cols, rows);
         let seq = self.seq + 1;
+        let allow_scroll =
+            !std::mem::replace(&mut self.images_shown, images_shown) && !images_shown;
         crate::render_prof::counter("prepare_frame.graphics.bytes", graphics.len() as u64);
 
         let mut set_prepare_time = || {
@@ -84,6 +90,7 @@ impl ClientRenderState {
                 let base = last_frame.as_deref().map(|frame| (self.seq, frame));
                 let mut update = FrameUpdate::new(seq, base, &frame);
                 update.graphics = graphics;
+                update.images_shown = images_shown;
                 update.debug_timing = set_prepare_time();
                 *last_frame = Some(frame);
                 ServerMessage::Frame(update)
@@ -93,7 +100,8 @@ impl ClientRenderState {
                     crate::render_prof::event("prepare_frame.ansi.skip_current");
                     return None;
                 }
-                let mut encoded = encoder.encode(&frame, false);
+                let (width, height) = (frame.width, frame.height);
+                let mut encoded = encoder.encode(frame, allow_scroll);
                 crate::render_prof::event("prepare_frame.ansi.changed");
                 crate::render_prof::counter("prepare_frame.ansi.bytes", encoded.bytes.len() as u64);
                 if encoded.full {
@@ -102,16 +110,14 @@ impl ClientRenderState {
                     crate::render_prof::event("prepare_frame.ansi.partial");
                 }
                 insert_graphics_before_sync_end(&mut encoded.bytes, &graphics);
-                let message = ServerMessage::Terminal(TerminalFrame {
+                ServerMessage::Terminal(TerminalFrame {
                     seq,
-                    width: frame.width,
-                    height: frame.height,
+                    width,
+                    height,
                     full: encoded.full,
-                    bytes: std::mem::take(&mut encoded.bytes),
+                    bytes: encoded.bytes,
                     debug_timing: set_prepare_time(),
-                });
-                encoder.commit(frame, encoded);
-                message
+                })
             }
         };
         self.seq = seq;

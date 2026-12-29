@@ -2936,6 +2936,7 @@ impl HeadlessServer {
         match writer.render.publish(RenderJob {
             frame,
             graphics,
+            images_shown: !client.graphics_cache.is_empty(),
             graphics_base,
             target_size,
             debug_timing,
@@ -3638,6 +3639,7 @@ mod tests {
                 24,
             )),
             graphics: Vec::new(),
+            images_shown: false,
             graphics_base: None,
             target_size: (80, 24),
             debug_timing: None,
