@@ -33,6 +33,10 @@ const OWNED_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 const FDS_PER_MESSAGE: usize = 64;
 #[cfg(unix)]
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Servers before this protocol report modifyOtherKeys for every pane with text
+/// on its screen, so a shell would get escape sequences for capital letters.
+#[cfg(unix)]
+const FIRST_PROTOCOL_WITH_MODIFY_OTHER_KEYS: u32 = 18;
 #[cfg(unix)]
 const VALIDATED: &str = "validated";
 /// Sent instead of [`VALIDATED`] by servers that take complete screens.
@@ -60,6 +64,15 @@ pub(crate) struct HandoffManifest {
 
 #[cfg(unix)]
 impl HandoffManifest {
+    fn drop_unreliable_state(&mut self) {
+        if self.source_protocol >= FIRST_PROTOCOL_WITH_MODIFY_OTHER_KEYS {
+            return;
+        }
+        for state in self.panes.iter_mut().filter_map(|p| p.input_state.as_mut()) {
+            state.modify_other_keys = false;
+        }
+    }
+
     fn to_line(&self) -> io::Result<Vec<u8>> {
         let mut line = serde_json::to_vec(self).map_err(io::Error::other)?;
         line.push(b'\n');
@@ -298,6 +311,7 @@ pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHan
             crate::build_info::version()
         )));
     }
+    manifest.drop_unreliable_state();
     let offered_screens = manifest.screens.take();
     let reply = match &offered_screens {
         Some(_) => VALIDATED_WITH_SCREENS,
@@ -765,6 +779,30 @@ mod tests {
         assert!(line.len() < 1024 * 1024);
         let manifest: HandoffManifest = serde_json::from_slice(&line).unwrap();
         assert_eq!(manifest.panes.len(), 20);
+    }
+
+    #[test]
+    fn modify_other_keys_is_only_trusted_from_servers_that_track_it() {
+        let restored_from = |source_protocol| {
+            let mut manifest = manifest(1, None);
+            manifest.source_protocol = source_protocol;
+            manifest.panes[0].input_state = Some(crate::pane::InputState {
+                alternate_screen: false,
+                application_cursor: false,
+                bracketed_paste: true,
+                focus_reporting: false,
+                mouse_protocol_mode: crate::input::MouseProtocolMode::None,
+                mouse_protocol_encoding: crate::input::MouseProtocolEncoding::Default,
+                mouse_alternate_scroll: true,
+                modify_other_keys: true,
+            });
+            manifest.drop_unreliable_state();
+            manifest.panes[0].input_state.unwrap()
+        };
+
+        assert!(!restored_from(17).modify_other_keys);
+        assert!(restored_from(17).bracketed_paste);
+        assert!(restored_from(18).modify_other_keys);
     }
 
     #[test]
