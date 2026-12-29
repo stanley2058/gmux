@@ -630,7 +630,16 @@ fn main() -> io::Result<()> {
             event_hub,
         );
         app.start_update_check();
-        let result = app.run(&mut terminal).await;
+        let terminated = std::sync::Arc::new(tokio::sync::Notify::new());
+        let on_signal = terminated.clone();
+        if let Err(err) = ctrlc::set_handler(move || on_signal.notify_one()) {
+            tracing::warn!(err = %err, "failed to handle termination signals");
+        }
+        // Ending the loop is enough: the terminal is restored below.
+        let result = tokio::select! {
+            result = app.run(&mut terminal) => result,
+            () = terminated.notified() => Ok(()),
+        };
 
         // Reset modifyOtherKeys if we enabled it.
         if modify_other_keys_mode.is_some() {
