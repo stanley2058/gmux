@@ -24,7 +24,10 @@ pub(super) const CONNECTION_POLL_INTERVAL: Duration = Duration::from_millis(100)
 pub(super) const APP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_INITIAL_REQUEST_BYTES: usize = 1024 * 1024;
+/// Holds a full paste buffer even if JSON escapes every byte of it.
+const MAX_INITIAL_REQUEST_BYTES: usize = 6 * crate::app::MAX_PASTE_BUFFER_BYTES + 64 * 1024;
+/// Every connection has a thread and at most one request in the app's queue.
+const MAX_CONNECTIONS: usize = 256;
 
 pub struct ServerHandle {
     _accept_loop: AcceptLoop,
@@ -78,7 +81,13 @@ pub fn start_server_with_capabilities(
 
     let running = Arc::new(AtomicBool::new(true));
     let connection_running = Arc::clone(&running);
-    let accept_loop = AcceptLoop::spawn("api", listener, move |stream| {
+    let connections = Arc::new(());
+    let accept_loop = AcceptLoop::spawn("api", listener, move |mut stream| {
+        let Some(connection) = claim_connection(&connections) else {
+            warn!("rejected api connection: too many are open");
+            let _ = reject_busy(&mut stream);
+            return;
+        };
         let api_tx = api_tx.clone();
         let event_hub = event_hub.clone();
         let capabilities = capabilities.clone();
@@ -87,6 +96,7 @@ pub fn start_server_with_capabilities(
         let spawned = std::thread::Builder::new()
             .name("gmux-api-conn".into())
             .spawn(move || {
+                let _connection = connection;
                 if let Err(err) =
                     handle_connection(stream, &api_tx, &event_hub, &running, capabilities)
                 {
@@ -104,6 +114,26 @@ pub fn start_server_with_capabilities(
         identity,
         running,
     })
+}
+
+/// Runs on the accept thread, so it must not wait for the client.
+/// A connection counts as open until its claim is dropped.
+fn claim_connection(connections: &Arc<()>) -> Option<Arc<()>> {
+    (Arc::strong_count(connections) <= MAX_CONNECTIONS).then(|| Arc::clone(connections))
+}
+
+fn reject_busy(stream: &mut UnixStream) -> std::io::Result<()> {
+    stream.set_nonblocking(true)?;
+    write_json_line_allow_disconnect(
+        stream,
+        &ErrorResponse {
+            id: String::new(),
+            error: ErrorBody {
+                code: "server_busy".into(),
+                message: "too many API connections are open".into(),
+            },
+        },
+    )
 }
 
 fn bind_api_socket(path: &Path) -> std::io::Result<(UnixListener, SocketFileIdentity)> {
@@ -319,49 +349,49 @@ fn api_response_outcome(response: &str) -> &'static str {
 }
 
 fn read_initial_request_line(stream: &mut UnixStream) -> std::io::Result<Option<String>> {
-    stream.set_nonblocking(true)?;
     let deadline = Instant::now() + INITIAL_REQUEST_TIMEOUT;
     let mut bytes = Vec::new();
-    let mut byte = [0u8; 1];
+    let mut chunk = [0u8; 16 * 1024];
 
     loop {
-        match stream.read(&mut byte) {
-            Ok(0) => {
-                stream.set_nonblocking(false)?;
-                return Ok(None);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(request_timed_out());
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        let read = match stream.read(&mut chunk) {
+            Ok(0) => return Ok(None),
+            Ok(read) => &chunk[..read],
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(request_timed_out());
             }
-            Ok(_) => {
-                bytes.push(byte[0]);
-                if byte[0] == b'\n' {
-                    stream.set_nonblocking(false)?;
-                    return String::from_utf8(bytes)
-                        .map(Some)
-                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
-                }
-                if bytes.len() > MAX_INITIAL_REQUEST_BYTES {
-                    stream.set_nonblocking(false)?;
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "api request line is too large",
-                    ));
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    stream.set_nonblocking(false)?;
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out reading api request",
-                    ));
-                }
-                std::thread::sleep(CONNECTION_POLL_INTERVAL);
-            }
-            Err(err) => {
-                stream.set_nonblocking(false)?;
-                return Err(err);
-            }
+            Err(err) => return Err(err),
+        };
+        let line_end = read.iter().position(|byte| *byte == b'\n');
+        bytes.extend_from_slice(&read[..line_end.unwrap_or(read.len())]);
+        if bytes.len() > MAX_INITIAL_REQUEST_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "api request line is too large",
+            ));
+        }
+        if line_end.is_some() {
+            stream.set_read_timeout(None)?;
+            return String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
         }
     }
+}
+
+fn request_timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "timed out reading api request")
 }
 
 fn stream_subscriptions(
@@ -706,6 +736,59 @@ mod tests {
         BufReader::new(client).read_line(&mut response).unwrap();
         assert_eq!(response, "response\n");
         connection.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn the_largest_paste_buffer_fits_in_a_request() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        // Escaping makes each of these bytes six bytes long.
+        let text = "\u{1}".repeat(crate::app::MAX_PASTE_BUFFER_BYTES);
+        let request = Request {
+            id: "req_buffer".into(),
+            method: Method::BufferSet(crate::api::schema::BufferSetParams {
+                name: Some("n".repeat(100)),
+                text,
+            }),
+        };
+        let line = serde_json::to_string(&request).unwrap();
+        let sent = format!("{line}\n");
+        let writer = std::thread::spawn(move || client.write_all(sent.as_bytes()));
+
+        let received = read_initial_request_line(&mut server).unwrap().unwrap();
+        assert!(received == line);
+        writer.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn an_endless_request_line_is_refused() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            let chunk = [b'x'; 64 * 1024];
+            while client.write_all(&chunk).is_ok() {}
+        });
+
+        let err = read_initial_request_line(&mut server).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        drop(server);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn connections_are_limited_until_one_closes() {
+        let connections = Arc::new(());
+        let mut open: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|_| claim_connection(&connections).unwrap())
+            .collect();
+        assert!(claim_connection(&connections).is_none());
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        reject_busy(&mut server).unwrap();
+        let mut response = String::new();
+        BufReader::new(client).read_line(&mut response).unwrap();
+        assert!(response.contains("server_busy"), "{response}");
+
+        open.pop();
+        assert!(claim_connection(&connections).is_some());
     }
 
     #[test]
