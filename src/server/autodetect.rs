@@ -326,6 +326,16 @@ mod tests {
         }
     }
 
+    /// Another test may fork at any moment, and that child holds a copy of the listener
+    /// until it calls exec.
+    fn assert_stops_listening(path: &Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while is_server_listening_at(path) {
+            assert!(std::time::Instant::now() < deadline, "still listening");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn is_server_listening_returns_true_for_live_socket() {
         let dir = unique_test_dir("live");
@@ -350,7 +360,7 @@ mod tests {
         }
 
         // The socket file exists but nobody is listening.
-        assert!(!is_server_listening_at(&path));
+        assert_stops_listening(&path);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -364,7 +374,7 @@ mod tests {
         drop(UnixListener::bind(&path).unwrap());
 
         // Socket is stale — should return false.
-        assert!(!is_server_listening_at(&path));
+        assert_stops_listening(&path);
 
         let _ = std::fs::remove_dir_all(dir);
     }
