@@ -54,6 +54,8 @@ use crate::server::terminal_attach::paste_payload_for_runtime;
 
 mod panic_recovery;
 use panic_recovery::{catch, PanicHistory, PanicPhase};
+mod render_request;
+use render_request::FocusedRender;
 
 #[cfg(test)]
 use crate::ipc::socket_file_identity;
@@ -449,8 +451,8 @@ impl HeadlessServer {
                 #[cfg(test)]
                 self.injected_panics.on_events();
 
-                // 1. Check render_dirty flag from PTY reader tasks.
-                if self.app.render_dirty.load(Ordering::Acquire) {
+                // 1. Check for pane output a client can see. The rest stays pending.
+                if self.render_request_is_visible() {
                     needs_render = true;
                     self.record_debug_pty_dirty_for_pending_inputs(Instant::now());
                     crate::render_prof::event("render.request.pty_dirty");
@@ -575,49 +577,17 @@ impl HeadlessServer {
             };
 
             // 7. Render virtually and stream frames.
-            let input_bypass = self.app.input_render_bypass_pending
-                && self.app.render_dirty.load(Ordering::Acquire);
             let render_blocked_until = panics.render_blocked_until(now);
             if needs_render
                 && render_blocked_until.is_none()
-                && (self.app.can_render_now(now) || input_bypass)
+                && (self.app.can_render_now(now) || self.app.input_render_bypass_due())
             {
                 let rendered = catch(|| {
                     #[cfg(test)]
                     self.injected_panics.on_render();
 
                     crate::render_prof::event("render.attempt");
-                    let pty_dirty = self.app.render_dirty.swap(false, Ordering::AcqRel);
-                    if pty_dirty {
-                        self.app.clear_input_render_bypass_after_pty_dirty();
-                    }
-                    if pty_dirty {
-                        crate::render_prof::event("render.attempt.pty_dirty");
-                    }
-                    if needs_full_render {
-                        crate::render_prof::event("retained_gate.needs_full_render");
-                    } else if !pty_dirty {
-                        crate::render_prof::event("retained_gate.not_pty_dirty");
-                    }
-                    let rendered_focused_latency = pty_dirty
-                        && !needs_full_render
-                        && self.focused_latency_active(now)
-                        && self.render_focused_latency_update_and_stream(now);
-                    let rendered_retained = !rendered_focused_latency
-                        && pty_dirty
-                        && !needs_full_render
-                        && self.render_retained_pty_update_and_stream();
-                    if !rendered_retained {
-                        if rendered_focused_latency {
-                            crate::render_prof::event("focused_latency.rendered");
-                        } else {
-                            crate::render_prof::event("full_render.invoke");
-                            self.render_and_stream();
-                        }
-                    }
-                    if !rendered_focused_latency {
-                        self.clear_latency_background_dirty();
-                    }
+                    self.render_pending(now, needs_full_render);
                 });
                 self.app.last_render_at = Some(now);
                 if rendered.is_none() {
@@ -685,11 +655,8 @@ impl HeadlessServer {
                         needs_full_render = true;
                     }
                 }
-                LoopEvent::RenderRequested => {
-                    if self.app.render_dirty.load(Ordering::Acquire) {
-                        needs_render = true;
-                    }
-                }
+                // The next iteration decides whether a client can see the output.
+                LoopEvent::RenderRequested => {}
             });
             if handled.is_none() {
                 self.recover_from_panic(&mut panics, PanicPhase::Events)?;
@@ -1542,7 +1509,8 @@ impl HeadlessServer {
                 if let Err(err) = runtime.try_send_bytes(Bytes::from(payload)) {
                     warn!(client_id, terminal_id = %terminal_id, err = %err, "terminal attach clipboard image paste failed");
                 } else {
-                    self.app.arm_input_render_bypass();
+                    let terminal_id = terminal_id.clone();
+                    self.app.arm_input_render_bypass_for_terminal(&terminal_id);
                 }
             }
             return true;
@@ -1583,7 +1551,10 @@ impl HeadlessServer {
         match apply_terminal_attach_scroll(
             runtime, source, direction, lines, column, row, modifiers,
         ) {
-            Ok(()) => self.app.arm_input_render_bypass(),
+            Ok(()) => {
+                let terminal_id = terminal_id.clone();
+                self.app.arm_input_render_bypass_for_terminal(&terminal_id);
+            }
             Err(err) => {
                 warn!(client_id, terminal_id = %terminal_id, err = %err, "terminal attach scroll failed");
             }
@@ -2040,7 +2011,7 @@ impl HeadlessServer {
                                 client
                                     .record_debug_forwarded_terminal_ids(vec![terminal_id.clone()]);
                             }
-                            self.app.arm_input_render_bypass();
+                            self.app.arm_input_render_bypass_for_terminal(&terminal_id);
                         }
                     }
                     return false;
@@ -2499,14 +2470,23 @@ impl HeadlessServer {
 
     /// Renders the current state to client-sized virtual buffers and streams
     /// frames to all connected clients.
-    fn render_focused_latency_update_and_stream(&mut self, now: Instant) -> bool {
+    fn render_focused_latency_update_and_stream(&mut self, now: Instant) -> FocusedRender {
         crate::render_prof::event("focused_latency.attempt");
         let focused_started = crate::render_prof::timer();
         macro_rules! focused_fallback {
             ($reason:literal) => {{
                 crate::render_prof::event(concat!("focused_latency_fallback.", $reason));
                 crate::render_prof::duration_since("focused_latency.total", focused_started);
-                return false;
+                return FocusedRender::TryRetained;
+            }};
+        }
+        // Collected patches are gone from the panes, so the retained path would
+        // find nothing left to draw.
+        macro_rules! focused_needs_full {
+            ($reason:literal) => {{
+                crate::render_prof::event(concat!("focused_latency_fallback.", $reason));
+                crate::render_prof::duration_since("focused_latency.total", focused_started);
+                return FocusedRender::NeedsFull;
             }};
         }
         macro_rules! focused_success {
@@ -2514,7 +2494,7 @@ impl HeadlessServer {
                 crate::render_prof::event("focused_latency.success");
                 crate::render_prof::event(concat!("focused_latency_success.", $reason));
                 crate::render_prof::duration_since("focused_latency.total", focused_started);
-                return true;
+                return FocusedRender::Done;
             }};
         }
 
@@ -2614,10 +2594,10 @@ impl HeadlessServer {
         let mut changed = false;
         if let Some(patch) = focused_patch {
             if dirty_patch_intersects_hyperlinks(canonical_frame, focused_info.inner_rect, &patch) {
-                focused_fallback!("focused_hyperlink_intersection");
+                focused_needs_full!("focused_hyperlink_intersection");
             }
             if !apply_terminal_dirty_patch(&mut frame, focused_info.inner_rect, patch) {
-                focused_fallback!("focused_patch_apply_failed");
+                focused_needs_full!("focused_patch_apply_failed");
             }
             changed = true;
         }
@@ -2661,10 +2641,10 @@ impl HeadlessServer {
                 }
                 Some(crate::pane::TerminalDirtyPatchOutcome::Patch(patch)) => {
                     if dirty_patch_intersects_hyperlinks(canonical_frame, info.inner_rect, &patch) {
-                        focused_fallback!("background_hyperlink_intersection");
+                        focused_needs_full!("background_hyperlink_intersection");
                     }
                     if !apply_terminal_dirty_patch(&mut frame, info.inner_rect, patch) {
-                        focused_fallback!("background_patch_apply_failed");
+                        focused_needs_full!("background_patch_apply_failed");
                     }
                     changed = true;
                     crate::render_prof::event("focused_latency.background_patch");
@@ -2737,7 +2717,7 @@ impl HeadlessServer {
             self.latency_critical_client_id = None;
             focused_success!("sent");
         }
-        focused_fallback!("send_failed");
+        focused_needs_full!("send_failed");
     }
 
     fn render_retained_pty_update_and_stream(&mut self) -> bool {
@@ -3116,20 +3096,24 @@ impl HeadlessServer {
             let (cols, rows) = self.effective_size;
             let area = Rect::new(0, 0, cols, rows);
             let resize_panes = self.app.state.view.pane_infos.is_empty();
-            let render_started = crate::render_prof::timer();
-            let _ = crate::server::render_stream::render_virtual_with_runtime_registry(
-                &mut self.app.state,
-                &self.app.terminal_runtimes,
-                area,
-                resize_panes,
-                crate::kitty_graphics::HostCellSize::default(),
-            );
-            crate::render_prof::duration_since("full_render.render_virtual", render_started);
+            if resize_panes {
+                crate::ui::compute_view_with_runtime_registry(
+                    &mut self.app.state,
+                    &self.app.terminal_runtimes,
+                    area,
+                );
+            } else {
+                crate::ui::compute_view_without_resizing_panes(
+                    &mut self.app.state,
+                    &self.app.terminal_runtimes,
+                    area,
+                );
+            }
             self.app.full_redraw_pending = false;
             crate::render_prof::duration_since("full_render.total", full_started);
             debug!(
                 cols,
-                rows, resize_panes, "rendered virtual frame with no attached clients"
+                rows, resize_panes, "updated the layout with no attached clients"
             );
             return;
         }
@@ -3775,7 +3759,7 @@ mod tests {
         }
     }
 
-    fn test_workspace(name: &str) -> crate::workspace::Workspace {
+    pub(super) fn test_workspace(name: &str) -> crate::workspace::Workspace {
         let mut workspace = crate::workspace::Workspace::test_new(name);
         if let Some(tab) = workspace.tabs.get_mut(0) {
             tab.custom_name = Some(name.to_string());
@@ -3796,8 +3780,8 @@ mod tests {
             .expect("decode server message")
     }
 
-    struct ReceivedFrame {
-        frame: FrameData,
+    pub(super) struct ReceivedFrame {
+        pub(super) frame: FrameData,
         debug_timing: Option<FrameDebugTiming>,
     }
 
@@ -3835,7 +3819,7 @@ mod tests {
         }
     }
 
-    fn read_server_frame(bytes: Vec<u8>) -> ReceivedFrame {
+    pub(super) fn read_server_frame(bytes: Vec<u8>) -> ReceivedFrame {
         match read_server_message(bytes) {
             ServerMessage::Frame(update) => ReceivedFrame::new(update),
             other => panic!("expected frame, got {other:?}"),
@@ -4129,11 +4113,27 @@ mod tests {
         assert!(server.app.event_rx.try_recv().is_err());
     }
 
-    fn test_client_writer() -> (ClientWriter, ControlReceiver, RenderReceiver) {
+    pub(super) fn test_client_writer() -> (ClientWriter, ControlReceiver, RenderReceiver) {
         split_channel()
     }
 
-    fn retained_test_server(
+    /// Puts `terminal_id` in the only pane of a new session.
+    fn show_terminal_in_a_session(
+        server: &mut HeadlessServer,
+        terminal_id: &crate::terminal::TerminalId,
+    ) -> crate::layout::PaneId {
+        let mut workspace = test_workspace("test");
+        let pane_id = workspace.focused_pane_id().expect("focused pane");
+        workspace.tabs[0]
+            .panes
+            .get_mut(&pane_id)
+            .expect("pane")
+            .attached_terminal_id = terminal_id.clone();
+        server.app.state.sessions = vec![workspace];
+        pane_id
+    }
+
+    pub(super) fn retained_test_server(
         initial_screen: &[u8],
     ) -> (HeadlessServer, RenderReceiver, crate::layout::PaneId) {
         retained_test_server_with_size(initial_screen, (80, 24))
@@ -4390,7 +4390,10 @@ mod tests {
 
             let render_started = Instant::now();
             assert!(
-                server.render_focused_latency_update_and_stream(Instant::now()),
+                matches!(
+                    server.render_focused_latency_update_and_stream(Instant::now()),
+                    FocusedRender::Done
+                ),
                 "{label} frame {frame_index} should use focused latency path"
             );
             stats
@@ -5882,6 +5885,7 @@ next_tab = ""
             .app
             .terminal_runtimes
             .insert(terminal_id.clone(), runtime);
+        let pane_id = show_terminal_in_a_session(&mut server, &terminal_id);
         server.clients.insert(
             7,
             ClientConnection::new_with_mode(
@@ -5925,7 +5929,7 @@ next_tab = ""
                 .offset_from_bottom,
             12
         );
-        assert!(server.app.input_render_bypass_pending);
+        assert_eq!(server.app.input_render_bypass, Some(pane_id));
 
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
@@ -6154,7 +6158,11 @@ next_tab = ""
             terminal_id.clone(),
             crate::terminal::TerminalState::new(terminal_id.clone(), "/tmp".into()),
         );
-        server.app.terminal_runtimes.insert(terminal_id, runtime);
+        server
+            .app
+            .terminal_runtimes
+            .insert(terminal_id.clone(), runtime);
+        let pane_id = show_terminal_in_a_session(&mut server, &terminal_id);
         server.clients.insert(
             1,
             ClientConnection::new_with_mode(
@@ -6182,7 +6190,7 @@ next_tab = ""
             .unwrap();
 
         assert!(!server.drain_server_events());
-        assert!(server.app.input_render_bypass_pending);
+        assert_eq!(server.app.input_render_bypass, Some(pane_id));
         assert_eq!(input_rx.try_recv().unwrap(), Bytes::from_static(b"a"));
         assert_eq!(input_rx.try_recv().unwrap(), Bytes::from_static(b"b"));
         assert!(input_rx.try_recv().is_err());
@@ -7559,7 +7567,7 @@ next_tab = ""
 
         assert!(!server.handle_server_event(test_client_input(1, b"j".to_vec())));
         assert_eq!(input_rx.try_recv().unwrap(), Bytes::from_static(b"j"));
-        assert!(server.app.input_render_bypass_pending);
+        assert!(server.app.input_render_bypass.is_some());
 
         server.render_and_stream();
         assert!(client_rx.try_recv().is_err());
@@ -7616,7 +7624,7 @@ next_tab = ""
 
         assert!(!server.handle_server_event(test_client_input(1, mouse_input.into_bytes())));
         assert!(!input_rx.try_recv().unwrap().is_empty());
-        assert!(server.app.input_render_bypass_pending);
+        assert!(server.app.input_render_bypass.is_some());
 
         server.render_and_stream();
         assert!(client_rx.try_recv().is_err());

@@ -1,5 +1,3 @@
-use std::sync::atomic::Ordering;
-
 use super::App;
 
 impl App {
@@ -41,7 +39,7 @@ impl App {
             runtime.apply_host_terminal_theme(self.state.host_terminal_theme);
         }
 
-        self.render_dirty.store(true, Ordering::Release);
+        self.render_dirty.request_everything();
         self.render_notify.notify_one();
     }
 }
