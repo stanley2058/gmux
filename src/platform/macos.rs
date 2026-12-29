@@ -461,13 +461,13 @@ pub fn write_clipboard(bytes: &[u8]) -> bool {
 }
 
 pub fn open_url(url: &str) -> std::io::Result<()> {
-    Command::new("open")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    Ok(())
+    super::spawn_and_reap(
+        Command::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
 }
 
 pub fn read_clipboard_image() -> Option<ClipboardImage> {

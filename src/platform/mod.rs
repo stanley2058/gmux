@@ -91,6 +91,9 @@ pub(crate) fn read_limited_reader(
     }
 }
 
+mod reap;
+pub use reap::spawn_and_reap;
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
