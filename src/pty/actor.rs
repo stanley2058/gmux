@@ -18,6 +18,8 @@ use crate::pty::{fd, write_queue::WriteQueue};
 const POLL_FOREVER: i32 = -1;
 const ACTOR_WRITE_CHUNK_BUDGET_PER_TURN: usize = 8;
 const ACTOR_WRITE_BYTE_BUDGET_PER_TURN: usize = 64 * 1024;
+/// Replies to terminal queries kept for a program that is not reading them.
+const MAX_PENDING_RESPONSE_BYTES: usize = 1024 * 1024;
 const HANDOFF_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,6 +323,7 @@ impl PtyIoActor {
                 ActorState::Running
             },
             pending_writes: VecDeque::new(),
+            pending_response_bytes: 0,
             current_write_offset: 0,
             write_blocked: false,
             wake_read_fd: wake_pipe.read_fd,
@@ -355,6 +358,7 @@ struct PtyIoActorRunner {
     control_rx: std_mpsc::Receiver<PtyIoControlCommand>,
     state: ActorState,
     pending_writes: VecDeque<PendingWrite>,
+    pending_response_bytes: usize,
     current_write_offset: usize,
     /// The PTY took no more input, and has not become writable since.
     write_blocked: bool,
@@ -473,7 +477,7 @@ impl PtyIoActorRunner {
             }
             PtyIoControlCommand::ReleaseAfterCommit(reply) => {
                 self.state = ActorState::Released;
-                self.pending_writes.clear();
+                self.clear_pending_writes();
                 let _ = reply.send(Ok(()));
                 return true;
             }
@@ -571,15 +575,35 @@ impl PtyIoActorRunner {
         if self.state == ActorState::Released {
             return;
         }
-        self.pending_writes.extend(
-            terminal_responses
-                .into_iter()
-                .filter(|bytes| !bytes.is_empty())
-                .map(|bytes| PendingWrite {
-                    bytes,
-                    source: PendingWriteSource::TerminalResponse,
-                }),
-        );
+        for bytes in terminal_responses {
+            if bytes.is_empty() {
+                continue;
+            }
+            if self.pending_response_bytes + bytes.len() > MAX_PENDING_RESPONSE_BYTES {
+                debug!(pane = self.pane_id, "dropped a terminal reply nobody reads");
+                continue;
+            }
+            self.pending_response_bytes += bytes.len();
+            self.pending_writes.push_back(PendingWrite {
+                bytes,
+                source: PendingWriteSource::TerminalResponse,
+            });
+        }
+    }
+
+    fn finish_current_write(&mut self) {
+        if let Some(write) = self.pending_writes.pop_front() {
+            if write.source == PendingWriteSource::TerminalResponse {
+                self.pending_response_bytes -= write.bytes.len();
+            }
+        }
+        self.current_write_offset = 0;
+    }
+
+    fn clear_pending_writes(&mut self) {
+        self.pending_writes.clear();
+        self.pending_response_bytes = 0;
+        self.current_write_offset = 0;
     }
 
     /// Writes a bounded amount. User input is taken from the shared queue only
@@ -599,8 +623,7 @@ impl PtyIoActorRunner {
                 break;
             };
             if self.current_write_offset >= write.bytes.len() {
-                self.pending_writes.pop_front();
-                self.current_write_offset = 0;
+                self.finish_current_write();
                 continue;
             }
 
@@ -626,8 +649,7 @@ impl PtyIoActorRunner {
                     written_bytes = written_bytes.saturating_add(written);
                     self.current_write_offset += written;
                     if self.current_write_offset >= write.bytes.len() {
-                        self.pending_writes.pop_front();
-                        self.current_write_offset = 0;
+                        self.finish_current_write();
                         completed_chunks += 1;
                     }
                 }
@@ -638,8 +660,7 @@ impl PtyIoActorRunner {
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => return,
                 Err(err) => {
                     warn!(pane = self.pane_id, err = %err, "PTY actor write failed");
-                    self.pending_writes.clear();
-                    self.current_write_offset = 0;
+                    self.clear_pending_writes();
                     return;
                 }
             }
@@ -934,6 +955,7 @@ mod tests {
             control_rx,
             state: ActorState::Running,
             pending_writes: VecDeque::new(),
+            pending_response_bytes: 0,
             current_write_offset: 0,
             write_blocked: false,
             wake_read_fd: fd::create_wake_pipe().expect("wake pipe").read_fd,
@@ -977,6 +999,7 @@ mod tests {
             control_rx,
             state: ActorState::Running,
             pending_writes: VecDeque::new(),
+            pending_response_bytes: 0,
             current_write_offset: 0,
             write_blocked: false,
             wake_read_fd: fd::create_wake_pipe().expect("wake pipe").read_fd,
@@ -1004,6 +1027,49 @@ mod tests {
         assert_eq!(&buf, b"x");
         assert!(runner.pending_writes.is_empty());
         assert_eq!(runner.current_write_offset, 0);
+    }
+
+    #[test]
+    fn replies_to_a_program_that_never_reads_stay_bounded_and_input_survives() {
+        let (actor_socket, mut peer) = UnixStream::pair().expect("socket pair");
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("peer timeout");
+        actor_socket
+            .set_nonblocking(true)
+            .expect("actor socket nonblocking");
+        let (read_tx, read_rx) = std_mpsc::channel();
+        let reply = Bytes::from(vec![b'r'; 64 * 1024]);
+        let handle = PtyIoActor::spawn(PtyIoActorConfig {
+            pane_id: 1,
+            master_fd: OwnedFd::from(actor_socket),
+            initially_quiesced: false,
+            debug_timings: test_debug_timings(),
+            on_read: Box::new(move |_| {
+                read_tx.send(()).expect("test is listening");
+                PtyReadResult {
+                    terminal_responses: vec![reply.clone(); 100],
+                }
+            }),
+            on_reader_exit: None,
+        })
+        .expect("actor spawn");
+
+        peer.write_all(b"queries").expect("write to actor");
+        read_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("actor reads the queries");
+        handle
+            .try_write_user_input(Bytes::from_static(b"typed"))
+            .expect("input is accepted");
+
+        let mut received = Vec::new();
+        let mut buf = vec![0; 64 * 1024];
+        while !received.ends_with(b"typed") {
+            let read = peer.read(&mut buf).expect("typed input arrives");
+            received.extend_from_slice(&buf[..read]);
+        }
+        assert_eq!(received.len(), MAX_PENDING_RESPONSE_BYTES + b"typed".len());
+        handle.shutdown();
     }
 
     #[test]
@@ -1277,6 +1343,7 @@ mod tests {
             control_rx,
             state: ActorState::Running,
             pending_writes: VecDeque::new(),
+            pending_response_bytes: 0,
             current_write_offset: 0,
             write_blocked: false,
             wake_read_fd: fd::create_wake_pipe().expect("wake pipe").read_fd,
