@@ -12,6 +12,8 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::layout::PaneId;
 use crate::protocol::{self, CellData};
+#[cfg(unix)]
+use crate::server::handoff_screens::{PaneScreens, PrimaryScreen, PrimaryScreenLayout};
 
 use super::{
     input::{
@@ -194,8 +196,9 @@ impl PaneTerminal {
         self.ghostty.visible_ansi()
     }
 
-    pub fn handoff_alternate_screen_ansi(&self) -> String {
-        self.ghostty.handoff_alternate_screen_ansi()
+    #[cfg(unix)]
+    pub fn handoff_screens(&self) -> PaneScreens {
+        self.ghostty.handoff_screens()
     }
 
     pub fn recent_text(&self, lines: usize) -> String {
@@ -605,6 +608,28 @@ impl GhosttyPaneTerminal {
         }
     }
 
+    /// Fills the primary screen of a new terminal. It must still be active.
+    #[cfg(unix)]
+    pub fn seed_handoff_primary_screen(&self, screen: &PrimaryScreen) {
+        self.seed_history_ansi(&screen.ansi);
+        let Some(layout) = screen.layout else {
+            return;
+        };
+        let Ok(mut core) = self.core.lock() else {
+            return;
+        };
+        let (Ok(rows), Ok(total_rows)) = (core.terminal.rows(), core.terminal.total_rows()) else {
+            return;
+        };
+        // Without scrollback the row count never grows past the screen.
+        let missing_rows = layout.total_rows.saturating_sub(total_rows);
+        let mut ansi = format!("\x1b[m\x1b[{rows};1H");
+        ansi.extend(std::iter::repeat_n('\n', missing_rows));
+        let (column, row) = layout.cursor;
+        ansi.push_str(&format!("\x1b[{};{}H", row + 1, column + 1));
+        core.terminal.write(ansi.as_bytes());
+    }
+
     pub fn seed_handoff_alternate_screen_ansi(&self, ansi: &str) {
         if ansi.is_empty() {
             return;
@@ -615,6 +640,8 @@ impl GhosttyPaneTerminal {
         if core.terminal.active_screen().ok() != Some(crate::ghostty::ActiveScreen::Alternate) {
             core.terminal.write(b"\x1b[?1049h");
         }
+        // Entering the screen kept the position of the primary cursor.
+        core.terminal.write(b"\x1b[H");
         core.terminal.write(ansi.as_bytes());
         if let Ok(mut key_encoder) = self.key_encoder.lock() {
             key_encoder.set_from_terminal(&core.terminal);
@@ -1008,12 +1035,47 @@ impl GhosttyPaneTerminal {
             .unwrap_or_default()
     }
 
-    pub fn handoff_alternate_screen_ansi(&self) -> String {
-        self.core
-            .lock()
+    /// Everything needed to rebuild both screens in another process. Output must
+    /// be paused, because the primary screen is briefly made active to read it.
+    #[cfg(unix)]
+    pub fn handoff_screens(&self) -> PaneScreens {
+        let Ok(mut core) = self.core.lock() else {
+            return PaneScreens::default();
+        };
+        let terminal = &mut core.terminal;
+        if terminal.active_screen().ok() != Some(crate::ghostty::ActiveScreen::Alternate) {
+            return PaneScreens {
+                primary: handoff_primary_screen(&core),
+                alternate: None,
+            };
+        }
+
+        let mut alternate = terminal
+            .read_ansi_terminal_snapshot()
             .ok()
-            .and_then(|core| core.terminal.read_ansi_terminal_snapshot().ok())
-            .unwrap_or_default()
+            .filter(|ansi| !ansi.trim().is_empty());
+        // The snapshot restores tab stops last, which moves the cursor. In
+        // origin mode the position would be relative to an unknown region.
+        if let (Some(ansi), Ok((column, row)), Ok(false)) = (
+            alternate.as_mut(),
+            terminal.cursor_position(),
+            terminal.mode_get(crate::ghostty::MODE_ORIGIN),
+        ) {
+            ansi.push_str(&format!("\x1b[{};{}H", row + 1, column + 1));
+        }
+        let legacy_mode = terminal
+            .mode_get(crate::ghostty::MODE_ALTERNATE_SCREEN_LEGACY)
+            .unwrap_or(false);
+        // Mode 47 switches without erasing. It carries the cursor along, so the
+        // alternate one is saved here, and the primary one is taken from what
+        // the application saved when it entered the alternate screen.
+        terminal.write(b"\x1b7\x1b[?47l\x1b8");
+        let primary = handoff_primary_screen(&core);
+        core.terminal.write(b"\x1b[?47h\x1b8");
+        let _ = core
+            .terminal
+            .mode_set(crate::ghostty::MODE_ALTERNATE_SCREEN_LEGACY, legacy_mode);
+        PaneScreens { primary, alternate }
     }
 
     #[cfg(test)]
@@ -1511,6 +1573,25 @@ fn ghostty_visible_text(core: &mut GhosttyPaneCore) -> Result<String, crate::gho
     }
     trim_trailing_blank_rows(&mut lines);
     Ok(lines_to_text(lines))
+}
+
+#[cfg(unix)]
+fn handoff_primary_screen(core: &GhosttyPaneCore) -> Option<PrimaryScreen> {
+    let ansi = ghostty_recent_ansi(core, usize::MAX, true).ok()?;
+    if ansi.trim().is_empty() {
+        return None;
+    }
+    let layout = core
+        .terminal
+        .total_rows()
+        .and_then(|total_rows| {
+            Ok(PrimaryScreenLayout {
+                total_rows,
+                cursor: core.terminal.cursor_position()?,
+            })
+        })
+        .ok();
+    Some(PrimaryScreen { ansi, layout })
 }
 
 fn ghostty_visible_ansi(core: &GhosttyPaneCore) -> Result<String, crate::ghostty::Error> {
@@ -2554,6 +2635,86 @@ mod tests {
         let key = crate::input::parse_terminal_key_sequence("\x1b[13;2u").unwrap();
         let encoded = pane.encode_terminal_key(key, crate::input::KeyboardProtocol::Legacy);
         assert_eq!(encoded, b"\x1b[27;2;13~");
+    }
+
+    #[cfg(unix)]
+    fn handoff_test_terminal(rows: u16, bytes: &[u8]) -> GhosttyPaneTerminal {
+        let (tx, _rx) = mpsc::channel(4);
+        let mut terminal = crate::ghostty::Terminal::new(40, rows, 1_000_000).unwrap();
+        terminal.write(bytes);
+        GhosttyPaneTerminal::new(terminal, tx).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn screen_state(pane: &GhosttyPaneTerminal) -> (String, String, usize, (u16, u16)) {
+        let core = pane.core.lock().unwrap();
+        let text = ghostty_recent_text(&core, usize::MAX).unwrap();
+        let total_rows = core.terminal.total_rows().unwrap();
+        let cursor = core.terminal.cursor_position().unwrap();
+        drop(core);
+        (pane.visible_text(), text, total_rows, cursor)
+    }
+
+    #[cfg(unix)]
+    fn rebuilt_from_handoff(source: &GhosttyPaneTerminal, rows: u16) -> GhosttyPaneTerminal {
+        let screens = source.handoff_screens();
+        let restored = handoff_test_terminal(rows, b"");
+        restored.seed_handoff_primary_screen(screens.primary.as_ref().unwrap());
+        restored.seed_handoff_input_state(source.input_state().unwrap());
+        if let Some(alternate) = &screens.alternate {
+            restored.seed_handoff_alternate_screen_ansi(alternate);
+        }
+        restored
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handoff_keeps_the_primary_screen_in_place() {
+        let lines: String = (0..200)
+            .map(|line| format!("history line {line}\r\n"))
+            .collect();
+        for tail in [
+            "$ prompt",
+            "$ \x1b[2J\x1b[Hcleared\r\n$ ",
+            "status\x1b[2;5H",
+            "a line that is longer than the forty columns of this terminal\r\n",
+        ] {
+            let source = handoff_test_terminal(6, format!("{lines}{tail}").as_bytes());
+
+            let restored = rebuilt_from_handoff(&source, 6);
+
+            assert_eq!(screen_state(&restored), screen_state(&source), "{tail:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handoff_keeps_the_primary_screen_behind_an_alternate_one() {
+        let lines: String = (0..200)
+            .map(|line| format!("history line {line}\r\n"))
+            .collect();
+        let source = handoff_test_terminal(
+            6,
+            format!("{lines}$ editor\x1b[?1049h\x1b[2J\x1b[3;4Hediting").as_bytes(),
+        );
+        let before = screen_state(&source);
+
+        let restored = rebuilt_from_handoff(&source, 6);
+
+        assert_eq!(
+            screen_state(&source),
+            before,
+            "reading must not disturb the source"
+        );
+        assert_eq!(screen_state(&restored), before);
+        for pane in [&source, &restored] {
+            pane.core.lock().unwrap().terminal.write(b"\x1b[?1049l");
+        }
+        let (visible, history, total_rows, _) = screen_state(&source);
+        assert!(visible.contains("$ editor"));
+        assert!(history.contains("history line 0\n"));
+        assert_eq!(total_rows, 201);
+        assert_eq!(screen_state(&restored), screen_state(&source));
     }
 
     #[test]

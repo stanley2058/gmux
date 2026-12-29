@@ -352,42 +352,6 @@ impl Drop for PaneRuntime {
     }
 }
 
-#[cfg(unix)]
-fn truncate_handoff_replay(
-    replay: String,
-    max_bytes: usize,
-    pane_id: PaneId,
-    replay_kind: &str,
-) -> String {
-    if replay.len() <= max_bytes {
-        return replay;
-    }
-    let original_len = replay.len();
-    let mut start = replay.len().saturating_sub(max_bytes);
-    while !replay.is_char_boundary(start) {
-        start += 1;
-    }
-    let Some(newline_offset) = replay[start..].find('\n') else {
-        eprintln!(
-            "WARNING: gmux live handoff dropped {replay_kind} replay for pane {}: \
-             original {original_len} bytes exceeds {max_bytes} byte cap and no complete line fit; \
-             restored pane screen may be incomplete",
-            pane_id.raw()
-        );
-        return String::new();
-    };
-    start += newline_offset + 1;
-    let truncated = replay[start..].to_owned();
-    eprintln!(
-        "WARNING: gmux live handoff truncated {replay_kind} replay for pane {}: \
-         original {original_len} bytes exceeds {max_bytes} byte cap; replaying {} bytes; \
-         restored pane screen may be incomplete",
-        pane_id.raw(),
-        truncated.len()
-    );
-    truncated
-}
-
 fn pane_shell(configured_shell: &str) -> String {
     pane_shell_from(configured_shell, std::env::var("SHELL").ok())
 }
@@ -597,47 +561,15 @@ impl PaneRuntime {
             keyboard_protocol_ansi: self.terminal.kitty_keyboard_state_ansi(),
             input_state: self.input_state(),
             initial_history_ansi: None,
-            initial_alternate_screen_ansi: self.handoff_alternate_screen_ansi(),
+            initial_alternate_screen_ansi: None,
         }
     }
 
+    /// Both screens with their complete scrollback. Only valid while the reader
+    /// is paused for a handoff.
     #[cfg(unix)]
-    pub fn handoff_alternate_screen_ansi(&self) -> Option<String> {
-        if !self
-            .terminal
-            .input_state()
-            .is_some_and(|input_state| input_state.alternate_screen)
-        {
-            return None;
-        }
-        let ansi = self.terminal.handoff_alternate_screen_ansi();
-        (!ansi.trim().is_empty()).then(|| {
-            truncate_handoff_replay(
-                ansi,
-                crate::server::handoff::MAX_ALT_SCREEN_REPLAY_BYTES_PER_PANE,
-                self.pane_id,
-                "alternate-screen",
-            )
-        })
-    }
-
-    #[cfg(unix)]
-    pub fn handoff_history_ansi(&self) -> Option<String> {
-        if self
-            .terminal
-            .input_state()
-            .is_some_and(|input_state| input_state.alternate_screen)
-        {
-            return None;
-        }
-        self.history_source().read().map(|history| {
-            truncate_handoff_replay(
-                history,
-                crate::server::handoff::MAX_HISTORY_REPLAY_BYTES_PER_PANE,
-                self.pane_id,
-                "primary-history",
-            )
-        })
+    pub fn handoff_screens(&self) -> crate::server::handoff_screens::PaneScreens {
+        self.terminal.handoff_screens()
     }
 
     pub fn apply_host_terminal_theme(&self, theme: crate::terminal_theme::TerminalTheme) {
@@ -821,7 +753,11 @@ impl PaneRuntime {
         render_notify: Arc<Notify>,
         render_dirty: Arc<AtomicBool>,
     ) -> std::io::Result<Self> {
-        let crate::handoff_runtime::ImportedHandoffRuntime { master_fd, state } = import;
+        let crate::handoff_runtime::ImportedHandoffRuntime {
+            master_fd,
+            state,
+            screens,
+        } = import;
         let crate::handoff_runtime::HandoffRuntimeState {
             pane_id,
             child_pid,
@@ -836,10 +772,6 @@ impl PaneRuntime {
             initial_alternate_screen_ansi,
         } = state;
         let pane_id = PaneId::from_raw(pane_id);
-        use std::os::fd::FromRawFd;
-
-        let master_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(master_fd) };
-
         let (response_tx, _response_rx) = mpsc::channel::<Bytes>(1);
         let mut terminal = crate::ghostty::Terminal::new(cols, rows, scrollback_limit_bytes)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -853,6 +785,16 @@ impl PaneRuntime {
         }
         let pane_terminal = GhosttyPaneTerminal::new(terminal, response_tx.clone())?;
         pane_terminal.apply_host_terminal_theme(host_terminal_theme);
+        let (initial_history_ansi, initial_alternate_screen_ansi) = match screens {
+            Some(screens) => {
+                let screens = screens.read()?;
+                if let Some(primary) = &screens.primary {
+                    pane_terminal.seed_handoff_primary_screen(primary);
+                }
+                (None, screens.alternate)
+            }
+            None => (initial_history_ansi, initial_alternate_screen_ansi),
+        };
         let handoff_input_state = input_state;
         if let Some(input_state) = input_state {
             pane_terminal.seed_handoff_input_state(input_state);
@@ -2031,49 +1973,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handoff_history_ansi_captures_primary_screen() {
-        let runtime =
-            PaneRuntime::test_with_scrollback_bytes(40, 5, 4096, b"handoff-primary-history\r\n");
-
-        let history = runtime.handoff_history_ansi().unwrap();
-
-        assert!(history.contains("handoff-primary-history"));
-    }
-
-    #[tokio::test]
-    async fn handoff_history_ansi_skips_alternate_screen() {
-        let runtime = PaneRuntime::test_with_scrollback_bytes(
-            40,
-            5,
-            4096,
-            b"primary\r\n\x1b[?1049halt-screen",
-        );
-
-        assert!(runtime.handoff_history_ansi().is_none());
-    }
-
-    #[tokio::test]
-    async fn handoff_runtime_state_captures_alternate_screen_contents() {
-        let runtime = PaneRuntime::test_with_scrollback_bytes(
-            40,
-            5,
-            4096,
-            b"primary\r\n\x1b[?1049h\x1b[2JHANDOFF-ALT\x1b[?1002h\x1b[?1006h",
-        );
-
-        let pane = runtime.handoff_runtime_state(12);
-
-        assert!(pane
-            .input_state
-            .is_some_and(|input_state| input_state.alternate_screen));
-        assert_eq!(pane.initial_history_ansi, None);
-        assert!(pane
-            .initial_alternate_screen_ansi
-            .as_deref()
-            .is_some_and(|ansi| ansi.contains("HANDOFF-ALT")));
-    }
-
-    #[tokio::test]
     async fn handoff_runtime_state_captures_terminal_input_state() {
         let runtime = PaneRuntime::test_with_screen_bytes(
             80,
@@ -2096,37 +1995,6 @@ mod tests {
                 mouse_alternate_scroll: true,
                 modify_other_keys: true,
             })
-        );
-    }
-
-    #[test]
-    fn truncate_handoff_replay_keeps_recent_utf8_boundary() {
-        let history = format!("old\n{}\nrecent\n", "é".repeat(8));
-
-        let truncated = truncate_handoff_replay(history, 20, PaneId::from_raw(7), "test-history");
-
-        assert_eq!(truncated, "recent\n");
-        assert!(truncated.is_char_boundary(0));
-    }
-
-    #[test]
-    fn truncate_handoff_replay_drops_partial_long_line() {
-        let history = format!("old\n{}", "x".repeat(64));
-
-        let truncated = truncate_handoff_replay(history, 12, PaneId::from_raw(7), "test-history");
-
-        assert!(truncated.is_empty());
-    }
-
-    #[test]
-    fn handoff_alt_screen_replay_cap_is_larger_than_history_cap() {
-        assert_eq!(
-            crate::server::handoff::MAX_HISTORY_REPLAY_BYTES_PER_PANE,
-            8 * 1024
-        );
-        assert_eq!(
-            crate::server::handoff::MAX_ALT_SCREEN_REPLAY_BYTES_PER_PANE,
-            1024 * 1024
         );
     }
 

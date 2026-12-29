@@ -91,6 +91,10 @@ pub(crate) fn read_limited_reader(
     }
 }
 
+#[cfg(unix)]
+mod anonymous_file;
+#[cfg(unix)]
+pub use anonymous_file::anonymous_file;
 mod spawn;
 pub use spawn::{spawn_and_reap, start_new_session};
 mod signals;

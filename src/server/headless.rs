@@ -160,6 +160,8 @@ impl ServerFrameDebugContext {
 const MIN_COLS: u16 = 80;
 const MIN_ROWS: u16 = 24;
 
+/// Longer than the API server's own write timeout.
+const HANDOFF_RESPONSE_TIMEOUT: Duration = Duration::from_secs(6);
 /// Timeout for in-flight API requests during shutdown.
 #[allow(dead_code)]
 const SHUTDOWN_API_TIMEOUT: Duration = Duration::from_secs(5);
@@ -876,16 +878,6 @@ impl HeadlessServer {
                 pane_by_terminal.insert(pane.attached_terminal_id.clone(), pane_id.raw());
             }
         }
-        if pane_by_terminal.len() > crate::server::handoff::MAX_FDS_PER_HANDOFF {
-            let _ = std::fs::remove_file(&socket_path);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "live handoff supports at most {} panes in one update; close panes or restart gmux normally",
-                    crate::server::handoff::MAX_FDS_PER_HANDOFF
-                ),
-            ));
-        }
 
         self.handoff_in_progress = true;
         self.app.release_session_files();
@@ -911,15 +903,33 @@ impl HeadlessServer {
             self.app.state.restore_processes,
         );
 
+        let mut screens_writer =
+            crate::server::handoff_screens::ScreensWriter::new(pane_by_terminal.len());
         let mut handoff_entries = Vec::new();
         for (terminal_id, runtime) in self.app.terminal_runtimes.iter() {
             let Some(pane_id) = pane_by_terminal.get(terminal_id).copied() else {
                 continue;
             };
-            let mut handoff_runtime = runtime.handoff_runtime_state(pane_id);
-            handoff_runtime.initial_history_ansi = runtime.handoff_history_ansi();
+            let screens = runtime.handoff_screens();
+            let handoff_runtime = runtime
+                .handoff_runtime_state(pane_id)
+                .with_recent_screens(&screens);
             handoff_entries.push((terminal_id.clone(), handoff_runtime));
+            screens_writer = screens_writer.and_then(|mut writer| {
+                writer.push(pane_id, &screens)?;
+                Ok(writer)
+            });
         }
+        let (screens_file, screens_entries) = match screens_writer {
+            Ok(writer) => {
+                let (file, entries) = writer.finish();
+                (Some(file), Some(entries))
+            }
+            Err(err) => {
+                warn!(err = %err, "handing off only the most recent lines of each pane");
+                (None, None)
+            }
+        };
 
         let panes = handoff_entries
             .iter()
@@ -928,6 +938,7 @@ impl HeadlessServer {
         let manifest = crate::server::handoff::manifest_for(
             snapshot,
             panes,
+            screens_entries,
             params.expected_protocol,
             params.expected_version,
         );
@@ -968,7 +979,8 @@ impl HeadlessServer {
             listener,
             &socket_path,
             &token,
-            &manifest,
+            manifest,
+            screens_file.as_ref(),
         ) {
             Ok(stream) => stream,
             Err(err) => {
@@ -1038,12 +1050,14 @@ impl HeadlessServer {
             runtime.preserve_for_handoff();
         }
         crate::server::handoff::wait_owned_ack(&mut stream);
+        Ok(())
+    }
 
+    fn finish_live_handoff(&mut self) {
         self.shutting_down = true;
         self.app.state.should_quit = true;
         self.app.no_session = true;
         info!("live handoff completed; old server exiting");
-        Ok(())
     }
 
     #[cfg(not(unix))]
@@ -1576,13 +1590,16 @@ impl HeadlessServer {
                     expected_protocol: None,
                     expected_version: Some(success.version.clone()),
                 };
-                if let Err(err) = self.perform_live_handoff(params) {
-                    self.app
-                        .handle_internal_event(AppEvent::UpdateInstallFinished(
-                            crate::update::UpdateInstallResult::Failed {
-                                message: format!("updated binary but relaunch failed: {err}"),
-                            },
-                        ));
+                match self.perform_live_handoff(params) {
+                    Ok(()) => self.finish_live_handoff(),
+                    Err(err) => {
+                        self.app
+                            .handle_internal_event(AppEvent::UpdateInstallFinished(
+                                crate::update::UpdateInstallResult::Failed {
+                                    message: format!("updated binary but relaunch failed: {err}"),
+                                },
+                            ));
+                    }
                 }
                 true
             }
@@ -2260,7 +2277,9 @@ impl HeadlessServer {
         }
 
         if let api::schema::Method::ServerLiveHandoff(params) = &msg.request.method {
-            let response = match self.perform_live_handoff(params.clone()) {
+            let result = self.perform_live_handoff(params.clone());
+            let handed_off = result.is_ok();
+            let response = match result {
                 Ok(()) => serde_json::to_string(&api::schema::SuccessResponse {
                     id: msg.request.id,
                     result: api::schema::ResponseResult::Ok {},
@@ -2275,6 +2294,18 @@ impl HeadlessServer {
             }
             .unwrap_or_else(|_| "{}".to_string());
             let _ = msg.respond_to.send(response);
+            if handed_off {
+                // Exiting right away would cut the connection before the
+                // caller learns that the handoff worked.
+                if let Some(written) = msg.response_written {
+                    if written.recv_timeout(HANDOFF_RESPONSE_TIMEOUT)
+                        == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    {
+                        warn!("timed out sending the live handoff response");
+                    }
+                }
+                self.finish_live_handoff();
+            }
             return true;
         }
 
@@ -3680,6 +3711,11 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
     let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let event_hub = api::EventHub::default();
 
+    let mut screens: HashMap<_, _> = received
+        .screens
+        .into_iter()
+        .map(|screens| (screens.pane_id(), screens))
+        .collect();
     let mut imports = HashMap::new();
     for (pane, fd) in received.manifest.panes.into_iter().zip(received.fds) {
         let pane_id = pane.pane_id;
@@ -3688,6 +3724,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             crate::handoff_runtime::ImportedHandoffRuntime {
                 master_fd: fd,
                 state: pane,
+                screens: screens.remove(&pane_id),
             },
         );
     }
@@ -3996,6 +4033,7 @@ mod tests {
                     method: api::schema::Method::ServerStop(api::schema::EmptyParams::default()),
                 },
                 respond_to,
+                response_written: None,
             })
         );
         let response = response_rx

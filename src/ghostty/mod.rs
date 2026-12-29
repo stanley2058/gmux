@@ -154,6 +154,8 @@ pub const MOUSE_FORMAT_SGR: ffi::GhosttyMouseFormat =
     ffi::GhosttyMouseFormat_GHOSTTY_MOUSE_FORMAT_SGR;
 
 pub const MODE_APPLICATION_CURSOR_KEYS: u16 = 1;
+pub const MODE_ORIGIN: u16 = 6;
+pub const MODE_ALTERNATE_SCREEN_LEGACY: u16 = 47;
 pub const MODE_FOCUS_EVENT: u16 = 1004;
 pub const MODE_MOUSE_UTF8: u16 = 1005;
 pub const MODE_MOUSE_SGR: u16 = 1006;
@@ -727,6 +729,14 @@ impl Terminal {
             ffi::GhosttyTerminalScreen_GHOSTTY_TERMINAL_SCREEN_ALTERNATE => ActiveScreen::Alternate,
             _ => ActiveScreen::Primary,
         })
+    }
+
+    /// Zero-based column and row of the cursor on the active screen.
+    pub fn cursor_position(&self) -> Result<(u16, u16), Error> {
+        Ok((
+            self.get_u16(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_X)?,
+            self.get_u16(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_Y)?,
+        ))
     }
 
     pub fn total_rows(&self) -> Result<usize, Error> {

@@ -53,8 +53,8 @@ impl TerminalRuntime {
     }
 
     #[cfg(unix)]
-    pub fn handoff_history_ansi(&self) -> Option<String> {
-        self.0.handoff_history_ansi()
+    pub fn handoff_screens(&self) -> crate::server::handoff_screens::PaneScreens {
+        self.0.handoff_screens()
     }
 
     #[cfg(unix)]

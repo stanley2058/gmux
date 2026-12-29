@@ -218,6 +218,7 @@ fn handle_connection(
             result
         }
         method_body => {
+            let (response_pending, response_written) = std::sync::mpsc::channel::<()>();
             let response = handle_request(
                 Request {
                     id: request_id.clone(),
@@ -225,8 +226,10 @@ fn handle_connection(
                 },
                 api_tx,
                 capabilities,
+                Some(response_written),
             );
             let result = write_text_line_allow_disconnect(&mut stream, &response);
+            drop(response_pending);
             match &result {
                 Ok(()) => crate::logging::api_request_completed(
                     &request_id,
@@ -247,6 +250,7 @@ fn handle_request(
     request: Request,
     api_tx: &ApiRequestSender,
     capabilities: Option<ServerCapabilities>,
+    response_written: Option<std::sync::mpsc::Receiver<()>>,
 ) -> String {
     match request.method {
         Method::Ping(_) => serde_json::to_string(&SuccessResponse {
@@ -261,7 +265,7 @@ fn handle_request(
             r#"{"id":"","error":{"code":"internal_error","message":"failed to encode response"}}"#
                 .to_string()
         }),
-        _ => dispatch_to_app(request, api_tx),
+        _ => dispatch_to_app(request, api_tx, None, response_written),
     }
 }
 
@@ -487,20 +491,26 @@ fn is_connection_closed_error(err: &std::io::Error) -> bool {
     )
 }
 
-fn dispatch_to_app(request: Request, api_tx: &ApiRequestSender) -> String {
-    dispatch_to_app_with_timeout(request, api_tx, None)
-}
-
 pub(super) fn dispatch_to_app_with_timeout(
     request: Request,
     api_tx: &ApiRequestSender,
     timeout: Option<Duration>,
+) -> String {
+    dispatch_to_app(request, api_tx, timeout, None)
+}
+
+fn dispatch_to_app(
+    request: Request,
+    api_tx: &ApiRequestSender,
+    timeout: Option<Duration>,
+    response_written: Option<std::sync::mpsc::Receiver<()>>,
 ) -> String {
     let request_id = request.id.clone();
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     if let Err(err) = api_tx.send(ApiRequestMessage {
         request,
         respond_to,
+        response_written,
     }) {
         return error_response_json(
             request_id,
@@ -670,11 +680,48 @@ mod tests {
             },
             &tx,
             Some(ServerCapabilities { live_handoff: true }),
+            None,
         );
 
         let parsed: SuccessResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(parsed.id, "req_1");
         assert!(matches!(parsed.result, ResponseResult::Pong { .. }));
+    }
+
+    #[test]
+    fn dispatched_request_reports_when_its_response_was_written() {
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .write_all(b"{\"id\":\"req_write\",\"method\":\"tab.list\",\"params\":{}}\n")
+            .unwrap();
+        let connection = std::thread::spawn(move || {
+            handle_connection(
+                server,
+                &api_tx,
+                &EventHub::default(),
+                &Arc::new(AtomicBool::new(true)),
+                None,
+            )
+        });
+
+        let msg = api_rx.blocking_recv().unwrap();
+        let written = msg.response_written.unwrap();
+        assert_eq!(
+            written.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+        msg.respond_to.send("response".into()).unwrap();
+
+        assert_eq!(
+            written.recv_timeout(Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        client.set_nonblocking(true).unwrap();
+        let mut response = String::new();
+        BufReader::new(client).read_line(&mut response).unwrap();
+        assert_eq!(response, "response\n");
+        connection.join().unwrap().unwrap();
     }
 
     #[test]
@@ -686,7 +733,8 @@ mod tests {
         };
 
         let request_for_thread = request.clone();
-        let thread = std::thread::spawn(move || handle_request(request_for_thread, &tx, None));
+        let thread =
+            std::thread::spawn(move || handle_request(request_for_thread, &tx, None, None));
 
         let msg = rx.blocking_recv().unwrap();
         assert_eq!(msg.request.id, "req_2");
