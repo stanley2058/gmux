@@ -279,6 +279,22 @@ impl PaneTerminal {
         self.ghostty.recent_unwrapped_ansi(lines)
     }
 
+    /// The nearest row before or after `row` where a shell prompt starts,
+    /// counted from the top of the scrollback.
+    pub fn prompt_row(&self, row: usize, backward: bool) -> Option<usize> {
+        self.compression.touch();
+        let core = self.ghostty.core.lock().ok()?;
+        let starts_prompt = |row: &usize| {
+            u32::try_from(*row).is_ok_and(|row| core.terminal.row_starts_prompt(row) == Ok(true))
+        };
+        if backward {
+            (0..row).rev().find(starts_prompt)
+        } else {
+            let total = core.terminal.scrollbar().ok()?.total;
+            (row + 1..total).find(starts_prompt)
+        }
+    }
+
     pub fn extract_selection(&self, selection: &crate::selection::Selection) -> Option<String> {
         self.compression.touch();
         self.ghostty.extract_selection(selection)

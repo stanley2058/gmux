@@ -1174,6 +1174,10 @@ impl PaneRuntime {
     }
 
     pub fn extract_selection(&self, selection: &crate::selection::Selection) -> Option<String> {
+    pub fn prompt_row(&self, row: usize, backward: bool) -> Option<usize> {
+        self.terminal.prompt_row(row, backward)
+    }
+
         self.terminal.extract_selection(selection)
     }
 

@@ -266,6 +266,10 @@ impl TerminalRuntime {
         self.0.child_pid()
     }
 
+    pub fn prompt_row(&self, row: usize, backward: bool) -> Option<usize> {
+        self.0.prompt_row(row, backward)
+    }
+
     pub fn extract_selection(&self, selection: &crate::selection::Selection) -> Option<String> {
         self.0.extract_selection(selection)
     }

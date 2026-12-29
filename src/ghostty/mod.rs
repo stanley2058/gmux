@@ -963,6 +963,25 @@ impl Terminal {
         grid_ref_hyperlink_uri(&grid_ref)
     }
 
+    /// Whether a shell marked the row as the start of its prompt with OSC 133.
+    pub fn row_starts_prompt(&self, y: u32) -> Result<bool, Error> {
+        let grid_ref = self.grid_ref(ghostty_screen_point(0, y))?;
+        let mut row = ffi::GhosttyRow::default();
+        let mut prompt = ffi::GhosttyRowSemanticPrompt::default();
+        // SAFETY: the reference is fresh and the last value is documented as a
+        // GhosttyRowSemanticPrompt.
+        unsafe {
+            ffi::ghostty_grid_ref_row(&grid_ref, &mut row).into_result()?;
+            ffi::ghostty_row_get(
+                row,
+                ffi::GhosttyRowData_GHOSTTY_ROW_DATA_SEMANTIC_PROMPT,
+                (&mut prompt as *mut ffi::GhosttyRowSemanticPrompt).cast(),
+            )
+            .into_result()?;
+        }
+        Ok(prompt == ffi::GhosttyRowSemanticPrompt_GHOSTTY_ROW_SEMANTIC_PROMPT)
+    }
+
     fn grid_ref(&self, point: ffi::GhosttyPoint) -> Result<ffi::GhosttyGridRef, Error> {
         let mut grid_ref = ffi::GhosttyGridRef::default();
         unsafe {
