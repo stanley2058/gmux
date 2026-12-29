@@ -37,6 +37,7 @@ impl App {
         if let AppEvent::CopySearchFinished(scan) = ev {
             self.state
                 .finish_copy_search_scan(&self.terminal_runtimes, *scan);
+            self.start_requested_copy_search_scan();
             return;
         }
 

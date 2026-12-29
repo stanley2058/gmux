@@ -45,6 +45,10 @@ impl App {
                 tracing::warn!("failed to queue clipboard write event");
             }
         }
+        self.start_requested_copy_search_scan();
+    }
+
+    pub(crate) fn start_requested_copy_search_scan(&mut self) {
         if let Some(key) = self.state.request_copy_search_scan.take() {
             self.start_copy_search_scan(key);
         }
@@ -868,7 +872,8 @@ impl AppState {
     }
 
     /// Take over the matches of a scan and make the jumps that waited for it.
-    /// Does nothing if the scan was given up in the meantime.
+    /// Asks for another scan if the rows were replaced in the meantime, and does
+    /// nothing if this one was given up.
     pub(crate) fn finish_copy_search_scan(
         &mut self,
         terminal_runtimes: &TerminalRuntimeRegistry,
@@ -880,6 +885,8 @@ impl AppState {
         };
         if !scan.catch_up() {
             search.clear_matches();
+            search.pending = Some(pending);
+            self.request_copy_search_scan = Some(scan.key);
             return;
         }
         search.matches = scan.matches;
@@ -1604,13 +1611,24 @@ mod tests {
         assert!(app.state.copy_mode_search.pending.is_some());
         press(&mut app, 'n');
 
-        let event = tokio::time::timeout(Duration::from_secs(20), app.event_rx.recv())
-            .await
-            .expect("search result in time")
-            .expect("search result");
-        app.handle_internal_event(event);
+        for reflowed in [true, false] {
+            let event = tokio::time::timeout(Duration::from_secs(20), app.event_rx.recv())
+                .await
+                .expect("search result in time")
+                .expect("search result");
+            if reflowed {
+                let pane_id = app.state.copy_mode.expect("copy mode").pane_id;
+                let info = app.state.pane_info_by_id(pane_id).expect("pane");
+                let rows = info.inner_rect.height;
+                app.state
+                    .runtime_for_pane_in_session_at(&app.terminal_runtimes, 0, pane_id)
+                    .expect("runtime")
+                    .resize(rows, 33, 0, 0);
+            }
+            app.handle_internal_event(event);
+            assert_eq!(app.state.copy_mode_search.pending.is_some(), reflowed);
+        }
         let search = &app.state.copy_mode_search;
-        assert!(search.pending.is_none());
         assert!(search.matches.len() > 10_000);
         assert_eq!(search.current_match, Some(1));
 
