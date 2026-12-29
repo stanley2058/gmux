@@ -478,7 +478,7 @@ fn value_kind_candidates(kind: ValueKind, context: &CompletionContext) -> Vec<Co
             .map(|(name, _)| CompletionCandidate::new(*name, "Preset layout"))
             .collect(),
         ValueKind::OnOff => static_candidates(&[("on", "Turn on"), ("off", "Turn off")]),
-        ValueKind::Opaque => Vec::new(),
+        ValueKind::Text | ValueKind::Opaque => Vec::new(),
     }
 }
 

@@ -14,6 +14,8 @@ pub(crate) enum ValueKind {
     Key,
     Layout,
     OnOff,
+    /// Words the command passes on as they are, even when they look like options.
+    Text,
     Opaque,
 }
 
@@ -160,7 +162,7 @@ pub(crate) const PUBLIC_COMMANDS: &[PublicCommandSpec] = &[
     ).options(TAB_CREATE_OPTIONS).rest(ValueKind::Opaque),
     PublicCommandSpec::new(&["tab", "get"], "gmux tab get <tab_id>").args(&[ValueKind::Tab]),
     PublicCommandSpec::new(&["tab", "focus"], "gmux tab focus <tab_id>").args(&[ValueKind::Tab]),
-    PublicCommandSpec::new(&["tab", "rename"], "gmux tab rename <tab_id> <label>").args(&[ValueKind::Tab]).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["tab", "rename"], "gmux tab rename <tab_id> <label>").args(&[ValueKind::Tab]).rest(ValueKind::Text),
     PublicCommandSpec::new(&["tab", "close"], "gmux tab close <tab_id>").args(&[ValueKind::Tab]),
     PublicCommandSpec::new(&["tab", "last"], "gmux tab last"),
     PublicCommandSpec::new(&["tab", "move"], "gmux tab move [-s tab] -t number").options(MOVE_TAB_OPTIONS),
@@ -173,7 +175,7 @@ pub(crate) const PUBLIC_COMMANDS: &[PublicCommandSpec] = &[
         &["pane", "read"],
         "gmux pane read <pane_id> [--source visible|recent|recent-unwrapped] [--lines N|-] [--format text|ansi] [--ansi] [--raw]",
     ).options(PANE_READ_OPTIONS).args(&[ValueKind::Pane]),
-    PublicCommandSpec::new(&["pane", "rename"], "gmux pane rename <pane_id> <label>|--clear").options(PANE_RENAME_OPTIONS).args(&[ValueKind::Pane]).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["pane", "rename"], "gmux pane rename <pane_id> <label>|--clear").options(PANE_RENAME_OPTIONS).args(&[ValueKind::Pane]).rest(ValueKind::Text),
     PublicCommandSpec::new(
         &["pane", "split"],
         "gmux pane split <pane_id> --direction right|down [--cwd PATH] [--focus] [--no-focus] [command ...]",
@@ -183,9 +185,9 @@ pub(crate) const PUBLIC_COMMANDS: &[PublicCommandSpec] = &[
         "gmux pane popup <pane_id> [--width N|N%] [--height N|N%] [--x N|N%|C] [--y N|N%|C] [--cwd PATH] [--focus] [--no-focus] [command ...]",
     ).options(PANE_POPUP_OPTIONS).args(&[ValueKind::Pane]).rest(ValueKind::Opaque),
     PublicCommandSpec::new(&["pane", "close"], "gmux pane close <pane_id>").args(&[ValueKind::Pane]),
-    PublicCommandSpec::new(&["pane", "send-text"], "gmux pane send-text <pane_id> <text>").args(&[ValueKind::Pane]).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["pane", "send-text"], "gmux pane send-text <pane_id> <text>").args(&[ValueKind::Pane]).rest(ValueKind::Text),
     PublicCommandSpec::new(&["pane", "send-keys"], "gmux pane send-keys <pane_id> <key> [key ...]").args(&[ValueKind::Pane]).rest(ValueKind::Key),
-    PublicCommandSpec::new(&["pane", "run"], "gmux pane run <pane_id> <command>").args(&[ValueKind::Pane]).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["pane", "run"], "gmux pane run <pane_id> <command>").args(&[ValueKind::Pane]).rest(ValueKind::Text),
     PublicCommandSpec::new(&["pane", "last"], "gmux pane last"),
     PublicCommandSpec::new(&["pane", "zoom"], "gmux pane zoom [-t pane] [--on|--off]").options(ZOOM_PANE_OPTIONS),
     PublicCommandSpec::new(&["pane", "swap"], "gmux pane swap [-s pane] [-t pane] [-U|-D]").options(SWAP_PANE_OPTIONS),
@@ -212,7 +214,7 @@ pub(crate) const PUBLIC_COMMANDS: &[PublicCommandSpec] = &[
         "gmux new-tab [-n name] [-c cwd] [--label TEXT] [--focus|--no-focus] [command ...]",
     ).options(NEW_TAB_OPTIONS).rest(ValueKind::Opaque),
     PublicCommandSpec::new(&["select-tab"], "gmux select-tab -t tab").options(TAB_TARGET_OPTIONS).args(&[ValueKind::Tab]),
-    PublicCommandSpec::new(&["rename-tab"], "gmux rename-tab -t tab <name>").options(TAB_TARGET_OPTIONS).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["rename-tab"], "gmux rename-tab -t tab <name>").options(TAB_TARGET_OPTIONS).rest(ValueKind::Text),
     PublicCommandSpec::new(&["kill-tab"], "gmux kill-tab [-t tab]").options(TAB_TARGET_OPTIONS).args(&[ValueKind::Tab]),
     PublicCommandSpec::new(
         &["capture-pane"],
@@ -220,7 +222,7 @@ pub(crate) const PUBLIC_COMMANDS: &[PublicCommandSpec] = &[
     ).options(CAPTURE_PANE_OPTIONS),
     PublicCommandSpec::new(&["select-pane"], "gmux select-pane [-L|-R|-U|-D|-t pane]").options(SELECT_PANE_OPTIONS).args(&[ValueKind::Pane]),
     PublicCommandSpec::new(&["resize-pane"], "gmux resize-pane [-L|-R|-U|-D [N]] [--amount N] | -Z [-t pane]").options(RESIZE_PANE_OPTIONS).args(&[ValueKind::Opaque]),
-    PublicCommandSpec::new(&["send-text"], "gmux send-text [-t pane] <text>").options(PANE_TARGET_OPTIONS).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["send-text"], "gmux send-text [-t pane] <text>").options(PANE_TARGET_OPTIONS).rest(ValueKind::Text),
     PublicCommandSpec::new(&["send-keys"], "gmux send-keys [-t pane] <key> [key ...]").options(PANE_TARGET_OPTIONS).rest(ValueKind::Key),
     PublicCommandSpec::new(
         &["split-pane"],

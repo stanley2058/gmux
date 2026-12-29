@@ -1,6 +1,6 @@
 //! Checks shared by every command, driven by the command table in `spec`.
 
-use super::spec::{self, PublicCommandSpec};
+use super::spec::{self, PublicCommandSpec, ValueKind};
 
 pub(super) enum Preflight {
     /// Arguments with `--name=value` split in two.
@@ -82,6 +82,10 @@ fn check_options(command: &PublicCommandSpec, args: &[String]) -> Result<Vec<Str
             if matches!(name, "--help" | "-h") {
                 return Err(Stop::Help);
             }
+            if command.rest == Some(ValueKind::Text) && positionals >= command.args.len() {
+                index -= 1;
+                break;
+            }
             return Err(Stop::Invalid(format!("unknown option: {arg}")));
         };
         checked.push(name.to_string());
@@ -158,9 +162,15 @@ mod tests {
                 Err(Stop::Help),
                 "{path}"
             );
+            let takes_text_first = command.args.is_empty() && command.rest == Some(ValueKind::Text);
+            let expected = if takes_text_first {
+                Ok("--no-such-option".into())
+            } else {
+                invalid("unknown option: --no-such-option")
+            };
             assert_eq!(
                 checked(&format!("{path} --no-such-option")),
-                invalid("unknown option: --no-such-option"),
+                expected,
                 "{path}"
             );
         }
@@ -208,6 +218,9 @@ mod tests {
             let (_, rest) = spec::resolve(&args).unwrap();
             assert_eq!(checked(line), Ok(args[rest..].join(" ")));
         }
-        assert_eq!(checked("send-text -x hi"), invalid("unknown option: -x"));
+        assert_eq!(checked("send-text -n"), Ok("-n".into()));
+        assert_eq!(checked("rename-tab -t 1 -foo"), Ok("-t 1 -foo".into()));
+        assert_eq!(checked("pane rename p_1 -x"), Ok("p_1 -x".into()));
+        assert_eq!(checked("split-pane -x"), invalid("unknown option: -x"));
     }
 }
