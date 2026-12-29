@@ -65,6 +65,7 @@ pub(super) fn test_headless_server() -> HeadlessServer {
         shutting_down: false,
         handoff_in_progress: false,
         handoff_committed: false,
+        recovering_until: None,
         #[cfg(test)]
         injected_panics: Default::default(),
         handoff_restored: false,
@@ -304,6 +305,38 @@ fn main_loop_saves_the_session_and_stops_when_panics_do_not_end() {
 }
 
 #[test]
+fn a_later_panic_keeps_the_session_saved_since_the_last_one() {
+    let gave_up = run_until_it_gives_up(vec![test_workspace("work")], "old", |server| {
+        let mut history = PanicHistory::default();
+        let mut panic_once = |server: &mut HeadlessServer| {
+            server
+                .recover_from_panic(&mut history, PanicPhase::Events)
+                .unwrap();
+        };
+        let session_path = crate::session::data_dir().join("session.json");
+        // Like a real save, this leaves a hard-linked backup alone.
+        let save = |content: &str| {
+            fs::remove_file(&session_path).unwrap();
+            fs::write(&session_path, content).unwrap();
+        };
+        panic_once(server);
+        save("damaged");
+        panic_once(server);
+        server.recovering_until = Some(Instant::now());
+        save("newer");
+        // Backups are named by the millisecond.
+        std::thread::sleep(Duration::from_millis(2));
+        server.injected_panics.events = u32::MAX;
+    });
+
+    let mut backups = gave_up.backups;
+    backups.retain(|backup| ["old", "damaged", "newer"].contains(&backup.as_str()));
+    backups.sort();
+    backups.dedup();
+    assert_eq!(backups, ["newer", "old"]);
+}
+
+#[test]
 fn giving_up_without_a_session_keeps_the_saved_one() {
     let gave_up = run_until_it_gives_up(Vec::new(), "old", |server| {
         server.injected_panics.events = u32::MAX;
@@ -318,6 +351,7 @@ fn a_client_watching_failing_frames_does_not_replace_the_saved_session() {
     let gave_up = run_until_it_gives_up(Vec::new(), "old", |server| {
         server.injected_panics.events = 1;
         server.injected_panics.renders = u32::MAX;
+        queue_ping_requests(server, 3);
         let (writer, _control, _render) = test_client_writer();
         server.clients.insert(
             1,

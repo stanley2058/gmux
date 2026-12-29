@@ -47,7 +47,6 @@ pub(super) struct PanicHistory {
     events: VecDeque<Instant>,
     renders: VecDeque<Instant>,
     render_retry: Option<RenderRetry>,
-    session_kept: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -92,14 +91,6 @@ impl PanicHistory {
         self.render_retry = None;
     }
 
-    /// Whether the state may still be damaged by a recent panic.
-    pub(super) fn is_recovering(&self, now: Instant) -> bool {
-        [&self.events, &self.renders]
-            .into_iter()
-            .filter_map(|panics| panics.back())
-            .any(|at| now.duration_since(*at) < PANIC_WINDOW)
-    }
-
     /// When the next frame may be tried, if that is still ahead.
     pub(super) fn render_blocked_until(&self, now: Instant) -> Option<Instant> {
         self.render_retry
@@ -115,6 +106,12 @@ pub(super) fn catch<T>(work: impl FnOnce() -> T) -> Option<T> {
 }
 
 impl HeadlessServer {
+    /// Whether the state may still be damaged by a recent panic.
+    pub(super) fn is_recovering_from_panic(&self) -> bool {
+        self.recovering_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
     /// Prepares the loop to continue after a panic, or fails once the server
     /// has been shut down because panics keep coming.
     pub(super) fn recover_from_panic(
@@ -122,9 +119,13 @@ impl HeadlessServer {
         history: &mut PanicHistory,
         phase: PanicPhase,
     ) -> io::Result<()> {
-        let response = history.record(phase, Instant::now());
+        let now = Instant::now();
+        // A session saved while recovering may already hold damaged state.
+        let session_is_sound = !self.is_recovering_from_panic();
+        let response = history.record(phase, now);
+        self.recovering_until = Some(now + PANIC_WINDOW);
         error!(?phase, ?response, "recovering from a main loop panic");
-        if !self.app.no_session && !std::mem::replace(&mut history.session_kept, true) {
+        if !self.app.no_session && session_is_sound {
             catch(crate::persist::keep_session_before_panic_recovery);
         }
         match response {

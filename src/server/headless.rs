@@ -221,6 +221,7 @@ pub struct HeadlessServer {
     handoff_in_progress: bool,
     /// Set once the new server owns the panes of a live handoff.
     handoff_committed: bool,
+    recovering_until: Option<Instant>,
     #[cfg(test)]
     injected_panics: panic_recovery::InjectedPanics,
     /// True for a replacement server that imported live PTYs from handoff.
@@ -388,6 +389,7 @@ impl HeadlessServer {
             shutting_down: false,
             handoff_in_progress: false,
             handoff_committed: false,
+            recovering_until: None,
             #[cfg(test)]
             injected_panics: Default::default(),
             handoff_restored: false,
@@ -561,7 +563,7 @@ impl HeadlessServer {
                 // Losing every tab to a panic must not save an empty session
                 // over the real one.
                 if latest_app_client(&self.clients).is_some()
-                    && !panics.is_recovering(now)
+                    && !self.is_recovering_from_panic()
                     && self
                         .app
                         .without_ending_interrupted_hold(|app| app.ensure_default_session())
@@ -2545,7 +2547,10 @@ impl HeadlessServer {
             }
         }
 
-        if !skip_default_session && latest_app_client(&self.clients).is_some() {
+        if !skip_default_session
+            && !self.is_recovering_from_panic()
+            && latest_app_client(&self.clients).is_some()
+        {
             changed |= self.app.ensure_default_session();
         }
 
