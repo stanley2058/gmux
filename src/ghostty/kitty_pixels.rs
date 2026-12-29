@@ -200,7 +200,7 @@ mod tests {
         ));
     }
     #[test]
-    fn images_load_from_shared_memory_but_not_from_files() {
+    fn images_load_neither_from_shared_memory_nor_from_files() {
         let name = std::ffi::CString::new(format!("/gmux-image-{}", std::process::id())).unwrap();
         let pixels = [1u8, 2, 3, 255];
         // SAFETY: the name is a valid C string and the buffer covers its length.
@@ -221,11 +221,9 @@ mod tests {
 
         let shared = encode(name.as_bytes());
         terminal.write(format!("\x1b_Ga=T,t=s,f=32,s=1,v=1,i=9,q=2;{shared}\x1b\\").as_bytes());
-        let placements = terminal.kitty_image_placements().unwrap();
+        assert!(terminal.kitty_image_placements().unwrap().is_empty());
         // SAFETY: the name is a valid C string.
-        let left_over = unsafe { libc::shm_unlink(name.as_ptr()) } == 0;
-        assert_eq!(placements.len(), 1);
-        assert_eq!(*placements[0].data, pixels);
-        assert!(!left_over, "the terminal should remove what it read");
+        let left_alone = unsafe { libc::shm_unlink(name.as_ptr()) } == 0;
+        assert!(left_alone);
     }
 }

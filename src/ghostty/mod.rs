@@ -745,12 +745,13 @@ impl Terminal {
     pub fn enable_kitty_graphics(&mut self) -> Result<(), Error> {
         install_png_decoder_once();
         self.set_kitty_image_storage_limit(KITTY_IMAGE_STORAGE_LIMIT_BYTES)?;
+        // Images have to come in the escape sequence itself. Reading shared memory
+        // also removes its name, so a pane could take that of any program of the
+        // user. Opening a FIFO blocks for good, which would freeze every pane.
         self.set_option(
             ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM,
-            &true,
+            &false,
         )?;
-        // Files stay off: opening a FIFO that a program names blocks for good,
-        // and that would freeze every pane of the server.
         self.set_option(
             ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
             &false,
