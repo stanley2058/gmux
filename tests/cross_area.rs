@@ -544,13 +544,23 @@ fn is_timeout(err: &io::Error) -> bool {
 
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
-struct FrameWire {
+struct FrameRowWire {
+    y: u16,
     cells: Vec<CellWire>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+struct FrameWire {
+    seq: u64,
+    base_seq: Option<u64>,
     width: u16,
     height: u16,
+    rows: Vec<FrameRowWire>,
     cursor: Option<CursorWire>,
     hyperlinks: Vec<String>,
     graphics: Vec<u8>,
+    images_shown: bool,
     debug_timing: Option<FrameDebugTimingWire>,
 }
 
@@ -611,14 +621,13 @@ fn decode_frame_payload(payload: &[u8]) -> io::Result<FrameWire> {
 }
 
 fn frame_contains_text(frame: &FrameWire, needle: &str) -> bool {
-    if frame.cells.is_empty() {
+    if frame.rows.is_empty() {
         return false;
     }
 
-    let width = frame.width.max(1) as usize;
     let mut text = String::new();
-    for row in frame.cells.chunks(width) {
-        for cell in row {
+    for row in &frame.rows {
+        for cell in &row.cells {
             let _ = (
                 cell.fg,
                 cell.bg,
@@ -632,7 +641,7 @@ fn frame_contains_text(frame: &FrameWire, needle: &str) -> bool {
         }
         text.push('\n');
     }
-    let _ = (frame.height, frame.graphics.len());
+    let _ = (frame.height, frame.graphics.len(), frame.images_shown);
     if let Some(cursor) = frame.cursor.as_ref() {
         let _ = (cursor.x, cursor.y, cursor.visible, cursor.shape);
     }

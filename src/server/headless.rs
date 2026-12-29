@@ -36,31 +36,35 @@ use crate::events::AppEvent;
 use crate::ipc::{remove_socket_file_if_owned, SocketFileIdentity};
 use crate::protocol::{
     self, AttachScrollDirection, AttachScrollSource, FrameData, FrameDebugTiming, ServerMessage,
-    MAX_FRAME_SIZE, MAX_GRAPHICS_FRAME_SIZE,
+    MAX_FRAME_GRAPHICS_BYTES,
 };
 use crate::server::client_accept::{ClientAcceptContext, ClientAcceptor};
+use crate::server::client_outbox::{GraphicsBase, OutboxDisconnected, RenderJob};
 use crate::server::client_transport::ServerEvent;
 use crate::server::clients::{
     events_include_interaction, latest_app_client, render_targets, terminal_attach_client_ids,
     ClientConnection, ClientConnectionMode,
 };
+use crate::server::input_queue::{self, InputReceiver, InputSender};
 use crate::server::keybindings::{app_keybindings, apply_keybindings};
 use crate::server::notifications::{should_forward_toast_to_clients, toast_notify_kind};
-use crate::server::render_actor::{ClientRenderDebugContext, ClientRenderPublish};
 use crate::server::render_snapshot::{AppFrameSnapshot, ServerRenderDebug};
 use crate::server::socket_paths::{bind_client_socket, client_socket_path};
 use crate::server::terminal_attach::paste_payload_for_runtime;
 
 mod panic_recovery;
 use panic_recovery::{catch, PanicHistory, PanicPhase};
+mod render_request;
+use render_request::FocusedRender;
 
 #[cfg(test)]
 use crate::ipc::socket_file_identity;
 #[cfg(test)]
 use crate::protocol::RenderEncoding;
 #[cfg(test)]
-use crate::server::client_transport::{
-    control_channel, ClientWriter, ControlReceiver, LatestRenderReceiver, LatestRenderSender,
+use crate::server::client_outbox::{
+    testing::{split_channel, ControlReceiver, RenderReceiver},
+    ClientWriter,
 };
 #[cfg(test)]
 use std::fs;
@@ -93,18 +97,17 @@ fn apply_terminal_dirty_patch(
     if !rect_fits_frame(area, frame) {
         return false;
     }
-    let width = usize::from(frame.width);
+    let columns = usize::from(area.x)..usize::from(area.x) + usize::from(area.width);
     for (local_y, row_cells) in patch.rows {
         if local_y >= area.height || row_cells.len() != usize::from(area.width) {
             return false;
         }
-        let frame_y = area.y + local_y;
-        let start = usize::from(frame_y) * width + usize::from(area.x);
-        let end = start + usize::from(area.width);
-        if end > frame.cells.len() {
+        let Some(row) = frame.rows.get_mut(usize::from(area.y + local_y)) else {
             return false;
+        };
+        for (cell, patched) in row.cells_mut()[columns.clone()].iter_mut().zip(row_cells) {
+            *cell = patched;
         }
-        frame.cells[start..end].clone_from_slice(&row_cells);
     }
     true
 }
@@ -117,25 +120,13 @@ fn dirty_patch_intersects_hyperlinks(
     if frame.hyperlinks.is_empty() || !rect_fits_frame(area, frame) {
         return false;
     }
-    let width = usize::from(frame.width);
-    for (local_y, _) in &patch.rows {
-        if *local_y >= area.height {
-            return true;
-        }
-        let frame_y = area.y + *local_y;
-        let start = usize::from(frame_y) * width + usize::from(area.x);
-        let end = start + usize::from(area.width);
-        if end > frame.cells.len() {
-            return true;
-        }
-        if frame.cells[start..end]
-            .iter()
-            .any(|cell| cell.hyperlink.is_some())
-        {
-            return true;
-        }
-    }
-    false
+    let columns = usize::from(area.x)..usize::from(area.x) + usize::from(area.width);
+    patch.rows.iter().any(|(local_y, _)| {
+        *local_y >= area.height
+            || frame.rows[usize::from(area.y + *local_y)][columns.clone()]
+                .iter()
+                .any(|cell| cell.hyperlink.is_some())
+    })
 }
 
 fn debug_duration_us(duration: Duration) -> u64 {
@@ -176,8 +167,12 @@ const IDLE_WAKE_INTERVAL: Duration = Duration::from_secs(1);
 const FOCUSED_INPUT_LATENCY_WINDOW: Duration = Duration::from_millis(50);
 const LATENCY_BACKGROUND_RENDER_INTERVAL: Duration = Duration::from_millis(100);
 const LATENCY_OPPORTUNISTIC_PATCH_BUDGET: Duration = Duration::from_millis(2);
+/// What a client sends for the Escape key itself. Joined with what follows, it
+/// would turn into an Alt chord.
+const LONE_ESCAPE: &[u8] = b"\x1b";
 /// Keep continuous input bursts from monopolizing the loop and starving render.
 const PRIORITY_INPUT_DRAIN_LIMIT: usize = 64;
+const PRIORITY_INPUT_DRAIN_BYTES: usize = 16 * 1024;
 /// API and client producers can refill their queues while they are drained, so
 /// yield to input and rendering between batches. Leftovers wake the loop again.
 const EXTERNAL_EVENT_DRAIN_LIMIT: usize = 64;
@@ -238,9 +233,9 @@ pub struct HeadlessServer {
     /// Sender for server events (cloned for each client thread).
     server_event_tx: mpsc::Sender<ServerEvent>,
     /// High-priority input events from client reader threads.
-    server_input_rx: mpsc::UnboundedReceiver<ServerEvent>,
+    server_input_rx: InputReceiver,
     /// Sender for high-priority input events.
-    server_input_tx: mpsc::UnboundedSender<ServerEvent>,
+    server_input_tx: InputSender,
     /// Pane whose recent input owns the short focused-render latency window.
     focused_input_pane_id: Option<crate::layout::PaneId>,
     /// Deadline after which background panes return to normal render cadence.
@@ -324,6 +319,13 @@ fn apply_terminal_attach_input(
         .map_err(|err| format!("terminal attach input failed: {err}"))
 }
 
+/// Input taken from the queue in one drain.
+#[derive(Default)]
+struct DrainedInput {
+    events: usize,
+    bytes: usize,
+}
+
 impl HeadlessServer {
     /// Creates and starts the headless server.
     ///
@@ -345,7 +347,7 @@ impl HeadlessServer {
 
         // Channel for server events from client threads.
         let (server_event_tx, server_event_rx) = mpsc::channel(64);
-        let (server_input_tx, server_input_rx) = mpsc::unbounded_channel();
+        let (server_input_tx, server_input_rx) = input_queue::channel();
         let next_client_id = Arc::new(AtomicU64::new(1));
         let client_acceptor = ClientAcceptor::start(
             listener,
@@ -449,8 +451,8 @@ impl HeadlessServer {
                 #[cfg(test)]
                 self.injected_panics.on_events();
 
-                // 1. Check render_dirty flag from PTY reader tasks.
-                if self.app.render_dirty.load(Ordering::Acquire) {
+                // 1. Check for pane output a client can see. The rest stays pending.
+                if self.render_request_is_visible() {
                     needs_render = true;
                     self.record_debug_pty_dirty_for_pending_inputs(Instant::now());
                     crate::render_prof::event("render.request.pty_dirty");
@@ -575,49 +577,17 @@ impl HeadlessServer {
             };
 
             // 7. Render virtually and stream frames.
-            let input_bypass = self.app.input_render_bypass_pending
-                && self.app.render_dirty.load(Ordering::Acquire);
             let render_blocked_until = panics.render_blocked_until(now);
             if needs_render
                 && render_blocked_until.is_none()
-                && (self.app.can_render_now(now) || input_bypass)
+                && (self.app.can_render_now(now) || self.app.input_render_bypass_due())
             {
                 let rendered = catch(|| {
                     #[cfg(test)]
                     self.injected_panics.on_render();
 
                     crate::render_prof::event("render.attempt");
-                    let pty_dirty = self.app.render_dirty.swap(false, Ordering::AcqRel);
-                    if pty_dirty {
-                        self.app.clear_input_render_bypass_after_pty_dirty();
-                    }
-                    if pty_dirty {
-                        crate::render_prof::event("render.attempt.pty_dirty");
-                    }
-                    if needs_full_render {
-                        crate::render_prof::event("retained_gate.needs_full_render");
-                    } else if !pty_dirty {
-                        crate::render_prof::event("retained_gate.not_pty_dirty");
-                    }
-                    let rendered_focused_latency = pty_dirty
-                        && !needs_full_render
-                        && self.focused_latency_active(now)
-                        && self.render_focused_latency_update_and_stream(now);
-                    let rendered_retained = !rendered_focused_latency
-                        && pty_dirty
-                        && !needs_full_render
-                        && self.render_retained_pty_update_and_stream();
-                    if !rendered_retained {
-                        if rendered_focused_latency {
-                            crate::render_prof::event("focused_latency.rendered");
-                        } else {
-                            crate::render_prof::event("full_render.invoke");
-                            self.render_and_stream();
-                        }
-                    }
-                    if !rendered_focused_latency {
-                        self.clear_latency_background_dirty();
-                    }
+                    self.render_pending(now, needs_full_render);
                 });
                 self.app.last_render_at = Some(now);
                 if rendered.is_none() {
@@ -685,11 +655,8 @@ impl HeadlessServer {
                         needs_full_render = true;
                     }
                 }
-                LoopEvent::RenderRequested => {
-                    if self.app.render_dirty.load(Ordering::Acquire) {
-                        needs_render = true;
-                    }
-                }
+                // The next iteration decides whether a client can see the output.
+                LoopEvent::RenderRequested => {}
             });
             if handled.is_none() {
                 self.recover_from_panic(&mut panics, PanicPhase::Events)?;
@@ -1279,6 +1246,8 @@ impl HeadlessServer {
     fn send_client_graphics_cleanup(&mut self, client_id: u64) {
         let (writer, bytes) = match self.clients.get_mut(&client_id) {
             Some(client) => {
+                // The cleanup overtakes a queued frame, so take its graphics back first.
+                client.revoke_unsent_graphics();
                 let bytes = client.graphics_cache.clear_bytes();
                 (client.writer.as_ref().cloned(), bytes)
             }
@@ -1352,22 +1321,30 @@ impl HeadlessServer {
         }
     }
 
+    /// Takes the next input event unless this drain already took enough.
+    fn next_priority_input_event(&mut self, drained: &mut DrainedInput) -> Option<ServerEvent> {
+        if drained.events >= PRIORITY_INPUT_DRAIN_LIMIT
+            || drained.bytes >= PRIORITY_INPUT_DRAIN_BYTES
+        {
+            return None;
+        }
+        let event = self.server_input_rx.try_recv().ok()?;
+        drained.events += 1;
+        if let ServerEvent::ClientInput { data, .. } = &event {
+            drained.bytes += data.len();
+        }
+        Some(event)
+    }
+
     /// Drains high-priority client input before normal server work.
     fn drain_priority_input_events(&mut self) -> bool {
         let mut changed = false;
         let mut pending = None;
-        let mut drained = 0usize;
-        loop {
-            let Some(ev) = pending.take().or_else(|| {
-                if drained >= PRIORITY_INPUT_DRAIN_LIMIT {
-                    return None;
-                }
-                let ev = self.server_input_rx.try_recv().ok()?;
-                drained = drained.saturating_add(1);
-                Some(ev)
-            }) else {
-                break;
-            };
+        let mut drained = DrainedInput::default();
+        while let Some(ev) = pending
+            .take()
+            .or_else(|| self.next_priority_input_event(&mut drained))
+        {
             let ev = self.coalesce_priority_input_event(ev, &mut pending, &mut drained);
             changed |= self.handle_server_event(ev);
         }
@@ -1378,7 +1355,7 @@ impl HeadlessServer {
         &mut self,
         event: ServerEvent,
         pending: &mut Option<ServerEvent>,
-        drained: &mut usize,
+        drained: &mut DrainedInput,
     ) -> ServerEvent {
         match event {
             ServerEvent::ClientInput {
@@ -1386,17 +1363,18 @@ impl HeadlessServer {
                 mut data,
                 received_at,
             } => {
-                while *drained < PRIORITY_INPUT_DRAIN_LIMIT {
-                    let Ok(next) = self.server_input_rx.try_recv() else {
-                        break;
-                    };
-                    *drained = (*drained).saturating_add(1);
+                while let Some(next) = self.next_priority_input_event(drained) {
                     match next {
                         ServerEvent::ClientInput {
                             client_id: next_client_id,
                             data: next_data,
                             ..
-                        } if next_client_id == client_id => data.extend(next_data),
+                        } if next_client_id == client_id
+                            && data != LONE_ESCAPE
+                            && next_data != LONE_ESCAPE =>
+                        {
+                            data.extend(next_data)
+                        }
                         other => {
                             *pending = Some(other);
                             break;
@@ -1419,11 +1397,7 @@ impl HeadlessServer {
                 modifiers,
             } if self.terminal_attach_scroll_uses_host_scroll(client_id) => {
                 let mut total_lines = lines.max(1);
-                while *drained < PRIORITY_INPUT_DRAIN_LIMIT {
-                    let Ok(next) = self.server_input_rx.try_recv() else {
-                        break;
-                    };
-                    *drained = (*drained).saturating_add(1);
+                while let Some(next) = self.next_priority_input_event(drained) {
                     match next {
                         ServerEvent::ClientAttachScroll {
                             client_id: next_client_id,
@@ -1535,7 +1509,8 @@ impl HeadlessServer {
                 if let Err(err) = runtime.try_send_bytes(Bytes::from(payload)) {
                     warn!(client_id, terminal_id = %terminal_id, err = %err, "terminal attach clipboard image paste failed");
                 } else {
-                    self.app.arm_input_render_bypass();
+                    let terminal_id = terminal_id.clone();
+                    self.app.arm_input_render_bypass_for_terminal(&terminal_id);
                 }
             }
             return true;
@@ -1544,9 +1519,6 @@ impl HeadlessServer {
         let foreground_changed = self.promote_client_to_foreground(client_id);
         if foreground_changed {
             self.resize_shared_runtime_to_effective_size_before_input();
-        }
-        if let Some(client) = self.clients.get_mut(&client_id) {
-            client.request_semantic_redraw_after_input();
         }
         self.app.route_client_events(
             vec![crate::raw_input::RawInputEvent::Paste(path)],
@@ -1579,7 +1551,10 @@ impl HeadlessServer {
         match apply_terminal_attach_scroll(
             runtime, source, direction, lines, column, row, modifiers,
         ) {
-            Ok(()) => self.app.arm_input_render_bypass(),
+            Ok(()) => {
+                let terminal_id = terminal_id.clone();
+                self.app.arm_input_render_bypass_for_terminal(&terminal_id);
+            }
             Err(err) => {
                 warn!(client_id, terminal_id = %terminal_id, err = %err, "terminal attach scroll failed");
             }
@@ -1717,24 +1692,7 @@ impl HeadlessServer {
 
     /// Encodes a server message into a length-prefixed frame.
     fn frame_server_message(msg: &ServerMessage) -> Result<Vec<u8>, protocol::FramingError> {
-        Self::frame_server_message_with_max(msg, MAX_FRAME_SIZE)
-    }
-
-    /// Encodes a server message using an explicit payload cap.
-    fn frame_server_message_with_max(
-        msg: &ServerMessage,
-        max_frame_size: usize,
-    ) -> Result<Vec<u8>, protocol::FramingError> {
-        let mut framed = Vec::new();
-        protocol::write_message(&mut framed, msg)?;
-        let payload_len = framed.len().saturating_sub(4);
-        if payload_len > max_frame_size {
-            return Err(protocol::FramingError::Oversized {
-                claimed: payload_len,
-                max: max_frame_size,
-            });
-        }
-        Ok(framed)
+        crate::server::client_outbox::frame_server_message(msg)
     }
 
     /// Sends a message to all connected clients.
@@ -1887,9 +1845,7 @@ impl HeadlessServer {
             terminal_id: terminal_id.clone(),
         };
         client.pending_terminal_attach = false;
-        if let Some(render_actor) = &mut client.render_actor {
-            render_actor.reset_baseline();
-        }
+        client.reset_render_baseline();
         client.last_activity = stamp;
         let was_foreground = self.foreground_client_id == Some(client_id);
         if was_foreground {
@@ -1979,7 +1935,7 @@ impl HeadlessServer {
                     "client connected"
                 );
                 let last_activity = self.allocate_activity_stamp();
-                let connection = match ClientConnection::new_with_mode(
+                let connection = ClientConnection::new_with_mode(
                     ClientConnectionMode::App,
                     keybindings,
                     (cols, rows),
@@ -1990,16 +1946,9 @@ impl HeadlessServer {
                     crate::terminal_theme::TerminalTheme::default(),
                     None,
                     last_activity,
-                    render_encoding,
                     direct_attach_requested,
                     Some(writer),
-                ) {
-                    Ok(connection) => connection,
-                    Err(err) => {
-                        warn!(client_id, err = %err, "rejected client: failed to start render thread");
-                        return false;
-                    }
-                };
+                );
                 self.clients.insert(client_id, connection);
                 let became_foreground =
                     !direct_attach_requested && self.foreground_client_id.is_none();
@@ -2062,7 +2011,7 @@ impl HeadlessServer {
                                 client
                                     .record_debug_forwarded_terminal_ids(vec![terminal_id.clone()]);
                             }
-                            self.app.arm_input_render_bypass();
+                            self.app.arm_input_render_bypass_for_terminal(&terminal_id);
                         }
                     }
                     return false;
@@ -2070,7 +2019,7 @@ impl HeadlessServer {
                 let events = if let Some(client) = self.clients.get_mut(&client_id) {
                     let mut events = client.raw_input.push(&data);
                     // The thin client only forwards a bare ESC after its local input timeout.
-                    if data.as_slice() == b"\x1b" {
+                    if data == LONE_ESCAPE {
                         events.extend(client.raw_input.flush_timeout());
                     }
                     events
@@ -2220,26 +2169,19 @@ impl HeadlessServer {
                     client_id,
                     cols, rows, cell_width_px, cell_height_px, "client resize"
                 );
-                let direct_terminal_id = if let Some(ClientConnection {
-                    mode: ClientConnectionMode::TerminalAttach { terminal_id },
-                    terminal_size,
-                    cell_size,
-                    render_actor,
-                    ..
-                }) = self.clients.get_mut(&client_id)
-                {
-                    *terminal_size = (cols, rows);
-                    *cell_size = crate::kitty_graphics::HostCellSize {
+                let direct_terminal_id = self.clients.get_mut(&client_id).and_then(|client| {
+                    let ClientConnectionMode::TerminalAttach { terminal_id } = &client.mode else {
+                        return None;
+                    };
+                    let terminal_id = terminal_id.clone();
+                    client.terminal_size = (cols, rows);
+                    client.cell_size = crate::kitty_graphics::HostCellSize {
                         width_px: cell_width_px,
                         height_px: cell_height_px,
                     };
-                    if let Some(render_actor) = render_actor {
-                        render_actor.reset_baseline();
-                    }
-                    Some(terminal_id.clone())
-                } else {
-                    None
-                };
+                    client.reset_render_baseline();
+                    Some(terminal_id)
+                });
                 if let Some(terminal_id) = direct_terminal_id {
                     if let Some(runtime) = self.runtime_for_terminal_id_string(&terminal_id) {
                         runtime.resize(rows, cols, cell_width_px, cell_height_px);
@@ -2263,6 +2205,14 @@ impl HeadlessServer {
                     self.resize_shared_runtime_to_effective_size();
                 }
                 should_resize_shared
+            }
+            ServerEvent::ClientRequestedFullFrame { client_id } => {
+                let Some(client) = self.clients.get_mut(&client_id) else {
+                    return false;
+                };
+                warn!(client_id, "client lost frame sync, sending a full frame");
+                client.request_full_redraw();
+                true
             }
             ServerEvent::ClientDetach { client_id } => {
                 info!(client_id, "client detached");
@@ -2520,14 +2470,23 @@ impl HeadlessServer {
 
     /// Renders the current state to client-sized virtual buffers and streams
     /// frames to all connected clients.
-    fn render_focused_latency_update_and_stream(&mut self, now: Instant) -> bool {
+    fn render_focused_latency_update_and_stream(&mut self, now: Instant) -> FocusedRender {
         crate::render_prof::event("focused_latency.attempt");
         let focused_started = crate::render_prof::timer();
         macro_rules! focused_fallback {
             ($reason:literal) => {{
                 crate::render_prof::event(concat!("focused_latency_fallback.", $reason));
                 crate::render_prof::duration_since("focused_latency.total", focused_started);
-                return false;
+                return FocusedRender::TryRetained;
+            }};
+        }
+        // Collected patches are gone from the panes, so the retained path would
+        // find nothing left to draw.
+        macro_rules! focused_needs_full {
+            ($reason:literal) => {{
+                crate::render_prof::event(concat!("focused_latency_fallback.", $reason));
+                crate::render_prof::duration_since("focused_latency.total", focused_started);
+                return FocusedRender::NeedsFull;
             }};
         }
         macro_rules! focused_success {
@@ -2535,7 +2494,7 @@ impl HeadlessServer {
                 crate::render_prof::event("focused_latency.success");
                 crate::render_prof::event(concat!("focused_latency_success.", $reason));
                 crate::render_prof::duration_since("focused_latency.total", focused_started);
-                return true;
+                return FocusedRender::Done;
             }};
         }
 
@@ -2632,14 +2591,13 @@ impl HeadlessServer {
         );
 
         let mut frame = canonical_snapshot.frame.as_ref().clone();
-        frame.graphics.clear();
         let mut changed = false;
         if let Some(patch) = focused_patch {
             if dirty_patch_intersects_hyperlinks(canonical_frame, focused_info.inner_rect, &patch) {
-                focused_fallback!("focused_hyperlink_intersection");
+                focused_needs_full!("focused_hyperlink_intersection");
             }
             if !apply_terminal_dirty_patch(&mut frame, focused_info.inner_rect, patch) {
-                focused_fallback!("focused_patch_apply_failed");
+                focused_needs_full!("focused_patch_apply_failed");
             }
             changed = true;
         }
@@ -2683,10 +2641,10 @@ impl HeadlessServer {
                 }
                 Some(crate::pane::TerminalDirtyPatchOutcome::Patch(patch)) => {
                     if dirty_patch_intersects_hyperlinks(canonical_frame, info.inner_rect, &patch) {
-                        focused_fallback!("background_hyperlink_intersection");
+                        focused_needs_full!("background_hyperlink_intersection");
                     }
                     if !apply_terminal_dirty_patch(&mut frame, info.inner_rect, patch) {
-                        focused_fallback!("background_patch_apply_failed");
+                        focused_needs_full!("background_patch_apply_failed");
                     }
                     changed = true;
                     crate::render_prof::event("focused_latency.background_patch");
@@ -2734,9 +2692,9 @@ impl HeadlessServer {
         let mut sent_any = false;
         for (client_id, size, cell_size, is_foreground, _mode) in focused_targets {
             attempted_send = true;
-            if self.stream_app_snapshot_to_client(
+            if self.stream_frame_to_client(
                 client_id,
-                snapshot.clone(),
+                snapshot.frame.clone(),
                 size,
                 cell_size,
                 is_foreground,
@@ -2745,7 +2703,6 @@ impl HeadlessServer {
                     ..Default::default()
                 },
                 &mut broken_clients,
-                "focused_latency_send",
             ) {
                 sent_any = true;
             }
@@ -2760,7 +2717,7 @@ impl HeadlessServer {
             self.latency_critical_client_id = None;
             focused_success!("sent");
         }
-        focused_fallback!("send_failed");
+        focused_needs_full!("send_failed");
     }
 
     fn render_retained_pty_update_and_stream(&mut self) -> bool {
@@ -2895,16 +2852,16 @@ impl HeadlessServer {
         let mut attempted_send = false;
         let mut sent_any = false;
         let mut frame = canonical_snapshot.frame.as_ref().clone();
-        frame.graphics.clear();
-        for (inner_rect, patch) in &patches {
-            if !apply_terminal_dirty_patch(&mut frame, *inner_rect, patch.clone()) {
+        let patched = !patches.is_empty();
+        for (inner_rect, patch) in patches {
+            if !apply_terminal_dirty_patch(&mut frame, inner_rect, patch) {
                 retained_fallback!("patch_apply_failed");
             }
         }
         let cursor_changed = frame.cursor != next_cursor;
         frame.cursor = next_cursor;
 
-        if patches.is_empty() && !cursor_changed {
+        if !patched && !cursor_changed {
             retained_success!("clean_no_cursor_change");
         }
 
@@ -2927,16 +2884,18 @@ impl HeadlessServer {
         let target_count = retained_targets.len().min(usize::from(u16::MAX)) as u16;
         for (client_id, size, cell_size, is_foreground, _mode) in retained_targets {
             attempted_send = true;
-            let sent = self.send_retained_snapshot_to_client(
+            if self.stream_frame_to_client(
                 client_id,
-                snapshot.clone(),
+                snapshot.frame.clone(),
                 size,
                 cell_size,
                 is_foreground,
-                target_count,
+                ServerFrameDebugContext {
+                    target_count,
+                    ..Default::default()
+                },
                 &mut broken_clients,
-            );
-            if sent {
+            ) {
                 sent_any = true;
             }
         }
@@ -2960,94 +2919,6 @@ impl HeadlessServer {
             && self.app.state.context_menu.is_none()
             && self.app.state.toast.is_none()
             && !self.app.full_redraw_pending
-    }
-
-    fn send_retained_snapshot_to_client(
-        &mut self,
-        client_id: u64,
-        snapshot: Arc<AppFrameSnapshot>,
-        target_size: (u16, u16),
-        cell_size: crate::kitty_graphics::HostCellSize,
-        is_foreground: bool,
-        target_count: u16,
-        broken_clients: &mut Vec<u64>,
-    ) -> bool {
-        self.stream_app_snapshot_to_client(
-            client_id,
-            snapshot,
-            target_size,
-            cell_size,
-            is_foreground,
-            ServerFrameDebugContext {
-                target_count,
-                ..Default::default()
-            },
-            broken_clients,
-            "retained_send",
-        )
-    }
-
-    fn handle_client_render_publish(
-        &mut self,
-        client_id: u64,
-        publish: ClientRenderPublish,
-        commit_graphics_cache: bool,
-        next_graphics_cache: crate::kitty_graphics::HostGraphicsCache,
-        event_prefix: &str,
-        broken_clients: &mut Vec<u64>,
-    ) -> bool {
-        match publish {
-            ClientRenderPublish::Sent => {
-                if commit_graphics_cache {
-                    if let Some(client) = self.clients.get_mut(&client_id) {
-                        client.graphics_cache = next_graphics_cache;
-                        client.graphics_surface_reset_pending = false;
-                    }
-                }
-                match event_prefix {
-                    "retained_send" => crate::render_prof::event("retained_send.sent"),
-                    _ => crate::render_prof::event("full_render.sent"),
-                }
-                true
-            }
-            ClientRenderPublish::SkippedUnchanged => {
-                match event_prefix {
-                    "retained_send" => crate::render_prof::event("retained_send.skip_identical"),
-                    _ => crate::render_prof::event("full_render.skip_identical"),
-                }
-                true
-            }
-            ClientRenderPublish::Disconnected => {
-                debug!(client_id, "client writer channel closed, marking as broken");
-                broken_clients.push(client_id);
-                match event_prefix {
-                    "retained_send" => {
-                        crate::render_prof::event("retained_send_fallback.writer_disconnected")
-                    }
-                    _ => crate::render_prof::event("full_render.writer_disconnected"),
-                }
-                false
-            }
-            ClientRenderPublish::Oversized => {
-                match event_prefix {
-                    "retained_send" => {
-                        crate::render_prof::event("retained_send_fallback.serialize_oversized")
-                    }
-                    _ => crate::render_prof::event("full_render.serialize_oversized"),
-                }
-                false
-            }
-            ClientRenderPublish::SerializeError => {
-                broken_clients.push(client_id);
-                match event_prefix {
-                    "retained_send" => {
-                        crate::render_prof::event("retained_send_fallback.serialize_error")
-                    }
-                    _ => crate::render_prof::event("full_render.serialize_error"),
-                }
-                false
-            }
-        }
     }
 
     fn store_app_frame_snapshot(
@@ -3123,223 +2994,93 @@ impl HeadlessServer {
         )
     }
 
-    fn stream_app_snapshot_to_client(
+    /// Queues `frame` for one client together with its host graphics changes.
+    fn stream_frame_to_client(
         &mut self,
         client_id: u64,
-        snapshot: Arc<AppFrameSnapshot>,
+        frame: Arc<FrameData>,
         target_size: (u16, u16),
         cell_size: crate::kitty_graphics::HostCellSize,
         allow_graphics: bool,
         debug_context: ServerFrameDebugContext,
         broken_clients: &mut Vec<u64>,
-        event_prefix: &str,
     ) -> bool {
-        let Some(client) = self.clients.get(&client_id) else {
-            match event_prefix {
-                "retained_send" => {
-                    crate::render_prof::event("retained_send_fallback.client_missing")
-                }
-                _ => crate::render_prof::event("full_render.client_missing"),
-            }
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            crate::render_prof::event("client_frame.client_missing");
             return false;
         };
-        let mut next_graphics_cache = client.graphics_cache.clone();
-        let graphics_surface_reset_pending = client.graphics_surface_reset_pending;
+        client.revoke_unsent_graphics();
 
+        let encode_graphics =
+            allow_graphics && self.app.state.kitty_graphics_enabled && cell_size.is_known();
+        let mut graphics = Vec::new();
+        let mut graphics_base = None;
         let mut graphics_us = None;
-        let mut direct_frame = None;
-        if allow_graphics && self.app.state.kitty_graphics_enabled && cell_size.is_known() {
-            let mut frame = snapshot.frame.as_ref().clone();
-            if graphics_surface_reset_pending {
-                frame.graphics = next_graphics_cache.clear_bytes();
+        if encode_graphics
+            || client.graphics_surface_reset_pending
+            || !client.graphics_cache.is_empty()
+        {
+            let graphics_started = Instant::now();
+            let mut next_cache = client.graphics_cache.clone();
+            if client.graphics_surface_reset_pending || !encode_graphics {
+                graphics = next_cache.clear_bytes();
             }
-            let debug_graphics_started = Instant::now();
-            let graphics_started = crate::render_prof::timer();
-            frame
-                .graphics
-                .extend(crate::kitty_graphics::encode_local_pane_graphics(
+            if encode_graphics {
+                graphics.extend(crate::kitty_graphics::encode_local_pane_graphics(
                     &self.app.state,
                     &self.app.terminal_runtimes,
                     cell_size,
-                    &mut next_graphics_cache,
+                    &mut next_cache,
                 ));
-            graphics_us = Some(debug_duration_us(debug_graphics_started.elapsed()));
-            crate::render_prof::duration_since("full_render.graphics_encode", graphics_started);
-            direct_frame = Some(frame);
-        } else if graphics_surface_reset_pending || !next_graphics_cache.is_empty() {
-            let mut frame = snapshot.frame.as_ref().clone();
-            frame.graphics = next_graphics_cache.clear_bytes();
-            direct_frame = Some(frame);
-        }
-
-        let mut commit_graphics_cache = direct_frame.is_some();
-        if let Some(frame) = direct_frame.as_mut() {
-            if frame.graphics.len() > MAX_GRAPHICS_FRAME_SIZE {
+                graphics_us = Some(debug_duration_us(graphics_started.elapsed()));
+                crate::render_prof::duration(
+                    "client_frame.graphics_encode",
+                    graphics_started.elapsed(),
+                );
+            }
+            if graphics.len() > MAX_FRAME_GRAPHICS_BYTES {
                 warn!(
                     client_id,
-                    graphics_bytes = frame.graphics.len(),
-                    max = MAX_GRAPHICS_FRAME_SIZE,
+                    graphics_bytes = graphics.len(),
+                    max = MAX_FRAME_GRAPHICS_BYTES,
                     "dropping oversized graphics payload for client frame"
                 );
-                frame.graphics.clear();
-                commit_graphics_cache = false;
+                graphics = Vec::new();
+            } else {
+                graphics_base = Some(GraphicsBase {
+                    cache: std::mem::replace(&mut client.graphics_cache, next_cache),
+                    surface_reset_pending: std::mem::take(
+                        &mut client.graphics_surface_reset_pending,
+                    ),
+                });
             }
-        }
-
-        let Some(client) = self.clients.get_mut(&client_id) else {
-            match event_prefix {
-                "retained_send" => {
-                    crate::render_prof::event("retained_send_fallback.client_missing")
-                }
-                _ => crate::render_prof::event("full_render.client_missing"),
-            }
-            return false;
-        };
-        let mut debug_timing = client.take_frame_debug_timing(Instant::now());
-        if let Some(timing) = &mut debug_timing {
-            debug_context.apply_to(timing);
-        }
-        let Some(render_actor) = client.render_actor.as_mut() else {
-            match event_prefix {
-                "retained_send" => {
-                    crate::render_prof::event("retained_send_fallback.writer_missing")
-                }
-                _ => crate::render_prof::event("full_render.writer_missing"),
-            }
-            return false;
-        };
-        let publish = if let Some(frame) = direct_frame {
-            render_actor.publish_frame(
-                client_id,
-                frame,
-                target_size,
-                debug_timing,
-                ClientRenderDebugContext {
-                    graphics_us,
-                    prepare_us: None,
-                },
-            )
-        } else {
-            render_actor.publish_snapshot(
-                client_id,
-                snapshot,
-                target_size,
-                debug_timing,
-                ClientRenderDebugContext {
-                    graphics_us,
-                    prepare_us: None,
-                },
-            )
-        };
-        self.handle_client_render_publish(
-            client_id,
-            publish,
-            commit_graphics_cache,
-            next_graphics_cache,
-            event_prefix,
-            broken_clients,
-        )
-    }
-
-    fn stream_frame_to_client(
-        &mut self,
-        client_id: u64,
-        mut frame: FrameData,
-        is_app_client: bool,
-        cell_size: crate::kitty_graphics::HostCellSize,
-        allow_graphics: bool,
-        debug_context: ServerFrameDebugContext,
-        broken_clients: &mut Vec<u64>,
-    ) -> bool {
-        let Some(client) = self.clients.get(&client_id) else {
-            return false;
-        };
-        let mut next_graphics_cache = client.graphics_cache.clone();
-        let graphics_surface_reset_pending = client.graphics_surface_reset_pending;
-
-        let mut graphics_us = None;
-        if is_app_client
-            && allow_graphics
-            && self.app.state.kitty_graphics_enabled
-            && cell_size.is_known()
-        {
-            if graphics_surface_reset_pending {
-                frame.graphics = next_graphics_cache.clear_bytes();
-            }
-            let debug_graphics_started = Instant::now();
-            let graphics_started = crate::render_prof::timer();
-            frame
-                .graphics
-                .extend(crate::kitty_graphics::encode_local_pane_graphics(
-                    &self.app.state,
-                    &self.app.terminal_runtimes,
-                    cell_size,
-                    &mut next_graphics_cache,
-                ));
-            graphics_us = Some(debug_duration_us(debug_graphics_started.elapsed()));
-            crate::render_prof::duration_since("full_render.graphics_encode", graphics_started);
-        } else {
-            frame.graphics = next_graphics_cache.clear_bytes();
-        }
-
-        let Some(client) = self.clients.get_mut(&client_id) else {
-            return false;
-        };
-        let mut commit_graphics_cache = true;
-        if frame.graphics.len() > MAX_GRAPHICS_FRAME_SIZE {
-            warn!(
-                client_id,
-                graphics_bytes = frame.graphics.len(),
-                max = MAX_GRAPHICS_FRAME_SIZE,
-                "dropping oversized graphics payload for client frame"
-            );
-            frame.graphics.clear();
-            commit_graphics_cache = false;
         }
 
         let mut debug_timing = client.take_frame_debug_timing(Instant::now());
         if let Some(timing) = &mut debug_timing {
             debug_context.apply_to(timing);
+            timing.server_graphics_us = graphics_us;
         }
-        let Some(render_actor) = client.render_actor.as_mut() else {
-            crate::render_prof::event("full_render.writer_missing");
+        let Some(writer) = &client.writer else {
+            crate::render_prof::event("client_frame.writer_missing");
             return false;
         };
-        match render_actor.publish_frame(
-            client_id,
+        match writer.render.publish(RenderJob {
             frame,
-            client.terminal_size,
+            graphics,
+            images_shown: !client.graphics_cache.is_empty(),
+            graphics_base,
+            target_size,
             debug_timing,
-            ClientRenderDebugContext {
-                graphics_us,
-                prepare_us: None,
-            },
-        ) {
-            ClientRenderPublish::SkippedUnchanged => {
-                crate::render_prof::event("full_render.skip_identical");
+        }) {
+            Ok(()) => {
+                crate::render_prof::event("client_frame.queued");
                 true
             }
-            ClientRenderPublish::Oversized => {
-                crate::render_prof::event("full_render.serialize_oversized");
-                false
-            }
-            ClientRenderPublish::SerializeError => {
-                broken_clients.push(client_id);
-                crate::render_prof::event("full_render.serialize_error");
-                false
-            }
-            ClientRenderPublish::Sent => {
-                if commit_graphics_cache {
-                    client.graphics_cache = next_graphics_cache;
-                    client.graphics_surface_reset_pending = false;
-                }
-                crate::render_prof::event("full_render.sent");
-                true
-            }
-            ClientRenderPublish::Disconnected => {
+            Err(OutboxDisconnected) => {
                 debug!(client_id, "client writer channel closed, marking as broken");
+                crate::render_prof::event("client_frame.writer_disconnected");
                 broken_clients.push(client_id);
-                crate::render_prof::event("full_render.writer_disconnected");
                 false
             }
         }
@@ -3355,20 +3096,24 @@ impl HeadlessServer {
             let (cols, rows) = self.effective_size;
             let area = Rect::new(0, 0, cols, rows);
             let resize_panes = self.app.state.view.pane_infos.is_empty();
-            let render_started = crate::render_prof::timer();
-            let _ = crate::server::render_stream::render_virtual_with_runtime_registry(
-                &mut self.app.state,
-                &self.app.terminal_runtimes,
-                area,
-                resize_panes,
-                crate::kitty_graphics::HostCellSize::default(),
-            );
-            crate::render_prof::duration_since("full_render.render_virtual", render_started);
+            if resize_panes {
+                crate::ui::compute_view_with_runtime_registry(
+                    &mut self.app.state,
+                    &self.app.terminal_runtimes,
+                    area,
+                );
+            } else {
+                crate::ui::compute_view_without_resizing_panes(
+                    &mut self.app.state,
+                    &self.app.terminal_runtimes,
+                    area,
+                );
+            }
             self.app.full_redraw_pending = false;
             crate::render_prof::duration_since("full_render.total", full_started);
             debug!(
                 cols,
-                rows, resize_panes, "rendered virtual frame with no attached clients"
+                rows, resize_panes, "updated the layout with no attached clients"
             );
             return;
         }
@@ -3405,15 +3150,14 @@ impl HeadlessServer {
                     let _snapshot_age = snapshot.created_at.elapsed();
                     crate::render_prof::counter("app_snapshot.generation", snapshot.generation);
                     debug_context.render = snapshot.debug;
-                    self.stream_app_snapshot_to_client(
+                    self.stream_frame_to_client(
                         client_id,
-                        snapshot.clone(),
+                        snapshot.frame.clone(),
                         (cols, rows),
                         cell_size,
                         Some(client_id) == self.foreground_client_id,
                         debug_context,
                         &mut broken_clients,
-                        "full_render",
                     );
                     continue;
                 }
@@ -3472,8 +3216,8 @@ impl HeadlessServer {
             };
             self.stream_frame_to_client(
                 client_id,
-                frame,
-                false,
+                Arc::new(frame),
+                (cols, rows),
                 cell_size,
                 false,
                 debug_context,
@@ -3962,7 +3706,7 @@ mod tests {
         let client_socket_identity =
             socket_file_identity(&socket_path).expect("test listener socket identity");
         let (server_event_tx, server_event_rx) = mpsc::channel(64);
-        let (server_input_tx, server_input_rx) = mpsc::unbounded_channel();
+        let (server_input_tx, server_input_rx) = input_queue::channel();
         let server_keybindings = app_keybindings(&app);
         let next_client_id = Arc::new(AtomicU64::new(1));
         let should_quit = Arc::new(AtomicBool::new(false));
@@ -4015,7 +3759,7 @@ mod tests {
         }
     }
 
-    fn test_workspace(name: &str) -> crate::workspace::Workspace {
+    pub(super) fn test_workspace(name: &str) -> crate::workspace::Workspace {
         let mut workspace = crate::workspace::Workspace::test_new(name);
         if let Some(tab) = workspace.tabs.get_mut(0) {
             tab.custom_name = Some(name.to_string());
@@ -4032,56 +3776,72 @@ mod tests {
 
     fn read_server_message(bytes: Vec<u8>) -> ServerMessage {
         let mut cursor = std::io::Cursor::new(bytes);
-        protocol::read_message(&mut cursor, MAX_FRAME_SIZE).expect("decode server message")
+        protocol::read_message(&mut cursor, protocol::MAX_GRAPHICS_FRAME_SIZE)
+            .expect("decode server message")
     }
 
-    fn read_server_frame(bytes: Vec<u8>) -> FrameData {
+    pub(super) struct ReceivedFrame {
+        pub(super) frame: FrameData,
+        debug_timing: Option<FrameDebugTiming>,
+    }
+
+    impl std::ops::Deref for ReceivedFrame {
+        type Target = FrameData;
+
+        fn deref(&self) -> &FrameData {
+            &self.frame
+        }
+    }
+
+    impl ReceivedFrame {
+        fn new(update: protocol::FrameUpdate) -> Self {
+            Self {
+                frame: update
+                    .apply(None)
+                    .expect("test receiver returns full frames"),
+                debug_timing: update.debug_timing,
+            }
+        }
+    }
+
+    fn blank_render_job() -> RenderJob {
+        RenderJob {
+            frame: Arc::new(FrameData::from_cells(
+                vec![protocol::CellData::plain(" "); 80 * 24],
+                80,
+                24,
+            )),
+            graphics: Vec::new(),
+            images_shown: false,
+            graphics_base: None,
+            target_size: (80, 24),
+            debug_timing: None,
+        }
+    }
+
+    pub(super) fn read_server_frame(bytes: Vec<u8>) -> ReceivedFrame {
         match read_server_message(bytes) {
-            ServerMessage::Frame(frame) => frame,
+            ServerMessage::Frame(update) => ReceivedFrame::new(update),
             other => panic!("expected frame, got {other:?}"),
         }
     }
 
     fn recv_server_frame_within(
-        rx: &LatestRenderReceiver,
+        rx: &RenderReceiver,
         timeout: Duration,
         label: &str,
-    ) -> FrameData {
+    ) -> ReceivedFrame {
         let deadline = Instant::now() + timeout;
         loop {
             let now = Instant::now();
             assert!(now < deadline, "timed out waiting for {label}");
             let remaining = deadline.saturating_duration_since(now);
             match read_server_message(rx.recv_timeout(remaining).expect(label)) {
-                ServerMessage::Frame(frame) => return frame,
+                ServerMessage::Frame(update) => return ReceivedFrame::new(update),
                 ServerMessage::Terminal(_) => panic!("expected frame for {label}, got terminal"),
                 _ => continue,
             }
         }
-    }
-
-    fn client_render_jobs(server: &HeadlessServer, client_id: u64) -> u64 {
-        server
-            .clients
-            .get(&client_id)
-            .and_then(|client| client.render_actor.as_ref())
-            .expect("client render actor")
-            .processed_jobs()
-    }
-
-    fn wait_for_client_render_jobs(
-        server: &HeadlessServer,
-        client_id: u64,
-        min_processed_jobs: u64,
-        label: &str,
-    ) {
-        server
-            .clients
-            .get(&client_id)
-            .and_then(|client| client.render_actor.as_ref())
-            .expect("client render actor")
-            .wait_for_processed_jobs(min_processed_jobs, Duration::from_millis(250))
-            .unwrap_or_else(|| panic!("timed out waiting for render actor job: {label}"));
     }
 
     fn test_client_input(client_id: u64, data: impl Into<Vec<u8>>) -> ServerEvent {
@@ -4110,8 +3870,8 @@ mod tests {
 
     fn frame_text(frame: &FrameData) -> String {
         frame
-            .cells
-            .chunks(usize::from(frame.width))
+            .rows
+            .iter()
             .map(|row| {
                 row.iter()
                     .map(|cell| cell.symbol.as_str())
@@ -4353,29 +4113,36 @@ mod tests {
         assert!(server.app.event_rx.try_recv().is_err());
     }
 
-    fn test_client_writer() -> (ClientWriter, ControlReceiver, LatestRenderReceiver) {
-        let (control_tx, control_rx) = control_channel();
-        let (render_tx, render_rx) = LatestRenderSender::channel();
-        (
-            ClientWriter {
-                control: control_tx,
-                render: render_tx,
-            },
-            control_rx,
-            render_rx,
-        )
+    pub(super) fn test_client_writer() -> (ClientWriter, ControlReceiver, RenderReceiver) {
+        split_channel()
     }
 
-    fn retained_test_server(
+    /// Puts `terminal_id` in the only pane of a new session.
+    fn show_terminal_in_a_session(
+        server: &mut HeadlessServer,
+        terminal_id: &crate::terminal::TerminalId,
+    ) -> crate::layout::PaneId {
+        let mut workspace = test_workspace("test");
+        let pane_id = workspace.focused_pane_id().expect("focused pane");
+        workspace.tabs[0]
+            .panes
+            .get_mut(&pane_id)
+            .expect("pane")
+            .attached_terminal_id = terminal_id.clone();
+        server.app.state.sessions = vec![workspace];
+        pane_id
+    }
+
+    pub(super) fn retained_test_server(
         initial_screen: &[u8],
-    ) -> (HeadlessServer, LatestRenderReceiver, crate::layout::PaneId) {
+    ) -> (HeadlessServer, RenderReceiver, crate::layout::PaneId) {
         retained_test_server_with_size(initial_screen, (80, 24))
     }
 
     fn retained_test_server_with_size(
         initial_screen: &[u8],
         size: (u16, u16),
-    ) -> (HeadlessServer, LatestRenderReceiver, crate::layout::PaneId) {
+    ) -> (HeadlessServer, RenderReceiver, crate::layout::PaneId) {
         let mut server = test_headless_server();
         let mut workspace = test_workspace("test");
         let pane_id = workspace.focused_pane_id().expect("focused pane");
@@ -4418,7 +4185,7 @@ mod tests {
         size: (u16, u16),
     ) -> (
         HeadlessServer,
-        LatestRenderReceiver,
+        RenderReceiver,
         crate::layout::PaneId,
         mpsc::Receiver<Bytes>,
     ) {
@@ -4435,7 +4202,7 @@ mod tests {
         render_encoding: RenderEncoding,
     ) -> (
         HeadlessServer,
-        LatestRenderReceiver,
+        RenderReceiver,
         crate::layout::PaneId,
         mpsc::Receiver<Bytes>,
     ) {
@@ -4539,7 +4306,7 @@ mod tests {
     }
 
     fn recv_bench_render_message_within(
-        rx: &LatestRenderReceiver,
+        rx: &RenderReceiver,
         timeout: Duration,
         label: &str,
     ) -> (Option<FrameDebugTiming>, usize, bool) {
@@ -4550,7 +4317,7 @@ mod tests {
             let remaining = deadline.saturating_duration_since(now);
             match read_server_message(rx.recv_timeout(remaining).expect(label)) {
                 ServerMessage::Frame(frame) => {
-                    return (frame.debug_timing, frame.cells.len(), true);
+                    return (frame.debug_timing, frame.rows.len(), true);
                 }
                 ServerMessage::Terminal(frame) => {
                     return (frame.debug_timing, frame.bytes.len(), frame.full);
@@ -4581,15 +4348,6 @@ mod tests {
             Duration::from_secs(1),
             "initial cursor-motion benchmark frame",
         );
-        server
-            .clients
-            .get(&1)
-            .unwrap()
-            .render_actor
-            .as_ref()
-            .unwrap()
-            .wait_for_last_frame(Duration::from_secs(1))
-            .expect("initial cursor-motion benchmark baseline");
 
         let pane_rect = server
             .app
@@ -4632,7 +4390,10 @@ mod tests {
 
             let render_started = Instant::now();
             assert!(
-                server.render_focused_latency_update_and_stream(Instant::now()),
+                matches!(
+                    server.render_focused_latency_update_and_stream(Instant::now()),
+                    FocusedRender::Done
+                ),
                 "{label} frame {frame_index} should use focused latency path"
             );
             stats
@@ -4924,9 +4685,9 @@ mod tests {
         );
 
         let mut broken_clients = Vec::new();
-        server.stream_app_snapshot_to_client(
+        server.stream_frame_to_client(
             client_id,
-            snapshot,
+            snapshot.frame.clone(),
             (cols, rows),
             cell_size,
             Some(client_id) == server.foreground_client_id,
@@ -4938,7 +4699,6 @@ mod tests {
                 target_count: 1,
             },
             &mut broken_clients,
-            "copy_mode_bench",
         );
         assert!(
             broken_clients.is_empty(),
@@ -5029,15 +4789,6 @@ mod tests {
             Duration::from_secs(1),
             "initial complex copy-mode scrollback benchmark frame",
         );
-        server
-            .clients
-            .get(&1)
-            .unwrap()
-            .render_actor
-            .as_ref()
-            .unwrap()
-            .wait_for_last_frame(Duration::from_secs(1))
-            .expect("complex copy-mode scrollback benchmark baseline");
 
         let mut stats = CopyModeScrollbackBenchStats::with_capacity(frames);
         for frame_index in 0..frames {
@@ -5102,8 +4853,8 @@ mod tests {
             if let Some(value) = timing.server_prepare_us {
                 stats.prepare_us.push(value);
             }
-            stats.encoded_bytes.push(frame.cells.len() as u64);
-            stats.checksum ^= frame.cells.len();
+            stats.encoded_bytes.push(frame.cells().count() as u64);
+            stats.checksum ^= frame.cells().count();
         }
         stats
     }
@@ -5248,15 +4999,6 @@ mod tests {
             Duration::from_secs(1),
             "scrolled host scroll benchmark baseline",
         );
-        server
-            .clients
-            .get(&1)
-            .unwrap()
-            .render_actor
-            .as_ref()
-            .unwrap()
-            .wait_for_last_frame(Duration::from_secs(1))
-            .expect("scrolled host scroll benchmark baseline");
 
         let mut stats = HostScrollBenchStats::with_capacity(frames);
         for frame_index in 0..frames {
@@ -5301,7 +5043,7 @@ mod tests {
             if let Some(value) = timing.server_prepare_us {
                 stats.prepare_us.push(value);
             }
-            stats.checksum ^= frame.cells.len();
+            stats.checksum ^= frame.cells().count();
         }
         stats
     }
@@ -5489,15 +5231,6 @@ mod tests {
             Duration::from_secs(1),
             "initial interaction benchmark frame",
         );
-        server
-            .clients
-            .get(&1)
-            .unwrap()
-            .render_actor
-            .as_ref()
-            .unwrap()
-            .wait_for_last_frame(Duration::from_secs(1))
-            .expect("initial interaction benchmark baseline");
 
         let mut total_loop_us = Vec::with_capacity(frames);
         let mut input_queue_us = Vec::with_capacity(frames);
@@ -5549,7 +5282,7 @@ mod tests {
             if let Some(value) = timing.server_prepare_us {
                 prepare_us.push(value);
             }
-            checksum ^= frame.cells.len();
+            checksum ^= frame.cells().count();
         }
         std::hint::black_box(checksum);
 
@@ -5604,14 +5337,12 @@ mod tests {
         );
         assert_eq!(actual.cursor, expected.cursor, "cursor mismatch");
         assert_eq!(actual.hyperlinks, expected.hyperlinks, "hyperlink mismatch");
-        assert_eq!(actual.graphics, expected.graphics, "graphics mismatch");
         assert_eq!(
-            actual.cells.len(),
-            expected.cells.len(),
+            actual.cells().count(),
+            expected.cells().count(),
             "cell length mismatch"
         );
-        for (idx, (actual_cell, expected_cell)) in
-            actual.cells.iter().zip(expected.cells.iter()).enumerate()
+        for (idx, (actual_cell, expected_cell)) in actual.cells().zip(expected.cells()).enumerate()
         {
             assert_eq!(
                 actual_cell,
@@ -6154,6 +5885,7 @@ next_tab = ""
             .app
             .terminal_runtimes
             .insert(terminal_id.clone(), runtime);
+        let pane_id = show_terminal_in_a_session(&mut server, &terminal_id);
         server.clients.insert(
             7,
             ClientConnection::new_with_mode(
@@ -6166,11 +5898,9 @@ next_tab = ""
                 crate::terminal_theme::TerminalTheme::default(),
                 None,
                 1,
-                RenderEncoding::SemanticFrame,
                 false,
                 None,
-            )
-            .expect("test client"),
+            ),
         );
 
         server
@@ -6199,11 +5929,39 @@ next_tab = ""
                 .offset_from_bottom,
             12
         );
-        assert!(server.app.input_render_bypass_pending);
+        assert_eq!(server.app.input_render_bypass, Some(pane_id));
 
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
         crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
+    }
+
+    #[test]
+    fn escape_key_is_not_joined_with_the_next_key() {
+        let mut server = test_headless_server();
+        for data in [&b"a"[..], b"b", b"\x1b", b"c", b"d"] {
+            server
+                .server_input_tx
+                .send(ServerEvent::ClientInput {
+                    client_id: 1,
+                    data: data.to_vec(),
+                    received_at: Instant::now(),
+                })
+                .expect("queue input");
+        }
+        let mut drained = DrainedInput::default();
+        let mut pending = None;
+        let mut joined = Vec::new();
+        while let Some(event) = pending
+            .take()
+            .or_else(|| server.next_priority_input_event(&mut drained))
+        {
+            match server.coalesce_priority_input_event(event, &mut pending, &mut drained) {
+                ServerEvent::ClientInput { data, .. } => joined.push(data),
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        assert_eq!(joined, [&b"ab"[..], b"\x1b", b"cd"]);
     }
 
     #[test]
@@ -6242,11 +6000,9 @@ next_tab = ""
                 crate::terminal_theme::TerminalTheme::default(),
                 None,
                 1,
-                RenderEncoding::SemanticFrame,
                 false,
                 None,
-            )
-            .expect("test client"),
+            ),
         );
 
         for _ in 0..(PRIORITY_INPUT_DRAIN_LIMIT + 10) {
@@ -6311,11 +6067,9 @@ next_tab = ""
                 crate::terminal_theme::TerminalTheme::default(),
                 None,
                 1,
-                RenderEncoding::SemanticFrame,
                 false,
                 None,
-            )
-            .expect("test client"),
+            ),
         );
 
         server
@@ -6404,7 +6158,11 @@ next_tab = ""
             terminal_id.clone(),
             crate::terminal::TerminalState::new(terminal_id.clone(), "/tmp".into()),
         );
-        server.app.terminal_runtimes.insert(terminal_id, runtime);
+        server
+            .app
+            .terminal_runtimes
+            .insert(terminal_id.clone(), runtime);
+        let pane_id = show_terminal_in_a_session(&mut server, &terminal_id);
         server.clients.insert(
             1,
             ClientConnection::new_with_mode(
@@ -6417,11 +6175,9 @@ next_tab = ""
                 crate::terminal_theme::TerminalTheme::default(),
                 None,
                 1,
-                RenderEncoding::TerminalAnsi,
                 false,
                 None,
-            )
-            .expect("test client"),
+            ),
         );
 
         server
@@ -6434,7 +6190,7 @@ next_tab = ""
             .unwrap();
 
         assert!(!server.drain_server_events());
-        assert!(server.app.input_render_bypass_pending);
+        assert_eq!(server.app.input_render_bypass, Some(pane_id));
         assert_eq!(input_rx.try_recv().unwrap(), Bytes::from_static(b"a"));
         assert_eq!(input_rx.try_recv().unwrap(), Bytes::from_static(b"b"));
         assert!(input_rx.try_recv().is_err());
@@ -7379,11 +7135,9 @@ next_tab = ""
 
         let (foreground_tx, _foreground_control_rx, foreground_rx) = test_client_writer();
         let (background_tx, _background_control_rx, background_rx) = test_client_writer();
-        let queued = HeadlessServer::frame_server_message(&ServerMessage::ReloadClientConfig)
-            .expect("serialize dummy message");
         background_tx
             .render
-            .send(queued)
+            .publish(blank_render_job())
             .expect("pre-fill background render queue");
 
         server.clients.insert(
@@ -7713,10 +7467,11 @@ next_tab = ""
                 .clients
                 .get(&1)
                 .unwrap()
-                .render_actor
+                .writer
                 .as_ref()
                 .unwrap()
-                .wait_for_terminal_seq(Duration::from_millis(100)),
+                .render
+                .terminal_seq(),
             Some(1)
         );
     }
@@ -7749,9 +7504,10 @@ next_tab = ""
                 .clients
                 .get(&1)
                 .unwrap()
-                .render_actor
+                .writer
                 .as_ref()
                 .unwrap()
+                .render
                 .terminal_seq()
                 .unwrap(),
             1
@@ -7765,9 +7521,10 @@ next_tab = ""
                 .clients
                 .get(&1)
                 .unwrap()
-                .render_actor
+                .writer
                 .as_ref()
                 .unwrap()
+                .render
                 .terminal_seq()
                 .unwrap(),
             1
@@ -7807,15 +7564,12 @@ next_tab = ""
         let _ = client_rx
             .recv_timeout(Duration::from_millis(100))
             .expect("initial semantic frame");
-        wait_for_client_render_jobs(&server, 1, 1, "initial semantic frame");
 
         assert!(!server.handle_server_event(test_client_input(1, b"j".to_vec())));
         assert_eq!(input_rx.try_recv().unwrap(), Bytes::from_static(b"j"));
-        assert!(server.app.input_render_bypass_pending);
+        assert!(server.app.input_render_bypass.is_some());
 
-        let processed_jobs = client_render_jobs(&server, 1);
         server.render_and_stream();
-        wait_for_client_render_jobs(&server, 1, processed_jobs + 1, "semantic input render");
         assert!(client_rx.try_recv().is_err());
     }
 
@@ -7857,7 +7611,6 @@ next_tab = ""
         let _ = client_rx
             .recv_timeout(Duration::from_millis(100))
             .expect("initial semantic frame");
-        wait_for_client_render_jobs(&server, 1, 1, "initial semantic mouse frame");
         let pane = server
             .app
             .state
@@ -7871,11 +7624,9 @@ next_tab = ""
 
         assert!(!server.handle_server_event(test_client_input(1, mouse_input.into_bytes())));
         assert!(!input_rx.try_recv().unwrap().is_empty());
-        assert!(server.app.input_render_bypass_pending);
+        assert!(server.app.input_render_bypass.is_some());
 
-        let processed_jobs = client_render_jobs(&server, 1);
         server.render_and_stream();
-        wait_for_client_render_jobs(&server, 1, processed_jobs + 1, "semantic mouse render");
         assert!(client_rx.try_recv().is_err());
     }
 
@@ -7951,9 +7702,10 @@ next_tab = ""
                 .clients
                 .get(&1)
                 .unwrap()
-                .render_actor
+                .writer
                 .as_ref()
                 .unwrap()
+                .render
                 .terminal_seq()
                 .unwrap(),
             1
@@ -7964,11 +7716,9 @@ next_tab = ""
     fn full_render_latest_slot_advances_terminal_ansi_baseline() {
         let mut server = test_headless_server();
         let (client_tx, _client_control_rx, client_rx) = test_client_writer();
-        let queued = HeadlessServer::frame_server_message(&ServerMessage::ReloadClientConfig)
-            .expect("serialize dummy message");
         client_tx
             .render
-            .send(queued)
+            .publish(blank_render_job())
             .expect("pre-fill render queue");
 
         server.clients.insert(
@@ -8002,9 +7752,10 @@ next_tab = ""
                 .clients
                 .get(&1)
                 .unwrap()
-                .render_actor
+                .writer
                 .as_ref()
                 .unwrap()
+                .render
                 .terminal_seq()
                 .unwrap(),
             1
@@ -8042,11 +7793,8 @@ next_tab = ""
         let _ = client_rx
             .recv_timeout(Duration::from_millis(100))
             .expect("expected first frame to be sent");
-        wait_for_client_render_jobs(&server, 1, 1, "initial identical-frame baseline");
 
-        let processed_jobs = client_render_jobs(&server, 1);
         server.render_and_stream();
-        wait_for_client_render_jobs(&server, 1, processed_jobs + 1, "identical-frame render");
         assert!(
             client_rx.try_recv().is_err(),
             "identical frame should not be sent twice"
@@ -8062,7 +7810,7 @@ next_tab = ""
                 .recv_timeout(Duration::from_millis(100))
                 .expect("initial frame"),
         );
-        assert!(first.cells.iter().any(|cell| cell.symbol == "a"));
+        assert!(first.cells().any(|cell| cell.symbol == "a"));
 
         let runtime = server
             .app
@@ -8077,7 +7825,7 @@ next_tab = ""
                 .recv_timeout(Duration::from_millis(100))
                 .expect("retained frame"),
         );
-        assert!(patched.cells.iter().any(|cell| cell.symbol == "Z"));
+        assert!(patched.cells().any(|cell| cell.symbol == "Z"));
         assert_eq!((patched.width, patched.height), (80, 24));
     }
 
@@ -8105,24 +7853,6 @@ next_tab = ""
         let _ = second_rx
             .recv_timeout(Duration::from_millis(100))
             .expect("initial second frame");
-        server
-            .clients
-            .get(&1)
-            .unwrap()
-            .render_actor
-            .as_ref()
-            .unwrap()
-            .wait_for_last_frame(Duration::from_millis(100))
-            .expect("first baseline");
-        server
-            .clients
-            .get(&2)
-            .unwrap()
-            .render_actor
-            .as_ref()
-            .unwrap()
-            .wait_for_last_frame(Duration::from_millis(100))
-            .expect("second baseline");
 
         let runtime = server
             .app
@@ -8143,8 +7873,8 @@ next_tab = ""
                 .expect("retained second frame"),
         );
 
-        assert!(first_patched.cells.iter().any(|cell| cell.symbol == "Z"));
-        assert!(second_patched.cells.iter().any(|cell| cell.symbol == "Z"));
+        assert!(first_patched.cells().any(|cell| cell.symbol == "Z"));
+        assert!(second_patched.cells().any(|cell| cell.symbol == "Z"));
     }
 
     #[tokio::test]
@@ -8202,8 +7932,8 @@ next_tab = ""
 
         assert_eq!((active_patched.width, active_patched.height), (120, 40));
         assert_eq!((mirror_patched.width, mirror_patched.height), (80, 24));
-        assert!(active_patched.cells.iter().any(|cell| cell.symbol == "Z"));
-        assert!(mirror_patched.cells.iter().any(|cell| cell.symbol == "Z"));
+        assert!(active_patched.cells().any(|cell| cell.symbol == "Z"));
+        assert!(mirror_patched.cells().any(|cell| cell.symbol == "Z"));
     }
 
     #[tokio::test]
@@ -8230,24 +7960,6 @@ next_tab = ""
         let _ = second_rx
             .recv_timeout(Duration::from_millis(100))
             .expect("initial second frame");
-        server
-            .clients
-            .get(&1)
-            .unwrap()
-            .render_actor
-            .as_ref()
-            .unwrap()
-            .wait_for_last_frame(Duration::from_millis(100))
-            .expect("first baseline");
-        server
-            .clients
-            .get(&2)
-            .unwrap()
-            .render_actor
-            .as_ref()
-            .unwrap()
-            .wait_for_last_frame(Duration::from_millis(100))
-            .expect("second baseline");
 
         let runtime = server
             .app
@@ -8263,13 +7975,13 @@ next_tab = ""
                 .recv_timeout(Duration::from_millis(100))
                 .expect("active retained frame"),
         );
-        assert!(first_frame.cells.iter().any(|cell| cell.symbol == "Z"));
+        assert!(first_frame.cells().any(|cell| cell.symbol == "Z"));
         let second_frame = read_server_frame(
             second_rx
                 .recv_timeout(Duration::from_millis(100))
                 .expect("mirror retained frame"),
         );
-        assert!(second_frame.cells.iter().any(|cell| cell.symbol == "Z"));
+        assert!(second_frame.cells().any(|cell| cell.symbol == "Z"));
         assert!(server.latency_critical_client_id.is_none());
     }
 
@@ -8326,12 +8038,10 @@ next_tab = ""
         let _ = retained_rx
             .recv_timeout(Duration::from_millis(100))
             .expect("initial retained baseline");
-        wait_for_client_render_jobs(&retained_server, 1, 1, "initial retained baseline");
         full_server.render_and_stream();
         let _ = full_rx
             .recv_timeout(Duration::from_millis(100))
             .expect("initial full baseline");
-        wait_for_client_render_jobs(&full_server, 1, 1, "initial full baseline");
 
         retained_server
             .app
@@ -8350,17 +8060,8 @@ next_tab = ""
             .expect("full runtime")
             .test_process_pty_bytes(update);
 
-        let retained_jobs = client_render_jobs(&retained_server, 1);
-        let full_jobs = client_render_jobs(&full_server, 1);
         assert!(retained_server.render_retained_pty_update_and_stream());
         full_server.render_and_stream();
-        wait_for_client_render_jobs(
-            &retained_server,
-            1,
-            retained_jobs + 1,
-            "retained update frame",
-        );
-        wait_for_client_render_jobs(&full_server, 1, full_jobs + 1, "full update frame");
 
         let retained_frame = read_server_frame(
             retained_rx
@@ -8387,12 +8088,10 @@ next_tab = ""
         let _ = retained_rx
             .recv_timeout(Duration::from_millis(100))
             .expect("initial retained baseline");
-        wait_for_client_render_jobs(&retained_server, 1, 1, "initial retained cursor baseline");
         full_server.render_and_stream();
         let _ = full_rx
             .recv_timeout(Duration::from_millis(100))
             .expect("initial full baseline");
-        wait_for_client_render_jobs(&full_server, 1, 1, "initial full cursor baseline");
 
         retained_server
             .app
@@ -8411,17 +8110,8 @@ next_tab = ""
             .expect("full runtime")
             .test_process_pty_bytes(update);
 
-        let retained_jobs = client_render_jobs(&retained_server, 1);
-        let full_jobs = client_render_jobs(&full_server, 1);
         assert!(retained_server.render_retained_pty_update_and_stream());
         full_server.render_and_stream();
-        wait_for_client_render_jobs(
-            &retained_server,
-            1,
-            retained_jobs + 1,
-            "retained cursor frame",
-        );
-        wait_for_client_render_jobs(&full_server, 1, full_jobs + 1, "full cursor frame");
 
         let retained_frame = read_server_frame(
             retained_rx
@@ -8443,15 +8133,6 @@ next_tab = ""
         let _ = client_rx
             .recv_timeout(Duration::from_millis(100))
             .expect("initial frame");
-        server
-            .clients
-            .get(&1)
-            .unwrap()
-            .render_actor
-            .as_ref()
-            .unwrap()
-            .wait_for_last_frame(Duration::from_millis(100))
-            .expect("initial baseline");
 
         let runtime = server
             .app
@@ -8471,7 +8152,7 @@ next_tab = ""
                 .recv_timeout(Duration::from_millis(100))
                 .expect("retained frame after safe mode"),
         );
-        assert!(patched.cells.iter().any(|cell| cell.symbol == "Z"));
+        assert!(patched.cells().any(|cell| cell.symbol == "Z"));
     }
 
     #[tokio::test]
@@ -8484,15 +8165,6 @@ next_tab = ""
             .recv_timeout(Duration::from_millis(100))
             .expect("full redraw frame");
         assert!(!server.app.full_redraw_pending);
-        server
-            .clients
-            .get(&1)
-            .unwrap()
-            .render_actor
-            .as_ref()
-            .unwrap()
-            .wait_for_last_frame(Duration::from_millis(100))
-            .expect("full redraw baseline");
 
         let runtime = server
             .app
@@ -8512,16 +8184,15 @@ next_tab = ""
             .recv_timeout(Duration::from_millis(100))
             .expect("initial frame");
         let inner_rect = server.app.state.view.pane_infos[0].inner_rect;
-        let client = server.clients.get_mut(&1).unwrap();
-        let mut frame = client
-            .render_actor
+        let mut frame = server
+            .last_app_frame
             .as_ref()
-            .and_then(|render_actor| render_actor.wait_for_last_frame(Duration::from_millis(100)))
-            .unwrap();
+            .expect("rendered app frame")
+            .frame
+            .as_ref()
+            .clone();
         frame.hyperlinks = vec!["https://example.com".to_owned()];
-        let hyperlink_idx =
-            usize::from(inner_rect.y) * usize::from(frame.width) + usize::from(inner_rect.x);
-        frame.cells[hyperlink_idx].hyperlink = Some(0);
+        frame.cell_mut(inner_rect.x, inner_rect.y).hyperlink = Some(0);
         server.store_app_frame_snapshot(frame, ServerRenderDebug::default());
 
         let runtime = server
@@ -8541,7 +8212,7 @@ next_tab = ""
                 .expect("full frame after hyperlink overwrite"),
         );
         assert!(
-            full.cells.iter().all(|cell| cell.hyperlink.is_none()),
+            full.cells().all(|cell| cell.hyperlink.is_none()),
             "full render should clear overwritten hyperlink cells"
         );
     }
@@ -8573,7 +8244,7 @@ next_tab = ""
                 .recv_timeout(Duration::from_millis(100))
                 .expect("retained frame with kitty enabled"),
         );
-        assert!(retained.cells.iter().any(|cell| cell.symbol == "Z"));
+        assert!(retained.cells().any(|cell| cell.symbol == "Z"));
     }
 
     #[tokio::test]
@@ -8611,8 +8282,6 @@ next_tab = ""
     #[tokio::test]
     async fn full_redraw_pending_clears_after_latest_slot_publish() {
         let (mut server, client_rx, pane_id) = retained_test_server(b"aaaa");
-        let queued = HeadlessServer::frame_server_message(&ServerMessage::ReloadClientConfig)
-            .expect("serialize dummy message");
         server
             .clients
             .get(&1)
@@ -8621,7 +8290,7 @@ next_tab = ""
             .as_ref()
             .unwrap()
             .render
-            .send(queued)
+            .publish(blank_render_job())
             .expect("pre-fill render queue");
         server.app.full_redraw_pending = true;
 

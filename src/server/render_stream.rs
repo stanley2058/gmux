@@ -1,82 +1,111 @@
 //! Virtual rendering helpers for headless client frame streaming.
 
+use std::sync::Arc;
+use std::time::Instant;
+
 use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
 use ratatui::layout::{Position, Rect, Size};
+use tracing::warn;
 
 use crate::app::state::AppState;
 use crate::app::Mode;
-use crate::protocol::render_ansi::{BlitEncoder, EncodedBlit};
+use crate::protocol::render_ansi::BlitEncoder;
 use crate::protocol::{
-    CursorState, FrameData, FrameDebugTiming, RenderEncoding, ServerMessage, TerminalFrame,
+    CursorState, FrameData, FrameUpdate, RenderEncoding, ServerMessage, TerminalFrame,
+    MAX_GRAPHICS_FRAME_SIZE,
 };
+use crate::server::client_outbox::{frame_server_message_with_max, RenderJob};
+use crate::server::render_snapshot::fit_frame_to_client_size;
 use crate::terminal::TerminalRuntimeRegistry;
 
-/// Per-client render baseline for the negotiated render encoding.
-pub(crate) enum ClientRenderState {
-    /// Semantic clients compare full frame data and skip identical frames.
-    Semantic { last_frame: Option<FrameData> },
-    /// Terminal-ANSI clients keep a terminal diff encoder and sequence number.
-    TerminalAnsi { blit_encoder: BlitEncoder, seq: u64 },
+/// What one client currently shows, in the negotiated render encoding.
+pub(crate) struct ClientRenderState {
+    seq: u64,
+    baseline: Baseline,
+    /// Whether the client may still show Kitty images.
+    images_shown: bool,
+    #[cfg(test)]
+    injected_panics: usize,
+}
+
+enum Baseline {
+    /// Semantic clients receive the rows that changed since this frame.
+    Semantic(Option<Arc<FrameData>>),
+    /// Terminal-ANSI clients receive terminal diffs.
+    TerminalAnsi(BlitEncoder),
 }
 
 impl ClientRenderState {
     pub(crate) fn new(render_encoding: RenderEncoding) -> Self {
-        match render_encoding {
-            RenderEncoding::SemanticFrame => Self::Semantic { last_frame: None },
-            RenderEncoding::TerminalAnsi => Self::TerminalAnsi {
-                blit_encoder: BlitEncoder::new(),
-                seq: 0,
+        Self {
+            seq: 0,
+            images_shown: false,
+            #[cfg(test)]
+            injected_panics: 0,
+            baseline: match render_encoding {
+                RenderEncoding::SemanticFrame => Baseline::Semantic(None),
+                RenderEncoding::TerminalAnsi => Baseline::TerminalAnsi(BlitEncoder::new()),
             },
         }
     }
 
+    /// Forgets what the client shows, so the next frame is sent in full.
     pub(crate) fn reset_baseline(&mut self) {
-        match self {
-            Self::Semantic { last_frame } => *last_frame = None,
-            Self::TerminalAnsi { blit_encoder, .. } => *blit_encoder = BlitEncoder::new(),
+        match &mut self.baseline {
+            Baseline::Semantic(last_frame) => *last_frame = None,
+            Baseline::TerminalAnsi(encoder) => *encoder = BlitEncoder::new(),
         }
     }
 
-    pub(crate) fn reset_semantic_input_baseline(&mut self) {
-        if let Self::Semantic { last_frame } = self {
-            *last_frame = None;
-        }
-    }
+    /// Encodes the transition from the previously encoded frame to `job`.
+    /// Returns `None` when the client already shows it.
+    ///
+    /// The caller must deliver the bytes: the next call builds on them.
+    pub(crate) fn encode(&mut self, job: &RenderJob) -> Option<Vec<u8>> {
+        let started = Instant::now();
+        let RenderJob {
+            ref frame,
+            ref graphics,
+            images_shown,
+            graphics_base: _,
+            target_size: (cols, rows),
+            mut debug_timing,
+        } = *job;
+        let frame = fit_frame_to_client_size(frame, cols, rows);
+        let seq = self.seq + 1;
+        let allow_scroll =
+            !std::mem::replace(&mut self.images_shown, images_shown) && !images_shown;
+        crate::render_prof::counter("prepare_frame.graphics.bytes", graphics.len() as u64);
 
-    pub(crate) fn prepare_frame(&mut self, frame: &FrameData) -> Option<PreparedRender> {
-        let debug_timing = frame.debug_timing;
-        let comparable_frame;
-        let frame_without_debug = if debug_timing.is_some() {
-            comparable_frame = {
-                let mut frame = frame.clone();
-                frame.debug_timing = None;
-                frame
-            };
-            &comparable_frame
-        } else {
-            frame
+        let mut set_prepare_time = || {
+            if let Some(timing) = &mut debug_timing {
+                timing.server_prepare_us =
+                    Some(started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+            }
+            debug_timing
         };
-
-        match self {
-            Self::Semantic { last_frame } => {
-                if last_frame.as_ref() == Some(frame_without_debug) {
+        let message = match &mut self.baseline {
+            Baseline::Semantic(last_frame) => {
+                if graphics.is_empty() && last_frame.as_ref() == Some(&frame) {
                     crate::render_prof::event("prepare_frame.semantic.skip_current");
                     return None;
                 }
                 crate::render_prof::event("prepare_frame.semantic.changed");
-                let mut outgoing = frame_without_debug.clone();
-                outgoing.debug_timing = debug_timing;
-                Some(PreparedRender {
-                    message: ServerMessage::Frame(outgoing),
-                    encoded: None,
-                })
+                let base = last_frame.as_deref().map(|frame| (self.seq, frame));
+                let mut update = FrameUpdate::new(seq, base, &frame);
+                update.graphics = graphics.clone();
+                update.images_shown = images_shown;
+                update.debug_timing = set_prepare_time();
+                *last_frame = Some(frame);
+                ServerMessage::Frame(update)
             }
-            Self::TerminalAnsi { blit_encoder, seq } => {
-                if blit_encoder.is_current(frame_without_debug) {
+            Baseline::TerminalAnsi(encoder) => {
+                if graphics.is_empty() && encoder.is_current(&frame) {
                     crate::render_prof::event("prepare_frame.ansi.skip_current");
                     return None;
                 }
-                let mut encoded = blit_encoder.encode(frame_without_debug, false);
+                let (width, height) = (frame.width, frame.height);
+                let mut encoded = encoder.encode(frame, allow_scroll);
                 crate::render_prof::event("prepare_frame.ansi.changed");
                 crate::render_prof::counter("prepare_frame.ansi.bytes", encoded.bytes.len() as u64);
                 if encoded.full {
@@ -84,53 +113,41 @@ impl ClientRenderState {
                 } else {
                     crate::render_prof::event("prepare_frame.ansi.partial");
                 }
-                insert_graphics_before_sync_end(&mut encoded.bytes, &frame.graphics);
-                crate::render_prof::counter(
-                    "prepare_frame.graphics.bytes",
-                    frame.graphics.len() as u64,
-                );
-                Some(PreparedRender {
-                    message: ServerMessage::Terminal(TerminalFrame {
-                        seq: *seq + 1,
-                        width: frame_without_debug.width,
-                        height: frame_without_debug.height,
-                        full: encoded.full,
-                        bytes: encoded.bytes.clone(),
-                        debug_timing,
-                    }),
-                    encoded: Some(encoded),
+                insert_graphics_before_sync_end(&mut encoded.bytes, graphics);
+                ServerMessage::Terminal(TerminalFrame {
+                    seq,
+                    width,
+                    height,
+                    full: encoded.full,
+                    bytes: encoded.bytes,
+                    debug_timing: set_prepare_time(),
                 })
             }
+        };
+        #[cfg(test)]
+        if self.injected_panics > 0 {
+            self.injected_panics -= 1;
+            panic!("injected encode panic");
         }
-    }
-
-    pub(crate) fn last_frame(&self) -> Option<&FrameData> {
-        match self {
-            Self::Semantic { last_frame } => last_frame.as_ref(),
-            Self::TerminalAnsi { blit_encoder, .. } => blit_encoder.last_frame(),
-        }
-    }
-
-    pub(crate) fn is_semantic(&self) -> bool {
-        matches!(self, Self::Semantic { .. })
-    }
-
-    pub(crate) fn commit_sent_frame(&mut self, frame: FrameData, prepared: PreparedRender) {
-        match (self, prepared.encoded) {
-            (Self::Semantic { last_frame }, None) => *last_frame = Some(frame),
-            (Self::TerminalAnsi { blit_encoder, seq }, Some(encoded)) => {
-                blit_encoder.commit(frame, encoded);
-                *seq += 1;
+        self.seq = seq;
+        match frame_server_message_with_max(&message, MAX_GRAPHICS_FRAME_SIZE) {
+            Ok(framed) => Some(framed),
+            Err(err) => {
+                warn!(err = %err, "failed to serialize frame for client");
+                self.reset_baseline();
+                None
             }
-            _ => {}
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn inject_panics(&mut self, count: usize) {
+        self.injected_panics = count;
+    }
+
+    #[cfg(test)]
     pub(crate) fn terminal_seq(&self) -> Option<u64> {
-        match self {
-            Self::Semantic { .. } => None,
-            Self::TerminalAnsi { seq, .. } => Some(*seq),
-        }
+        matches!(self.baseline, Baseline::TerminalAnsi(_)).then_some(self.seq)
     }
 }
 
@@ -156,26 +173,6 @@ fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .rposition(|window| window == needle)
-}
-
-/// A prepared client render message plus any baseline state needed after send.
-pub(crate) struct PreparedRender {
-    message: ServerMessage,
-    encoded: Option<EncodedBlit>,
-}
-
-impl PreparedRender {
-    pub(crate) fn message(&self) -> &ServerMessage {
-        &self.message
-    }
-
-    pub(crate) fn set_debug_timing(&mut self, timing: Option<FrameDebugTiming>) {
-        match &mut self.message {
-            ServerMessage::Frame(frame) => frame.debug_timing = timing,
-            ServerMessage::Terminal(frame) => frame.debug_timing = timing,
-            _ => {}
-        }
-    }
 }
 
 struct CursorTrackingBackend {

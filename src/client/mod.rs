@@ -14,7 +14,10 @@
 
 mod debug_overlay;
 mod input;
+mod output;
+mod presenter;
 mod terminal_geometry;
+mod worker;
 
 use std::collections::HashSet;
 use std::io::{self, Write as _};
@@ -33,15 +36,20 @@ use crossterm::event::{
 use crossterm::execute;
 use tracing::{debug, info, warn};
 
-use crate::protocol::render_ansi;
 use crate::protocol::{
     self, AttachScrollDirection, AttachScrollSource, ClientKeybindings, ClientLaunchMode,
-    ClientMessage, NotifyKind, RenderEncoding, ServerMessage, MAX_CLIPBOARD_IMAGE_PAYLOAD,
-    MAX_FRAME_SIZE, MAX_GRAPHICS_FRAME_SIZE, PROTOCOL_VERSION,
+    ClientMessage, RenderEncoding, ServerMessage, MAX_CLIPBOARD_IMAGE_PAYLOAD, MAX_FRAME_SIZE,
+    MAX_GRAPHICS_FRAME_SIZE, PROTOCOL_VERSION,
 };
 use crate::server::socket_paths::client_socket_path;
 
-use self::debug_overlay::{ClientDebugOverlay, ClientFrameKind, ClientFrameMetrics};
+use self::debug_overlay::ClientDebugOverlay;
+use self::output::{ClientOutput, TerminalWriter};
+use self::presenter::Presenter;
+use self::worker::Worker;
+
+/// Larger input is split, so the server can handle other input in between.
+const MAX_INPUT_MESSAGE: usize = 64 * 1024;
 
 static RECEIVED_KITTY_GRAPHICS_IDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 
@@ -51,22 +59,17 @@ static RECEIVED_KITTY_GRAPHICS_IDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::ne
 
 /// State tracking for the thin client.
 struct ClientState {
-    /// Stateful semantic-frame encoder used when the server sends FrameData.
-    blit_encoder: render_ansi::BlitEncoder,
-    /// Whether host mouse capture is currently active.
-    mouse_capture_active: bool,
     /// The terminal size we reported to the server in our last Hello/Resize.
     reported_size: (u16, u16),
-    /// Whether this client may write Kitty graphics bytes to its host terminal.
-    kitty_graphics_enabled: bool,
     /// Direct attach prefix escape state. None for full-app clients.
     attach_escape: Option<AttachEscapeState>,
     /// Rows scrolled for one direct-attach wheel notch.
     mouse_scroll_lines: usize,
     /// Whether outer focus gain should force a full host-terminal redraw.
     redraw_on_focus_gained: bool,
-    /// Optional client-local frame/input HUD for latency investigations.
-    debug_overlay: ClientDebugOverlay,
+    /// Whether the server runs on another machine, so programs in panes cannot
+    /// read this machine's clipboard themselves.
+    remote: bool,
 }
 
 #[derive(Debug, Default)]
@@ -186,12 +189,6 @@ fn attach_scroll_action(
             Some(AttachInputAction::None)
         }
         _ => None,
-    }
-}
-
-impl ClientState {
-    fn request_full_redraw(&mut self) {
-        self.blit_encoder = render_ansi::BlitEncoder::new();
     }
 }
 
@@ -377,14 +374,6 @@ fn write_terminal_restore_postlude(writer: &mut impl io::Write) -> io::Result<()
     writer.flush()
 }
 
-fn set_mouse_capture(enabled: bool) -> io::Result<()> {
-    if enabled {
-        execute!(io::stdout(), EnableMouseCapture)
-    } else {
-        execute!(io::stdout(), DisableMouseCapture)
-    }
-}
-
 fn restore_terminal_state(reset_modify_other_keys: bool) {
     let _ = clear_received_kitty_graphics(&mut io::stdout());
 
@@ -512,8 +501,10 @@ enum ClientLoopEvent {
     TerminalGone,
     /// Terminal resize detected.
     Resize(u16, u16, u32, u32),
-    /// Server message received.
+    /// Server message that the presenter does not handle.
     ServerMessage(ServerMessage),
+    /// A frame update did not apply; the server has to send a full frame.
+    FrameOutOfSync,
     /// Server reader thread exited (connection lost).
     ServerDisconnected,
     /// Timer tick.
@@ -628,9 +619,14 @@ fn run_client_with_mode(
     // Install a panic hook to restore the terminal on panic (same as monolithic).
     let in_tmux = std::env::var("TMUX").is_ok();
     let original_hook = std::panic::take_hook();
+    let panicked = Arc::new(AtomicBool::new(false));
+    let (hook_quit, hook_panicked) = (should_quit.clone(), panicked.clone());
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal_state(in_tmux);
         original_hook(info);
+        // A client that lost one of its threads would stay on screen, frozen.
+        hook_panicked.store(true, Ordering::Release);
+        hook_quit.store(true, Ordering::Release);
     }));
 
     // Create the tokio runtime.
@@ -657,6 +653,11 @@ fn run_client_with_mode(
     // Restore the terminal before printing any final status message.
     drop(_guard);
     finished.store(true, Ordering::Release);
+
+    if panicked.load(Ordering::Acquire) {
+        crate::logging::shutdown("client");
+        std::process::exit(1);
+    }
 
     if let Err(ClientError::RelaunchAfterHandoff) = result {
         report(format_args!("relaunching after live handoff..."));
@@ -807,8 +808,10 @@ fn relaunch_session(name: &str) -> io::Error {
 /// Uses a threaded architecture:
 /// - stdin reader thread → sends raw input bytes to main loop
 /// - resize poller thread → sends resize events to main loop
-/// - server reader thread → reads ServerMessages and sends to main loop
-/// - main loop: coordinates input, output, and server communication
+/// - server reader thread → reads ServerMessages and queues what they show
+/// - output thread → writes to the terminal
+/// - clipboard and notification threads → run desktop helpers
+/// - main loop: sends input and terminal changes to the server
 async fn run_client_loop(
     stream: UnixStream,
     geometry: terminal_geometry::Geometry,
@@ -820,28 +823,24 @@ async fn run_client_loop(
     negotiated_encoding: RenderEncoding,
     attach_escape: Option<AttachEscapeState>,
 ) -> Result<(), ClientError> {
-    let mut state = ClientState {
-        blit_encoder: render_ansi::BlitEncoder::new(),
-        mouse_capture_active,
+    let state = ClientState {
         reported_size: (geometry.0, geometry.1),
-        kitty_graphics_enabled,
         attach_escape,
         mouse_scroll_lines,
         redraw_on_focus_gained,
-        debug_overlay: ClientDebugOverlay::from_env(negotiated_encoding),
+        remote: std::env::var_os(crate::remote::REATTACH_COMMAND_ENV_VAR).is_some(),
     };
     debug!(?negotiated_encoding, "client render encoding active");
 
     // Separate stdin from frame/control events so queued server frames cannot
     // sit ahead of keyboard/mouse bytes waiting to be forwarded.
-    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<ClientLoopEvent>(256);
-    let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<ClientLoopEvent>(256);
+    let (event_tx, event_rx) = tokio::sync::mpsc::channel::<ClientLoopEvent>(256);
+    let (input_tx, input_rx) = tokio::sync::mpsc::channel::<ClientLoopEvent>(256);
 
     // Spawn the stdin reader thread.
     let stdin_quit = should_quit.clone();
-    let stdin_tx = input_tx.clone();
     std::thread::spawn(move || {
-        input::stdin_reader_loop(stdin_tx, &stdin_quit);
+        input::stdin_reader_loop(input_tx, &stdin_quit);
     });
 
     if state.attach_escape.is_none() {
@@ -855,296 +854,307 @@ async fn run_client_loop(
         terminal_geometry::watch(resize_tx, geometry, kitty_graphics_enabled, &resize_quit);
     });
 
+    // From here on, only this thread writes to the terminal.
+    let output = ClientOutput::default();
+    let debug_overlay = Arc::new(Mutex::new(ClientDebugOverlay::from_env(
+        negotiated_encoding,
+    )));
+    let terminal = TerminalWriter {
+        output: output.clone(),
+        writer: io::stdout(),
+        kitty_graphics_enabled,
+        debug_overlay: debug_overlay.clone(),
+    };
+    std::thread::spawn(move || terminal.run());
+
     // Spawn the server reader thread (blocking reads from the socket).
     // Clone the stream's file descriptor so we can read from a blocking stream.
+    let clipboard = Worker::spawn("clipboard");
+    let presenter = Presenter::new(output.clone(), clipboard.clone(), mouse_capture_active);
     let server_read_quit = should_quit.clone();
-    let server_read_tx = event_tx.clone();
     let read_stream = stream.try_clone().map_err(ClientError::ConnectionFailed)?;
     std::thread::spawn(move || {
-        let max_frame_size = if kitty_graphics_enabled {
-            MAX_GRAPHICS_FRAME_SIZE
-        } else {
-            MAX_FRAME_SIZE
-        };
-        server_reader_thread(
-            read_stream,
-            server_read_tx,
-            &server_read_quit,
-            max_frame_size,
-        );
+        server_reader_thread(read_stream, presenter, event_tx, &server_read_quit);
     });
 
     // Use the original stream for writing (blocking is fine since we write
     // from the async loop).
-    let mut write_stream = stream;
-    write_stream
+    stream
         .set_nonblocking(false)
         .map_err(ClientError::ConnectionFailed)?;
 
-    // Main event loop.
-    while !should_quit.load(Ordering::Acquire) {
-        let event = tokio::select! {
-            biased;
-            ev = input_rx.recv() => ev.unwrap_or(ClientLoopEvent::Timer),
-            ev = event_rx.recv() => ev.unwrap_or(ClientLoopEvent::Timer),
-            _ = tokio::time::sleep(Duration::from_millis(100)) => ClientLoopEvent::Timer,
-        };
-        state
-            .debug_overlay
-            .record_event_queue_len(event_rx.len() + input_rx.len());
+    let result = ClientLoop {
+        state,
+        server: stream,
+        output: output.clone(),
+        debug_overlay,
+        should_quit,
+    }
+    .run(input_rx, event_rx)
+    .await;
+    clipboard.finish();
+    output.finish();
+    result
+}
 
-        match event {
-            ClientLoopEvent::StdinInput { data, received_at } => {
-                let data = if let Some(attach_escape) = &mut state.attach_escape {
-                    match attach_escape.filter_input(
-                        data,
-                        state.reported_size.1,
-                        state.mouse_scroll_lines,
-                    ) {
-                        AttachInputAction::Forward(data) => data,
-                        AttachInputAction::Scroll {
-                            source,
-                            direction,
-                            lines,
-                            column,
-                            row,
-                            modifiers,
-                        } => {
-                            let msg = ClientMessage::AttachScroll {
-                                source,
-                                direction,
-                                lines,
-                                column,
-                                row,
-                                modifiers,
-                            };
-                            let input_write_started = Instant::now();
-                            if let Err(e) = write_to_server(&mut write_stream, &msg) {
-                                return Err(ClientError::ConnectionLost(e));
-                            }
-                            state.debug_overlay.record_input(
-                                received_at,
-                                0,
-                                input_write_started.elapsed(),
-                            );
-                            continue;
-                        }
-                        AttachInputAction::Detach => {
-                            let _ = write_to_server(&mut write_stream, &ClientMessage::Detach);
-                            return Ok(());
-                        }
-                        AttachInputAction::None => continue,
+/// A paste trigger that waits for this machine's clipboard. Later input waits
+/// behind it.
+struct PendingImagePaste {
+    image: tokio::sync::oneshot::Receiver<Option<crate::platform::ClipboardImage>>,
+    trigger: Vec<u8>,
+    received_at: Instant,
+}
+
+/// Forwards input and terminal changes to the server.
+struct ClientLoop {
+    state: ClientState,
+    server: UnixStream,
+    output: ClientOutput,
+    debug_overlay: Arc<Mutex<ClientDebugOverlay>>,
+    should_quit: Arc<AtomicBool>,
+}
+
+impl ClientLoop {
+    async fn run(
+        mut self,
+        mut input_rx: tokio::sync::mpsc::Receiver<ClientLoopEvent>,
+        mut event_rx: tokio::sync::mpsc::Receiver<ClientLoopEvent>,
+    ) -> Result<(), ClientError> {
+        let mut pending_image: Option<PendingImagePaste> = None;
+        while !self.should_quit.load(Ordering::Acquire) {
+            let event = tokio::select! {
+                biased;
+                image = wait_for_image(&mut pending_image) => {
+                    if let Some(paste) = pending_image.take() {
+                        self.finish_image_paste(paste, image)?;
                     }
-                } else {
-                    let events = crate::raw_input::parse_raw_input_bytes_sync(&data);
-                    if crate::raw_input::events_require_host_surface_redraw(
-                        &events,
-                        state.redraw_on_focus_gained,
-                    ) {
-                        state.request_full_redraw();
-                    }
-                    data
-                };
-                if should_bridge_clipboard_image_paste(&data) {
-                    if let Some(image) = crate::platform::read_clipboard_image() {
-                        if image.bytes.len() > MAX_CLIPBOARD_IMAGE_PAYLOAD {
-                            warn!(
-                                bytes = image.bytes.len(),
-                                max = MAX_CLIPBOARD_IMAGE_PAYLOAD,
-                                "local clipboard image is too large to bridge"
-                            );
-                            continue;
+                    continue;
+                }
+                ev = input_rx.recv(), if pending_image.is_none() => ev.unwrap_or(ClientLoopEvent::Timer),
+                ev = event_rx.recv() => ev.unwrap_or(ClientLoopEvent::Timer),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => ClientLoopEvent::Timer,
+            };
+            self.debug_overlay()
+                .record_event_queue_len(event_rx.len() + input_rx.len());
+
+            match event {
+                ClientLoopEvent::StdinInput { data, received_at } => {
+                    let data = if self.state.attach_escape.is_some() {
+                        match self.filter_attach_input(data, received_at)? {
+                            AttachInput::Forward(data) => data,
+                            AttachInput::Handled => continue,
+                            AttachInput::Detach => return Ok(()),
                         }
-                        info!(
-                            bytes = image.bytes.len(),
-                            extension = image.extension,
-                            "bridging local clipboard image paste to remote server"
-                        );
-                        let msg = ClientMessage::ClipboardImage {
-                            extension: image.extension.to_owned(),
-                            data: image.bytes,
-                        };
-                        if let Err(e) = write_to_server(&mut write_stream, &msg) {
-                            return Err(ClientError::ConnectionLost(e));
+                    } else {
+                        let events = crate::raw_input::parse_raw_input_bytes_sync(&data);
+                        if crate::raw_input::events_require_host_surface_redraw(
+                            &events,
+                            self.state.redraw_on_focus_gained,
+                        ) {
+                            self.output.request_full_redraw();
                         }
+                        data
+                    };
+                    if should_bridge_clipboard_image_paste(&data, self.state.remote) {
+                        pending_image = Some(read_image_for_paste(data, received_at));
                         continue;
                     }
-                    info!(
-                        "clipboard image paste trigger received, but local clipboard has no image"
-                    );
+                    self.forward_input(data, received_at)?;
                 }
-                let msg = ClientMessage::Input { data };
-                let input_bytes = match &msg {
-                    ClientMessage::Input { data } => data.len(),
-                    _ => 0,
-                };
-                let input_write_started = Instant::now();
-                if let Err(e) = write_to_server(&mut write_stream, &msg) {
-                    return Err(ClientError::ConnectionLost(e));
+                ClientLoopEvent::Resize(cols, rows, cell_width_px, cell_height_px) => {
+                    self.state.reported_size = (cols, rows);
+                    self.output.request_full_redraw();
+                    self.send(&ClientMessage::Resize {
+                        cols,
+                        rows,
+                        cell_width_px,
+                        cell_height_px,
+                    })?;
                 }
-                state.debug_overlay.record_input(
-                    received_at,
-                    input_bytes,
-                    input_write_started.elapsed(),
-                );
-            }
-            ClientLoopEvent::Resize(new_cols, new_rows, cell_width_px, cell_height_px) => {
-                state.reported_size = (new_cols, new_rows);
-                state.request_full_redraw();
-                let msg = ClientMessage::Resize {
-                    cols: new_cols,
-                    rows: new_rows,
-                    cell_width_px,
-                    cell_height_px,
-                };
-                if let Err(e) = write_to_server(&mut write_stream, &msg) {
-                    return Err(ClientError::ConnectionLost(e));
+                ClientLoopEvent::FrameOutOfSync => self.send(&ClientMessage::RequestFullFrame)?,
+                ClientLoopEvent::ServerMessage(message) => self.handle_server_message(message)?,
+                ClientLoopEvent::TerminalGone => {
+                    info!("terminal is gone, detaching");
+                    break;
+                }
+                ClientLoopEvent::ServerDisconnected => {
+                    return Err(ClientError::ConnectionLost(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "server closed connection",
+                    )));
+                }
+                ClientLoopEvent::Timer => {
+                    // Check if we should quit.
                 }
             }
-            ClientLoopEvent::ServerMessage(msg) => match msg {
-                ServerMessage::Frame(frame_data) => {
-                    let frame_bytes = frame_data.cells.len();
-                    let server_timing = frame_data.debug_timing;
-                    let encode_started = Instant::now();
-                    let encoded = state.blit_encoder.encode(&frame_data, false);
-                    let encode_duration = encode_started.elapsed();
-                    let encoded_bytes = encoded.bytes.len();
-                    let full = encoded.full;
-                    let mut stdout = io::stdout();
-                    let graphics = if state.kitty_graphics_enabled {
-                        frame_data.graphics.as_slice()
-                    } else {
-                        &[]
-                    };
-                    let write_started = Instant::now();
-                    let _ =
-                        write_encoded_frame_with_graphics(&mut stdout, &encoded.bytes, graphics);
-                    let _ = stdout.flush();
-                    let write_duration = write_started.elapsed();
-                    state.debug_overlay.record_frame(ClientFrameMetrics {
-                        kind: ClientFrameKind::Semantic,
-                        frame_bytes,
-                        encoded_bytes,
-                        full,
-                        encode_duration: Some(encode_duration),
-                        write_duration,
-                        server_timing,
-                        now: Instant::now(),
-                    });
-                    if state.debug_overlay.enabled() {
-                        let _ = state.debug_overlay.write(&mut stdout);
-                        let _ = stdout.flush();
-                    }
-                    state.blit_encoder.commit(frame_data, encoded);
-                }
-                ServerMessage::Terminal(frame) => {
-                    if state.kitty_graphics_enabled && contains_kitty_graphics_bytes(&frame.bytes) {
-                        record_received_kitty_graphics(&frame.bytes);
-                    }
-                    let seq = frame.seq;
-                    let width = frame.width;
-                    let height = frame.height;
-                    let full = frame.full;
-                    let server_timing = frame.debug_timing;
-                    let encoded_bytes = frame.bytes.len();
-                    let mut stdout = io::stdout();
-                    let write_started = Instant::now();
-                    let _ = stdout.write_all(&frame.bytes);
-                    let _ = stdout.flush();
-                    let write_duration = write_started.elapsed();
-                    state.debug_overlay.record_frame(ClientFrameMetrics {
-                        kind: ClientFrameKind::TerminalAnsi { seq },
-                        frame_bytes: width as usize * height as usize,
-                        encoded_bytes,
-                        full,
-                        encode_duration: None,
-                        write_duration,
-                        server_timing,
-                        now: Instant::now(),
-                    });
-                    if state.debug_overlay.enabled() {
-                        let _ = state.debug_overlay.write(&mut stdout);
-                        let _ = stdout.flush();
-                    }
-                }
-                ServerMessage::Graphics { bytes } => {
-                    if state.kitty_graphics_enabled {
-                        record_received_kitty_graphics(&bytes);
-                        let mut stdout = io::stdout();
-                        let _ = stdout.write_all(&bytes);
-                        let _ = stdout.flush();
-                    }
-                }
-                ServerMessage::ServerShutdown { reason } => {
-                    if should_relaunch_after_handoff(
-                        reason.as_deref(),
-                        state.attach_escape.is_some(),
-                    ) {
-                        should_quit.store(true, Ordering::Release);
-                        return Err(ClientError::RelaunchAfterHandoff);
-                    }
-                    return Err(ClientError::ServerShutdown { reason });
-                }
-                ServerMessage::Notify { kind, message } => {
-                    handle_notify(kind, &message);
-                }
-                ServerMessage::Clipboard { data } => {
-                    forward_clipboard(&data);
-                    let _ = io::stdout().flush();
-                }
-                ServerMessage::ReloadClientConfig => {
-                    reload_local_client_config(&mut state.redraw_on_focus_gained);
-                }
-                ServerMessage::SwitchSession { name } => {
-                    should_quit.store(true, Ordering::Release);
-                    return Err(ClientError::SwitchSession { name });
-                }
-                ServerMessage::MouseCapture { enabled } => {
-                    let desired = enabled;
-                    if desired != state.mouse_capture_active {
-                        set_mouse_capture(desired).map_err(ClientError::ConnectionFailed)?;
-                        state.mouse_capture_active = desired;
-                    }
-                }
-                ServerMessage::Welcome { .. } => {
-                    debug!("received unexpected Welcome in main loop");
-                }
-            },
-            ClientLoopEvent::TerminalGone => {
-                info!("terminal is gone, detaching");
-                break;
+        }
+
+        // Clean exit (signal or lost terminal). Send Detach before closing.
+        let _ = write_to_server(&mut self.server, &ClientMessage::Detach);
+        Ok(())
+    }
+
+    fn send(&mut self, message: &ClientMessage) -> Result<(), ClientError> {
+        write_to_server(&mut self.server, message).map_err(ClientError::ConnectionLost)
+    }
+
+    fn debug_overlay(&self) -> std::sync::MutexGuard<'_, ClientDebugOverlay> {
+        self.debug_overlay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn forward_input(&mut self, data: Vec<u8>, received_at: Instant) -> Result<(), ClientError> {
+        let bytes = data.len();
+        let write_started = Instant::now();
+        for data in data.chunks(MAX_INPUT_MESSAGE) {
+            self.send(&ClientMessage::Input {
+                data: data.to_vec(),
+            })?;
+        }
+        self.debug_overlay()
+            .record_input(received_at, bytes, write_started.elapsed());
+        Ok(())
+    }
+
+    fn filter_attach_input(
+        &mut self,
+        data: Vec<u8>,
+        received_at: Instant,
+    ) -> Result<AttachInput, ClientError> {
+        let Some(attach_escape) = &mut self.state.attach_escape else {
+            return Ok(AttachInput::Forward(data));
+        };
+        match attach_escape.filter_input(
+            data,
+            self.state.reported_size.1,
+            self.state.mouse_scroll_lines,
+        ) {
+            AttachInputAction::Forward(data) => Ok(AttachInput::Forward(data)),
+            AttachInputAction::Scroll {
+                source,
+                direction,
+                lines,
+                column,
+                row,
+                modifiers,
+            } => {
+                let write_started = Instant::now();
+                self.send(&ClientMessage::AttachScroll {
+                    source,
+                    direction,
+                    lines,
+                    column,
+                    row,
+                    modifiers,
+                })?;
+                self.debug_overlay()
+                    .record_input(received_at, 0, write_started.elapsed());
+                Ok(AttachInput::Handled)
             }
-            ClientLoopEvent::ServerDisconnected => {
-                return Err(ClientError::ConnectionLost(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "server closed connection",
-                )));
+            AttachInputAction::Detach => {
+                let _ = write_to_server(&mut self.server, &ClientMessage::Detach);
+                Ok(AttachInput::Detach)
             }
-            ClientLoopEvent::Timer => {
-                // Check if we should quit.
-            }
+            AttachInputAction::None => Ok(AttachInput::Handled),
         }
     }
 
-    // Clean exit (signal or lost terminal). Send Detach before closing.
-    let detach = ClientMessage::Detach;
-    let _ = write_to_server(&mut write_stream, &detach);
-    let _ = io::stdout().flush();
+    /// Sends the image, or the input that asked for it if there is none.
+    fn finish_image_paste(
+        &mut self,
+        paste: PendingImagePaste,
+        image: Option<crate::platform::ClipboardImage>,
+    ) -> Result<(), ClientError> {
+        let Some(image) = image else {
+            info!("clipboard image paste trigger received, but local clipboard has no image");
+            return self.forward_input(paste.trigger, paste.received_at);
+        };
+        if image.bytes.len() > MAX_CLIPBOARD_IMAGE_PAYLOAD {
+            warn!(
+                bytes = image.bytes.len(),
+                max = MAX_CLIPBOARD_IMAGE_PAYLOAD,
+                "local clipboard image is too large to bridge"
+            );
+            return Ok(());
+        }
+        info!(
+            bytes = image.bytes.len(),
+            extension = image.extension,
+            "bridging local clipboard image paste to server"
+        );
+        self.send(&ClientMessage::ClipboardImage {
+            extension: image.extension.to_owned(),
+            data: image.bytes,
+        })
+    }
 
-    Ok(())
+    fn handle_server_message(&mut self, message: ServerMessage) -> Result<(), ClientError> {
+        match message {
+            ServerMessage::ServerShutdown { reason } => {
+                if should_relaunch_after_handoff(
+                    reason.as_deref(),
+                    self.state.attach_escape.is_some(),
+                ) {
+                    self.should_quit.store(true, Ordering::Release);
+                    return Err(ClientError::RelaunchAfterHandoff);
+                }
+                Err(ClientError::ServerShutdown { reason })
+            }
+            ServerMessage::SwitchSession { name } => {
+                self.should_quit.store(true, Ordering::Release);
+                Err(ClientError::SwitchSession { name })
+            }
+            ServerMessage::ReloadClientConfig => {
+                reload_local_client_config(&mut self.state.redraw_on_focus_gained);
+                Ok(())
+            }
+            message => {
+                debug!(?message, "received unexpected message in main loop");
+                Ok(())
+            }
+        }
+    }
+}
+
+enum AttachInput {
+    Forward(Vec<u8>),
+    Handled,
+    Detach,
+}
+
+fn read_image_for_paste(trigger: Vec<u8>, received_at: Instant) -> PendingImagePaste {
+    let (image_tx, image) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = image_tx.send(crate::platform::read_clipboard_image());
+    });
+    PendingImagePaste {
+        image,
+        trigger,
+        received_at,
+    }
+}
+
+async fn wait_for_image(
+    pending: &mut Option<PendingImagePaste>,
+) -> Option<crate::platform::ClipboardImage> {
+    match pending {
+        Some(paste) => (&mut paste.image).await.ok().flatten(),
+        None => std::future::pending().await,
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Server reader thread
 // ---------------------------------------------------------------------------
 
-/// Blocking thread that reads ServerMessages from the server and sends them
-/// to the main event loop.
+/// Blocking thread that reads ServerMessages from the server, presents them, and
+/// sends the others to the main event loop.
 fn server_reader_thread(
     mut stream: UnixStream,
+    mut presenter: Presenter,
     event_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
     should_quit: &Arc<AtomicBool>,
-    max_frame_size: usize,
 ) {
     // Ensure the read stream is in blocking mode to avoid WouldBlock errors
     // from read_exact inside read_message. The stream should already be
@@ -1160,12 +1170,10 @@ fn server_reader_thread(
             break;
         }
 
-        match protocol::read_message(&mut stream, max_frame_size) {
+        match protocol::read_message(&mut stream, MAX_GRAPHICS_FRAME_SIZE) {
             Ok(msg) => {
-                if event_tx
-                    .blocking_send(ClientLoopEvent::ServerMessage(msg))
-                    .is_err()
-                {
+                let event = presenter.handle(msg);
+                if event.is_some_and(|event| event_tx.blocking_send(event).is_err()) {
                     break; // Main loop gone.
                 }
             }
@@ -1214,48 +1222,16 @@ fn reload_local_client_config(redraw_on_focus_gained: &mut bool) {
     }
 }
 
-fn handle_notify(kind: NotifyKind, message: &str) {
-    handle_notify_with_notifiers(
-        kind,
-        message,
-        crate::terminal_notify::show_notification,
-        crate::platform::show_desktop_notification,
-    );
-}
-
-fn handle_notify_with_notifiers(
-    kind: NotifyKind,
-    message: &str,
-    mut show_terminal_notification: impl FnMut(&str, Option<&str>) -> io::Result<bool>,
-    mut show_system_notification: impl FnMut(&str, Option<&str>) -> io::Result<bool>,
-) {
-    match kind {
-        NotifyKind::Toast => {
-            debug!(
-                message = message,
-                "received terminal toast notification from server"
-            );
-            let (title, body) = crate::terminal_notify::split_message(message);
-            if let Err(err) = show_terminal_notification(title, body) {
-                warn!(err = %err, "failed to emit terminal notification");
-            }
-        }
-        NotifyKind::SystemToast => {
-            debug!(
-                message = message,
-                "received system toast notification from server"
-            );
-            let (title, body) = crate::terminal_notify::split_message(message);
-            if let Err(err) = show_system_notification(title, body) {
-                warn!(err = %err, "failed to emit system notification");
-            }
-        }
-    }
-}
-
-fn should_bridge_clipboard_image_paste(data: &[u8]) -> bool {
+/// Whether `data` may be an attempt to paste an image from this machine.
+///
+/// Terminals send an empty paste when the clipboard holds an image. Ctrl+V only
+/// needs help on a remote server: a local program reads the clipboard itself.
+fn should_bridge_clipboard_image_paste(data: &[u8], remote: bool) -> bool {
     if data == b"\x1b[200~\x1b[201~" {
         return true;
+    }
+    if !remote {
+        return false;
     }
 
     let events = crate::raw_input::parse_raw_input_bytes_sync(data);
@@ -1266,26 +1242,6 @@ fn should_bridge_clipboard_image_paste(data: &[u8]) -> bool {
                 && key.modifiers == crossterm::event::KeyModifiers::CONTROL
                 && matches!(key.code, crossterm::event::KeyCode::Char('v' | 'V'))
     )
-}
-
-// ---------------------------------------------------------------------------
-// Clipboard forwarding
-// ---------------------------------------------------------------------------
-
-/// Decode a clipboard payload forwarded by the server.
-fn decode_clipboard_payload(data: &str) -> Option<Vec<u8>> {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD.decode(data).ok()
-}
-
-/// Forwards a clipboard write from the server to the local client clipboard.
-fn forward_clipboard(data: &str) {
-    let Some(bytes) = decode_clipboard_payload(data) else {
-        warn!("received invalid clipboard payload from server");
-        return;
-    };
-
-    crate::selection::write_osc52_bytes(&bytes);
 }
 
 // ---------------------------------------------------------------------------
@@ -1464,14 +1420,21 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_image_paste_bridge_triggers_on_ctrl_v_and_empty_paste() {
-        assert!(should_bridge_clipboard_image_paste(&[0x16]));
-        assert!(should_bridge_clipboard_image_paste(b"\x1b[118;5u"));
-        assert!(should_bridge_clipboard_image_paste(b"\x1b[200~\x1b[201~"));
-        assert!(!should_bridge_clipboard_image_paste(
-            b"\x1b[200~text\x1b[201~"
-        ));
-        assert!(!should_bridge_clipboard_image_paste(b"v"));
+    fn clipboard_image_paste_bridge_triggers_on_empty_paste_and_remote_ctrl_v() {
+        for remote in [false, true] {
+            assert!(should_bridge_clipboard_image_paste(
+                b"\x1b[200~\x1b[201~",
+                remote
+            ));
+            assert!(!should_bridge_clipboard_image_paste(
+                b"\x1b[200~text\x1b[201~",
+                remote
+            ));
+            assert!(!should_bridge_clipboard_image_paste(b"v", remote));
+            for ctrl_v in [&b"\x16"[..], b"\x1b[118;5u"] {
+                assert_eq!(should_bridge_clipboard_image_paste(ctrl_v, remote), remote);
+            }
+        }
     }
 
     #[test]
@@ -1883,66 +1846,5 @@ mod tests {
 
         assert!(!redraw_on_focus_gained);
         let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn toast_notify_from_server_is_emitted_even_when_attach_config_was_off() {
-        let mut emitted = None;
-
-        handle_notify_with_notifiers(
-            NotifyKind::Toast,
-            "pi finished: workspace 1",
-            |title, body| {
-                emitted = Some((title.to_string(), body.map(str::to_string)));
-                Ok(true)
-            },
-            |_, _| Ok(false),
-        );
-
-        assert_eq!(
-            emitted,
-            Some(("pi finished".to_string(), Some("workspace 1".to_string())))
-        );
-    }
-
-    #[test]
-    fn system_toast_notify_from_server_uses_system_notifier() {
-        let mut emitted = None;
-
-        handle_notify_with_notifiers(
-            NotifyKind::SystemToast,
-            "pi finished: workspace 1",
-            |_, _| Ok(false),
-            |title, body| {
-                emitted = Some((title.to_string(), body.map(str::to_string)));
-                Ok(true)
-            },
-        );
-
-        assert_eq!(
-            emitted,
-            Some(("pi finished".to_string(), Some("workspace 1".to_string())))
-        );
-    }
-
-    #[test]
-    fn decode_clipboard_payload_decodes_base64() {
-        assert_eq!(decode_clipboard_payload("dGVzdA=="), Some(b"test".to_vec()));
-    }
-
-    #[test]
-    fn decode_clipboard_payload_rejects_invalid_base64() {
-        assert_eq!(decode_clipboard_payload("not-base64!!!"), None);
-    }
-
-    #[test]
-    fn forward_clipboard_uses_local_clipboard_path() {
-        unsafe {
-            std::env::set_var("SSH_CONNECTION", "1 2 3 4");
-        }
-        forward_clipboard("dGVzdA==");
-        unsafe {
-            std::env::remove_var("SSH_CONNECTION");
-        }
     }
 }

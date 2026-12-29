@@ -13,7 +13,7 @@
 //! coordinates. That keeps selection stable while the pane scrolls.
 
 use ratatui::layout::Rect;
-use std::{ffi::OsStr, io::Write};
+use std::ffi::OsStr;
 
 use crate::{layout::PaneId, pane::ScrollMetrics};
 
@@ -343,18 +343,28 @@ fn should_prefer_osc52() -> bool {
     )
 }
 
+/// Copies to the system clipboard with native platform tools. Where those do not
+/// work, returns the OSC 52 sequence that makes the terminal copy.
+///
+/// Waits for the platform tool, so it must not run on an input or output thread.
+pub(crate) fn copy_to_clipboard(bytes: &[u8]) -> Option<String> {
+    let copied = !should_prefer_osc52() && crate::platform::write_clipboard(bytes);
+    (!copied).then(|| osc52_sequence(bytes))
+}
+
 /// Write clipboard bytes to the system clipboard via native platform tools or OSC 52.
 ///
 /// OSC 52 format: `ESC ] 52 ; c ; <base64> BEL`
 ///
 /// Some terminals still only honor BEL-terminated OSC 52 writes, so gmux
 /// emits BEL here even though ST works in newer emulators.
+#[cfg(not(test))]
 pub fn write_osc52_bytes(bytes: &[u8]) {
-    if !should_prefer_osc52() && crate::platform::write_clipboard(bytes) {
-        return;
-    }
+    use std::io::Write as _;
 
-    let sequence = osc52_sequence(bytes);
+    let Some(sequence) = copy_to_clipboard(bytes) else {
+        return;
+    };
     let _ = std::io::stdout().write_all(sequence.as_bytes());
     let _ = std::io::stdout().flush();
 }

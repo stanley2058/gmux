@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use crossterm::event::KeyCode;
+use tokio::sync::mpsc::error::TrySendError;
 use tracing::{debug, warn};
 
 use crate::{
@@ -37,12 +38,19 @@ impl App {
             PreparedTerminalInput::Ignored => return TerminalInputDispatch::Ignored,
         };
         if let Some(runtime) = self.lookup_runtime_sender(input.ws_idx, input.pane_id) {
-            if runtime.try_send_bytes(input.bytes).is_ok() {
-                self.held_keys.press(&key, Some(input.pane_id));
-                self.arm_input_render_bypass();
-                return TerminalInputDispatch::Forwarded {
-                    terminal_id: input.terminal_id,
-                };
+            match runtime.try_send_bytes(input.bytes) {
+                Ok(()) => {
+                    self.held_keys.press(&key, Some(input.pane_id));
+                    self.arm_input_render_bypass(input.pane_id);
+                    return TerminalInputDispatch::Forwarded {
+                        terminal_id: input.terminal_id,
+                    };
+                }
+                Err(TrySendError::Full(_)) => {
+                    self.show_refused_input_feedback();
+                    return TerminalInputDispatch::HandledByApp;
+                }
+                Err(TrySendError::Closed(_)) => {}
             }
         }
         TerminalInputDispatch::Ignored
@@ -199,7 +207,7 @@ impl App {
         if let Some(runtime) = self.lookup_runtime_sender(input.ws_idx, input.pane_id) {
             if runtime.send_bytes(input.bytes).await.is_ok() {
                 self.held_keys.press(&key, Some(input.pane_id));
-                self.arm_input_render_bypass();
+                self.arm_input_render_bypass(input.pane_id);
             }
         }
     }
@@ -910,13 +918,13 @@ mod tests {
         app.state.view.pane_infos = pane_infos;
 
         let key = crate::input::parse_terminal_key_sequence("\x1b\x7f").unwrap();
-        assert!(!app.input_render_bypass_pending);
+        assert!(app.input_render_bypass.is_none());
         app.handle_terminal_key_headless(key);
 
         let bytes = rx.try_recv().unwrap();
         assert_eq!(bytes.as_ref(), b"\x1b\x7f");
         assert!(rx.try_recv().is_err());
-        assert!(app.input_render_bypass_pending);
+        assert!(app.input_render_bypass.is_some());
     }
 
     #[tokio::test]

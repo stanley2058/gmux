@@ -12,7 +12,7 @@ use tracing::{debug, error};
 use unicode_width::UnicodeWidthStr;
 
 use crate::layout::PaneId;
-use crate::protocol::{self, CellData};
+use crate::protocol::{self, CellData, CellSymbol};
 #[cfg(unix)]
 use crate::server::handoff_screens::{PaneScreens, PrimaryScreen, PrimaryScreenLayout};
 use crate::sync::RecoveringMutex;
@@ -1452,8 +1452,8 @@ fn ghostty_collect_dirty_patch(
                     &mut grapheme_codepoints,
                     &mut symbol_scratch,
                 ) {
-                    Ok(symbol) => symbol.to_owned(),
-                    Err(_) => ghostty_blank_symbol_for_width(basic.wide).to_owned(),
+                    Ok(symbol) => CellSymbol::new(symbol),
+                    Err(_) => CellSymbol::new(ghostty_blank_symbol_for_width(basic.wide)),
                 };
                 patch_cells.push(cell_data_from_terminal_style(symbol, cell_style));
                 x += 1;
@@ -1871,12 +1871,12 @@ fn ghostty_reset_cell(
 
 fn blank_cell_data(default_fg: Option<Color>, default_bg: Option<Color>) -> CellData {
     cell_data_from_style(
-        " ".to_string(),
+        CellSymbol::SPACE,
         ghostty_default_style(default_fg, default_bg),
     )
 }
 
-fn cell_data_from_style(symbol: String, style: Style) -> CellData {
+fn cell_data_from_style(symbol: CellSymbol, style: Style) -> CellData {
     let underline_style = if style.add_modifier.contains(Modifier::UNDERLINED) {
         protocol::UNDERLINE_SINGLE
     } else {
@@ -1899,10 +1899,10 @@ struct TerminalCellStyle {
     overline: bool,
 }
 
-fn cell_data_from_terminal_style(symbol: String, cell_style: TerminalCellStyle) -> CellData {
+fn cell_data_from_terminal_style(symbol: CellSymbol, cell_style: TerminalCellStyle) -> CellData {
     CellData {
         symbol: if symbol.is_empty() {
-            " ".to_string()
+            CellSymbol::SPACE
         } else {
             symbol
         },

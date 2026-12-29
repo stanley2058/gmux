@@ -41,7 +41,7 @@ pub fn stdin_reader_loop(event_tx: mpsc::Sender<ClientLoopEvent>, should_quit: &
         match reader.read(&mut scratch) {
             Ok(0) => break,
             Ok(n) => {
-                for data in framer.push(&scratch[..n]) {
+                for data in join_plain_text(framer.push(&scratch[..n])) {
                     if event_tx
                         .blocking_send(ClientLoopEvent::StdinInput {
                             data,
@@ -75,6 +75,28 @@ pub fn stdin_reader_loop(event_tx: mpsc::Sender<ClientLoopEvent>, should_quit: &
             }
         }
     }
+}
+
+/// Joins neighbouring text chunks, so an unbracketed paste does not become one
+/// message per character. Keys and control sequences stay separate because the
+/// main loop looks for some of them.
+fn join_plain_text(chunks: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let is_text = |chunk: &[u8]| {
+        chunk
+            .iter()
+            .all(|byte| matches!(byte, b'\t' | b'\r' | b'\n' | 0x20..=0x7e | 0x80..))
+    };
+    let mut joined: Vec<Vec<u8>> = Vec::new();
+    let mut last_is_text = false;
+    for chunk in chunks {
+        let text = is_text(&chunk);
+        match joined.last_mut() {
+            Some(last) if text && last_is_text => last.extend_from_slice(&chunk),
+            _ => joined.push(chunk),
+        }
+        last_is_text = text;
+    }
+    joined
 }
 
 #[cfg(unix)]
@@ -127,6 +149,31 @@ mod tests {
     // Here we test the event type construction.
 
     use super::*;
+
+    #[test]
+    fn only_neighbouring_text_is_joined() {
+        let mut framer = crate::raw_input::RawInputByteFramer::default();
+        let chunks = framer.push("añ\r\x16bc\x1b[A\x1b[Ad\x02e\x1b[200~x\x1b[201~".as_bytes());
+        let joined = join_plain_text(chunks);
+        let joined: Vec<_> = joined
+            .iter()
+            .map(|chunk| chunk.escape_ascii().to_string())
+            .collect();
+        assert_eq!(
+            joined,
+            [
+                "a\\xc3\\xb1\\r",
+                "\\x16",
+                "bc",
+                "\\x1b[A",
+                "\\x1b[A",
+                "d",
+                "\\x02",
+                "e",
+                "\\x1b[200~x\\x1b[201~",
+            ]
+        );
+    }
 
     #[test]
     fn stdin_input_event_carries_raw_bytes() {

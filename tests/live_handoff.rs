@@ -30,13 +30,23 @@ struct RequestError {
 
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
-struct FrameWire {
+struct FrameRowWire {
+    y: u16,
     cells: Vec<CellWire>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+struct FrameWire {
+    seq: u64,
+    base_seq: Option<u64>,
     width: u16,
     height: u16,
+    rows: Vec<FrameRowWire>,
     cursor: Option<CursorWire>,
     hyperlinks: Vec<String>,
     graphics: Vec<u8>,
+    images_shown: bool,
     debug_timing: Option<FrameDebugTimingWire>,
 }
 
@@ -409,14 +419,13 @@ fn decode_frame_payload(payload: &[u8]) -> FrameWire {
 }
 
 fn find_text_in_frame(frame: &FrameWire, needle: &str) -> Option<(u16, u16)> {
-    let width = usize::from(frame.width.max(1));
-    for (row_idx, row) in frame.cells.chunks(width).enumerate() {
+    for row in &frame.rows {
         let mut line = String::new();
-        for cell in row {
+        for cell in &row.cells {
             line.push_str(&cell.symbol);
         }
         if let Some(col_idx) = line.find(needle) {
-            return Some((col_idx as u16, row_idx as u16));
+            return Some((col_idx as u16, row.y));
         }
     }
     None

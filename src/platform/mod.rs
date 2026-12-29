@@ -47,6 +47,7 @@ pub struct ClipboardImage {
     pub extension: &'static str,
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LimitedRead {
     Empty,
@@ -54,6 +55,7 @@ pub(crate) enum LimitedRead {
     Oversized,
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn read_limited_reader(
     mut reader: impl std::io::Read,
     max_bytes: usize,
@@ -90,6 +92,9 @@ pub(crate) fn read_limited_reader(
         };
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod helper_process;
 
 #[cfg(unix)]
 mod anonymous_file;

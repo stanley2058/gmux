@@ -5,17 +5,44 @@ use crossterm::terminal;
 /// How often the visible foreground program name is checked for changes.
 const FOREGROUND_NAME_INTERVAL: Duration = Duration::from_secs(1);
 
+use crate::layout::PaneId;
+use crate::render_signal::RenderRequest;
+
 use super::{
     repeat_key_identity, App, Mode, ANIMATION_INTERVAL, MIN_RENDER_INTERVAL, RESIZE_POLL_INTERVAL,
     SELECTION_AUTOSCROLL_INTERVAL,
 };
 impl App {
-    pub(crate) fn arm_input_render_bypass(&mut self) {
-        self.input_render_bypass_pending = true;
+    /// Lets the next output of `pane_id` skip the render interval once.
+    pub(crate) fn arm_input_render_bypass(&mut self, pane_id: PaneId) {
+        self.input_render_bypass = Some(pane_id);
     }
 
-    pub(crate) fn clear_input_render_bypass_after_pty_dirty(&mut self) {
-        self.input_render_bypass_pending = false;
+    pub(crate) fn arm_input_render_bypass_for_terminal(&mut self, terminal_id: &str) {
+        let pane_id = self.state.session_tab_entries().find_map(|entry| {
+            entry
+                .tab
+                .panes
+                .iter()
+                .find(|(_, pane)| pane.attached_terminal_id.to_string() == terminal_id)
+                .map(|(pane_id, _)| *pane_id)
+        });
+        if let Some(pane_id) = pane_id {
+            self.arm_input_render_bypass(pane_id);
+        }
+    }
+
+    pub(crate) fn input_render_bypass_due(&self) -> bool {
+        self.input_render_bypass
+            .is_some_and(|input_pane| self.render_dirty.affects(|pane| *pane == input_pane))
+    }
+
+    /// Takes the pending render requests, using up the bypass they satisfy.
+    pub(crate) fn take_render_request(&mut self) -> RenderRequest {
+        let request = self.render_dirty.take();
+        self.input_render_bypass
+            .take_if(|pane| request.everything || request.panes.contains(pane));
+        request
     }
 
     pub(crate) fn shutdown_detached_terminal_runtimes(&mut self) {
@@ -87,8 +114,8 @@ impl App {
                 match self.pass_through_key_event(key) {
                     super::input::PassThrough::NotApplicable => {}
                     outcome => {
-                        if matches!(outcome, super::input::PassThrough::Forwarded { .. }) {
-                            self.arm_input_render_bypass();
+                        if let super::input::PassThrough::Forwarded { terminal_id } = outcome {
+                            self.arm_input_render_bypass_for_terminal(&terminal_id);
                         }
                         return false;
                     }

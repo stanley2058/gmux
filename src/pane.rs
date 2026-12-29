@@ -23,6 +23,7 @@ use crate::pty::actor::{
     PtyAppResponseTiming, PtyDebugTimings, PtyIoActor, PtyIoActorConfig, PtyIoActorHandle,
     PtyReadResult,
 };
+use crate::render_signal::RenderSignal;
 
 mod compression;
 mod environment;
@@ -46,6 +47,59 @@ pub use self::{
 
 const PANE_TERM: &str = crate::config::DEFAULT_TERMINAL_TERM;
 const CHILD_WATCHER_STACK_BYTES: usize = 256 * 1024;
+/// Asks the main loop to show one pane's new output.
+#[derive(Clone)]
+struct RenderRequester {
+    pane_id: PaneId,
+    signal: Arc<RenderSignal>,
+    notify: Arc<Notify>,
+}
+
+impl RenderRequester {
+    fn request(&self) {
+        if self.signal.request_pane(self.pane_id) {
+            self.notify.notify_one();
+        }
+    }
+}
+
+/// Handles output on the thread that reads the PTY.
+fn pty_read_handler(
+    pane_id: PaneId,
+    terminal: Arc<PaneTerminal>,
+    child_pid: Arc<AtomicU32>,
+    response_writer: mpsc::Sender<Bytes>,
+    events: mpsc::Sender<AppEvent>,
+    render: RenderRequester,
+) -> impl FnMut(&[u8]) -> PtyReadResult + Send + 'static {
+    let rt = tokio::runtime::Handle::current();
+    move |bytes| {
+        let shell_pid = child_pid.load(Ordering::Acquire);
+        let result = terminal.process_pty_bytes(pane_id, shell_pid, bytes, &response_writer);
+        if result.request_render {
+            render.request();
+        }
+        if let Some(delay) = result.render_delay {
+            let render = render.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(delay).await;
+                render.request();
+            });
+        }
+        for content in result.clipboard_writes {
+            if let Err(err) = events.try_send(AppEvent::ClipboardWrite { content }) {
+                warn!(
+                    pane = pane_id.raw(),
+                    err = %err,
+                    "failed to queue OSC 52 clipboard write"
+                );
+            }
+        }
+        PtyReadResult {
+            terminal_responses: result.terminal_responses,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct SpawnInitialState<'a> {
@@ -570,7 +624,7 @@ impl PaneRuntime {
         shell_config: PaneShellConfig<'_>,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
-        render_dirty: Arc<AtomicBool>,
+        render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
         Self::spawn_with_initial_history(
             pane_id,
@@ -598,7 +652,7 @@ impl PaneRuntime {
         initial_history_ansi: Option<&str>,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
-        render_dirty: Arc<AtomicBool>,
+        render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
         let mut cmd = pane_shell_command_builder(shell_config)?;
         cmd.cwd(cwd);
@@ -631,7 +685,7 @@ impl PaneRuntime {
         host_terminal_theme: crate::terminal_theme::TerminalTheme,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
-        render_dirty: Arc<AtomicBool>,
+        render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.arg("-c");
@@ -668,7 +722,7 @@ impl PaneRuntime {
         host_terminal_theme: crate::terminal_theme::TerminalTheme,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
-        render_dirty: Arc<AtomicBool>,
+        render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
         Self::spawn_argv_command_with_initial_history(
             pane_id,
@@ -696,7 +750,7 @@ impl PaneRuntime {
         initial_history_ansi: Option<&str>,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
-        render_dirty: Arc<AtomicBool>,
+        render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
         let Some((program, args)) = argv.split_first() else {
             return Err(std::io::Error::new(
@@ -735,7 +789,7 @@ impl PaneRuntime {
         host_terminal_theme: crate::terminal_theme::TerminalTheme,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
-        render_dirty: Arc<AtomicBool>,
+        render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
         let crate::handoff_runtime::ImportedHandoffRuntime {
             master_fd,
@@ -798,44 +852,19 @@ impl PaneRuntime {
         let pty_debug_timings = Arc::new(Mutex::new(PtyDebugTimings::default()));
 
         let io = {
-            let terminal = terminal.clone();
-            let response_writer = response_tx.clone();
-            let render_notify = render_notify.clone();
-            let render_dirty = render_dirty.clone();
-            let child_pid = child_pid.clone();
-            let read_events = events.clone();
             let rt = tokio::runtime::Handle::current();
-            let delay_rt = rt.clone();
-            let on_read = Box::new(move |bytes: &[u8]| {
-                let shell_pid = child_pid.load(Ordering::Acquire);
-                let result =
-                    terminal.process_pty_bytes(pane_id, shell_pid, bytes, &response_writer);
-                if result.request_render && !render_dirty.swap(true, Ordering::AcqRel) {
-                    render_notify.notify_one();
-                }
-                if let Some(delay) = result.render_delay {
-                    let render_notify = render_notify.clone();
-                    let render_dirty = render_dirty.clone();
-                    delay_rt.spawn(async move {
-                        tokio::time::sleep(delay).await;
-                        if !render_dirty.swap(true, Ordering::AcqRel) {
-                            render_notify.notify_one();
-                        }
-                    });
-                }
-                for content in result.clipboard_writes {
-                    if let Err(err) = read_events.try_send(AppEvent::ClipboardWrite { content }) {
-                        warn!(
-                            pane = pane_id.raw(),
-                            err = %err,
-                            "failed to queue OSC 52 clipboard write"
-                        );
-                    }
-                }
-                PtyReadResult {
-                    terminal_responses: result.terminal_responses,
-                }
-            });
+            let on_read = pty_read_handler(
+                pane_id,
+                terminal.clone(),
+                child_pid.clone(),
+                response_tx.clone(),
+                events.clone(),
+                RenderRequester {
+                    pane_id,
+                    signal: render_dirty,
+                    notify: render_notify,
+                },
+            );
             let exit_events = events.clone();
             let on_reader_exit = Box::new(move || {
                 let _ = rt.block_on(exit_events.send(AppEvent::PaneDied {
@@ -849,7 +878,7 @@ impl PaneRuntime {
                 master_fd,
                 initially_quiesced: true,
                 debug_timings: pty_debug_timings.clone(),
-                on_read,
+                on_read: Box::new(on_read),
                 on_reader_exit: Some(on_reader_exit),
             })?)
         };
@@ -881,7 +910,7 @@ impl PaneRuntime {
         host_terminal_theme: crate::terminal_theme::TerminalTheme,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
-        render_dirty: Arc<AtomicBool>,
+        render_dirty: Arc<RenderSignal>,
         cmd: CommandBuilder,
         spawn_error_message: &'static str,
         initial_state: SpawnInitialState<'_>,
@@ -905,6 +934,12 @@ impl PaneRuntime {
         terminal.start_idle_compression();
         let kitty_keyboard_flags = Arc::new(AtomicU16::new(0));
         let pty_debug_timings = Arc::new(Mutex::new(PtyDebugTimings::default()));
+
+        let render = RenderRequester {
+            pane_id,
+            signal: render_dirty,
+            notify: render_notify,
+        };
 
         let spawned = crate::pty::backend::spawn_with_portable_pty(rows, cols, cmd)
             .inspect_err(|err| error!(pane = pane_id.raw(), err = %err, "{spawn_error_message}"))?;
@@ -953,49 +988,20 @@ impl PaneRuntime {
         }
 
         let io = {
-            let terminal = terminal.clone();
-            let response_writer = response_tx.clone();
-            let render_notify = render_notify.clone();
-            let render_dirty = render_dirty.clone();
-            let child_pid = child_pid.clone();
-            let events = events.clone();
-            let rt = tokio::runtime::Handle::current();
-            let on_read = Box::new(move |bytes: &[u8]| {
-                let shell_pid = child_pid.load(Ordering::Acquire);
-                let result =
-                    terminal.process_pty_bytes(pane_id, shell_pid, bytes, &response_writer);
-                if result.request_render && !render_dirty.swap(true, Ordering::AcqRel) {
-                    render_notify.notify_one();
-                }
-                if let Some(delay) = result.render_delay {
-                    let render_notify = render_notify.clone();
-                    let render_dirty = render_dirty.clone();
-                    rt.spawn(async move {
-                        tokio::time::sleep(delay).await;
-                        if !render_dirty.swap(true, Ordering::AcqRel) {
-                            render_notify.notify_one();
-                        }
-                    });
-                }
-                for content in result.clipboard_writes {
-                    if let Err(err) = events.try_send(AppEvent::ClipboardWrite { content }) {
-                        warn!(
-                            pane = pane_id.raw(),
-                            err = %err,
-                            "failed to send OSC 52 clipboard write"
-                        );
-                    }
-                }
-                PtyReadResult {
-                    terminal_responses: result.terminal_responses,
-                }
-            });
+            let on_read = pty_read_handler(
+                pane_id,
+                terminal.clone(),
+                child_pid.clone(),
+                response_tx.clone(),
+                events.clone(),
+                render.clone(),
+            );
             PaneRuntimeIo::Actor(PtyIoActor::spawn(PtyIoActorConfig {
                 pane_id: pane_id.raw(),
                 master_fd: spawned.master_fd,
                 initially_quiesced: false,
                 debug_timings: pty_debug_timings.clone(),
-                on_read,
+                on_read: Box::new(on_read),
                 on_reader_exit: None,
             })?)
         };
@@ -1003,8 +1009,6 @@ impl PaneRuntime {
         let _ = (initial_state, events.clone());
         let theme_child_pid = child_pid.clone();
         let theme_terminal = terminal.clone();
-        let theme_render_dirty = render_dirty.clone();
-        let theme_render_notify = render_notify.clone();
         let detect_handle = tokio::spawn(async move {
             loop {
                 let delay = if theme_terminal.has_transient_default_color_override() {
@@ -1014,11 +1018,8 @@ impl PaneRuntime {
                 };
                 tokio::time::sleep(delay).await;
                 let pid = theme_child_pid.load(Ordering::Acquire);
-                if pid > 0
-                    && theme_terminal.maybe_restore_host_terminal_theme(pane_id, pid)
-                    && !theme_render_dirty.swap(true, Ordering::AcqRel)
-                {
-                    theme_render_notify.notify_one();
+                if pid > 0 && theme_terminal.maybe_restore_host_terminal_theme(pane_id, pid) {
+                    render.request();
                 }
             }
         })
@@ -1601,7 +1602,7 @@ mod tests {
             PaneShellConfig::new("/bin/sh", crate::config::ShellModeConfig::NonLogin),
             events.clone(),
             Arc::new(Notify::new()),
-            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
         )
         .unwrap();
         let shell_pid = runtime.child_pid().unwrap();
@@ -1645,7 +1646,7 @@ mod tests {
             PaneShellConfig::new("/bin/sh", crate::config::ShellModeConfig::NonLogin),
             events,
             Arc::new(Notify::new()),
-            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
         )
         .unwrap()
     }
