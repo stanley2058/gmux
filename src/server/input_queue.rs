@@ -77,7 +77,8 @@ impl InputSender {
     /// Queues `event`, waiting while too much of this client's input is queued.
     pub(crate) fn send(&self, event: ServerEvent) -> Result<(), Closed> {
         let bytes = match &event {
-            ServerEvent::ClientInput { data, .. } => data.len(),
+            ServerEvent::ClientInput { data, .. }
+            | ServerEvent::ClientClipboardImage { data, .. } => data.len(),
             _ => 0,
         };
         // Receiving and dropping the queue both release permits.

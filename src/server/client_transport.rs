@@ -443,7 +443,10 @@ fn client_read_loop(
 fn is_priority_input_event(event: &ServerEvent) -> bool {
     matches!(
         event,
-        ServerEvent::ClientInput { .. } | ServerEvent::ClientAttachScroll { .. }
+        ServerEvent::ClientInput { .. }
+            | ServerEvent::ClientAttachScroll { .. }
+            // Its path is pasted as input, which must not follow later keys.
+            | ServerEvent::ClientClipboardImage { .. }
     )
 }
 
@@ -451,6 +454,17 @@ fn is_priority_input_event(event: &ServerEvent) -> bool {
 mod tests {
     use super::*;
     use crate::server::input_queue;
+
+    #[test]
+    fn a_pasted_image_stays_in_order_with_keys() {
+        assert!(is_priority_input_event(
+            &ServerEvent::ClientClipboardImage {
+                client_id: 1,
+                extension: "png".into(),
+                data: Vec::new(),
+            }
+        ));
+    }
 
     #[test]
     fn clamp_terminal_size_zero_zero() {
