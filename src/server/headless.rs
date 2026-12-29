@@ -1957,12 +1957,7 @@ impl HeadlessServer {
                     return false;
                 }
                 let events = if let Some(client) = self.clients.get_mut(&client_id) {
-                    let mut events = client.raw_input.push(&data);
-                    // The thin client only forwards a bare ESC after its local input timeout.
-                    if data.as_slice() == b"\x1b" {
-                        events.extend(client.raw_input.flush_timeout());
-                    }
-                    events
+                    client.raw_input.push_client_chunk(&data)
                 } else {
                     Vec::new()
                 };

@@ -35,7 +35,7 @@ pub fn stdin_reader_loop(event_tx: mpsc::Sender<ClientLoopEvent>, should_quit: &
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let mut scratch = [0u8; 4096];
-    let mut framer = crate::raw_input::RawInputByteFramer::default();
+    let mut framer = crate::raw_input::RawInputByteFramer::for_host_input();
 
     while !should_quit.load(Ordering::Acquire) {
         match reader.read(&mut scratch) {

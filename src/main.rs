@@ -46,6 +46,8 @@ mod session;
 mod terminal;
 mod terminal_notify;
 mod terminal_theme;
+#[cfg(test)]
+mod test_rng;
 mod ui;
 mod update;
 mod workspace;
