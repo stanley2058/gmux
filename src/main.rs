@@ -325,6 +325,42 @@ fn exit_if_nested_disabled(config: &config::Config) {
     }
 }
 
+/// Undoes everything the local mode changes in the terminal. A step that fails
+/// must not keep the others from running.
+fn restore_local_terminal(reset_modify_other_keys: bool) {
+    use std::io::Write;
+
+    let mut stdout = io::stdout();
+    if reset_modify_other_keys {
+        let _ = stdout.write_all(b"\x1b[>4;0m");
+    }
+    if crate::kitty_graphics::is_enabled() {
+        let _ = crate::kitty_graphics::clear_all_host_graphics();
+    }
+    let _ = crate::host_state::write_reset(&mut stdout);
+    let _ = stdout.write_all(crate::terminal_theme::DISABLE_APPEARANCE_REPORTS);
+    let _ = execute!(
+        stdout,
+        PopKeyboardEnhancementFlags,
+        DisableFocusChange,
+        DisableBracketedPaste,
+        DisableMouseCapture
+    );
+    // The non-`try` variant prints failures, and printing to a terminal that is
+    // gone panics.
+    let _ = ratatui::try_restore();
+}
+
+struct LocalTerminalGuard {
+    reset_modify_other_keys: bool,
+}
+
+impl Drop for LocalTerminalGuard {
+    fn drop(&mut self) {
+        restore_local_terminal(self.reset_modify_other_keys);
+    }
+}
+
 fn main() -> io::Result<()> {
     let raw_args: Vec<String> = std::env::args().collect();
     let args = match session::configure_from_args(&raw_args) {
@@ -552,25 +588,7 @@ fn main() -> io::Result<()> {
     let panic_resets_modify_other_keys = modify_other_keys_mode.is_some();
     std::panic::set_hook(Box::new(move |info| {
         tracing::error!("PANIC: {info}");
-        if panic_resets_modify_other_keys {
-            let _ = std::io::Write::write_all(&mut io::stdout(), b"\x1b[>4;0m");
-        }
-        if crate::kitty_graphics::is_enabled() {
-            let _ = crate::kitty_graphics::clear_all_host_graphics();
-        }
-        let _ = crate::host_state::write_reset(&mut io::stdout());
-        let _ = std::io::Write::write_all(
-            &mut io::stdout(),
-            crate::terminal_theme::DISABLE_APPEARANCE_REPORTS,
-        );
-        let _ = execute!(
-            io::stdout(),
-            PopKeyboardEnhancementFlags,
-            DisableFocusChange,
-            DisableBracketedPaste,
-            DisableMouseCapture
-        );
-        ratatui::restore();
+        restore_local_terminal(panic_resets_modify_other_keys);
         original_hook(info);
     }));
 
@@ -583,7 +601,16 @@ fn main() -> io::Result<()> {
         .build()
         .expect("failed to create tokio runtime");
 
+    let terminated = std::sync::Arc::new(tokio::sync::Notify::new());
+    let on_signal = terminated.clone();
+    if let Err(err) = ctrlc::set_handler(move || on_signal.notify_one()) {
+        tracing::warn!(err = %err, "failed to handle termination signals");
+    }
+
     let result = rt.block_on(async {
+        let _restore = LocalTerminalGuard {
+            reset_modify_other_keys: modify_other_keys_mode.is_some(),
+        };
         let mut terminal = ratatui::init();
         if config.ui.mouse_capture {
             execute!(io::stdout(), EnableMouseCapture)?;
@@ -618,40 +645,11 @@ fn main() -> io::Result<()> {
             event_hub,
         );
         app.start_update_check();
-        let terminated = std::sync::Arc::new(tokio::sync::Notify::new());
-        let on_signal = terminated.clone();
-        if let Err(err) = ctrlc::set_handler(move || on_signal.notify_one()) {
-            tracing::warn!(err = %err, "failed to handle termination signals");
-        }
-        // Ending the loop is enough: the terminal is restored below.
+        // Ending the loop is enough: the guard restores the terminal.
         let result = tokio::select! {
             result = app.run(&mut terminal) => result,
             () = terminated.notified() => Ok(()),
         };
-
-        // Reset modifyOtherKeys if we enabled it.
-        if modify_other_keys_mode.is_some() {
-            use std::io::Write;
-            std::io::stdout().write_all(b"\x1b[>4;0m")?;
-            std::io::stdout().flush()?;
-        }
-
-        if crate::kitty_graphics::is_enabled() {
-            crate::kitty_graphics::clear_all_host_graphics()?;
-        }
-        crate::host_state::write_reset(&mut io::stdout())?;
-        std::io::Write::write_all(
-            &mut io::stdout(),
-            crate::terminal_theme::DISABLE_APPEARANCE_REPORTS,
-        )?;
-        execute!(
-            io::stdout(),
-            PopKeyboardEnhancementFlags,
-            DisableFocusChange,
-            DisableBracketedPaste,
-            DisableMouseCapture
-        )?;
-        ratatui::restore();
 
         // Drop app (and all session panes) before runtime shuts down
         drop(app);
