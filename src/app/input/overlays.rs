@@ -154,6 +154,7 @@ impl AppState {
             width.max(4),
             height.max(4),
         )
+        .intersection(area)
     }
 
     pub(crate) fn navigator_inner_rect(&self) -> Rect {

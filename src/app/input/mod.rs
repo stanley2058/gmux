@@ -23,6 +23,8 @@ enum WheelRouting {
 const TAB_DRAG_THRESHOLD: u16 = 1;
 
 mod copy_mode;
+#[cfg(test)]
+mod fuzz;
 mod modal;
 mod mouse;
 mod navigate;
