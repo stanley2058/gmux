@@ -51,6 +51,9 @@ use crate::server::render_snapshot::{AppFrameSnapshot, ServerRenderDebug};
 use crate::server::socket_paths::{bind_client_socket, client_socket_path};
 use crate::server::terminal_attach::paste_payload_for_runtime;
 
+mod panic_recovery;
+use panic_recovery::{catch, PanicHistory, PanicPhase};
+
 #[cfg(test)]
 use crate::ipc::socket_file_identity;
 #[cfg(test)]
@@ -218,6 +221,10 @@ pub struct HeadlessServer {
     shutting_down: bool,
     /// Flag set while exporting live PTYs to a replacement server.
     handoff_in_progress: bool,
+    /// Set once the new server owns the panes of a live handoff.
+    handoff_committed: bool,
+    #[cfg(test)]
+    injected_panics: panic_recovery::InjectedPanics,
     /// True for a replacement server that imported live PTYs from handoff.
     handoff_restored: bool,
     /// Imported panes get one app-safe resize nudge after the first client attaches.
@@ -372,6 +379,9 @@ impl HeadlessServer {
             last_app_frame: None,
             shutting_down: false,
             handoff_in_progress: false,
+            handoff_committed: false,
+            #[cfg(test)]
+            injected_panics: Default::default(),
             handoff_restored: false,
             pending_handoff_repaint_nudge: false,
             should_quit,
@@ -404,12 +414,17 @@ impl HeadlessServer {
         let quit_notify = self.server_event_tx.clone();
         ctrlc_handler(should_quit, quit_notify);
 
+        self.run_loop().await
+    }
+
+    async fn run_loop(&mut self) -> io::Result<()> {
         // No input_rx needed — server doesn't read stdin.
         // We use None for input_rx so the event loop doesn't try to read from stdin.
         self.app.input_rx = None;
 
         let mut needs_render = true;
         let mut needs_full_render = true;
+        let mut panics = PanicHistory::default();
 
         loop {
             crate::render_prof::event("loop.tick");
@@ -417,166 +432,194 @@ impl HeadlessServer {
 
             // If shutdown has been initiated, complete it and exit.
             if self.shutting_down {
-                self.complete_shutdown()?;
+                catch(|| self.complete_shutdown()).unwrap_or(Ok(()))?;
                 break;
             }
 
             // Check if we should start shutting down.
             if self.app.state.should_quit || self.should_quit.load(Ordering::Acquire) {
-                self.initiate_shutdown();
+                catch(|| self.initiate_shutdown());
+                self.shutting_down = true;
                 continue;
             }
 
-            // 1. Check render_dirty flag from PTY reader tasks.
-            if self.app.render_dirty.load(Ordering::Acquire) {
-                needs_render = true;
-                self.record_debug_pty_dirty_for_pending_inputs(Instant::now());
-                crate::render_prof::event("render.request.pty_dirty");
-            }
+            let handled = catch(|| {
+                #[cfg(test)]
+                self.injected_panics.on_events();
 
-            // 2. Drain client input before slower internal/API/normal server work.
-            if self.drain_priority_input_events() {
-                needs_render = true;
-                needs_full_render = true;
-                crate::render_prof::event("full_render_cause.priority_input");
-            }
-
-            // 3. Drain a bounded internal-event batch. API handlers perform an
-            // exhaustive forwarding-aware drain before reading pane/runtime state.
-            if self.drain_internal_events_with_forwarding() {
-                needs_render = true;
-                needs_full_render = true;
-                crate::render_prof::event("full_render_cause.internal_events");
-            }
-
-            // 4. Drain API requests.
-            if self.drain_api_requests_with_shutdown_check() {
-                needs_render = true;
-                needs_full_render = true;
-                crate::render_prof::event("full_render_cause.api_requests");
-            }
-            self.app.drain_navigator_session_candidate_request();
-            self.app.drain_navigator_directory_candidate_request();
-
-            self.app.sync_focus_events();
-            self.app.sync_session_save_schedule();
-
-            // 5. Drain server events from client threads.
-            if self.drain_server_events() {
-                needs_render = true;
-                needs_full_render = true;
-                crate::render_prof::event("full_render_cause.server_events");
-            }
-
-            // 6. Handle scheduled tasks.
-            let now = Instant::now();
-            if self.handle_scheduled_tasks_headless(now, needs_render) {
-                needs_render = true;
-                needs_full_render = true;
-                crate::render_prof::event("full_render_cause.scheduled_tasks");
-            }
-            if self.handle_focused_latency_timers(now) {
-                needs_render = true;
-                crate::render_prof::event("render.request.focused_latency_timer");
-            }
-
-            // Handle deferred requests.
-            if self.app.state.request_complete_onboarding {
-                self.app.state.request_complete_onboarding = false;
-                self.app.open_settings_from_onboarding();
-                needs_render = true;
-                needs_full_render = true;
-                crate::render_prof::event("full_render_cause.deferred_onboarding");
-            }
-
-            if self.app.state.request_new_tab {
-                self.app.state.request_new_tab = false;
-                self.app.create_tab();
-                needs_render = true;
-                needs_full_render = true;
-                crate::render_prof::event("full_render_cause.deferred_new_tab");
-            }
-
-            if let Some(cwd) = self.app.state.request_new_session_cwd.take() {
-                if let Err(err) = self.app.create_additional_session(cwd) {
-                    tracing::error!(err = %err, "failed to create session from navigator");
+                // 1. Check render_dirty flag from PTY reader tasks.
+                if self.app.render_dirty.load(Ordering::Acquire) {
+                    needs_render = true;
+                    self.record_debug_pty_dirty_for_pending_inputs(Instant::now());
+                    crate::render_prof::event("render.request.pty_dirty");
                 }
+
+                // 2. Drain client input before slower internal/API/normal server work.
+                if self.drain_priority_input_events() {
+                    needs_render = true;
+                    needs_full_render = true;
+                    crate::render_prof::event("full_render_cause.priority_input");
+                }
+
+                // 3. Drain a bounded internal-event batch. API handlers perform an
+                // exhaustive forwarding-aware drain before reading pane/runtime state.
+                if self.drain_internal_events_with_forwarding() {
+                    needs_render = true;
+                    needs_full_render = true;
+                    crate::render_prof::event("full_render_cause.internal_events");
+                }
+
+                // 4. Drain API requests.
+                if self.drain_api_requests_with_shutdown_check() {
+                    needs_render = true;
+                    needs_full_render = true;
+                    crate::render_prof::event("full_render_cause.api_requests");
+                }
+                self.app.drain_navigator_session_candidate_request();
+                self.app.drain_navigator_directory_candidate_request();
+
+                self.app.sync_focus_events();
+                self.app.sync_session_save_schedule();
+
+                // 5. Drain server events from client threads.
+                if self.drain_server_events() {
+                    needs_render = true;
+                    needs_full_render = true;
+                    crate::render_prof::event("full_render_cause.server_events");
+                }
+
+                // 6. Handle scheduled tasks.
+                let now = Instant::now();
+                if self.handle_scheduled_tasks_headless(now, needs_render) {
+                    needs_render = true;
+                    needs_full_render = true;
+                    crate::render_prof::event("full_render_cause.scheduled_tasks");
+                }
+                if self.handle_focused_latency_timers(now) {
+                    needs_render = true;
+                    crate::render_prof::event("render.request.focused_latency_timer");
+                }
+
+                // Handle deferred requests.
+                if self.app.state.request_complete_onboarding {
+                    self.app.state.request_complete_onboarding = false;
+                    self.app.open_settings_from_onboarding();
+                    needs_render = true;
+                    needs_full_render = true;
+                    crate::render_prof::event("full_render_cause.deferred_onboarding");
+                }
+
+                if self.app.state.request_new_tab {
+                    self.app.state.request_new_tab = false;
+                    self.app.create_tab();
+                    needs_render = true;
+                    needs_full_render = true;
+                    crate::render_prof::event("full_render_cause.deferred_new_tab");
+                }
+
+                if let Some(cwd) = self.app.state.request_new_session_cwd.take() {
+                    if let Err(err) = self.app.create_additional_session(cwd) {
+                        tracing::error!(err = %err, "failed to create session from navigator");
+                    }
+                    needs_render = true;
+                    needs_full_render = true;
+                    crate::render_prof::event("full_render_cause.deferred_new_session");
+                }
+
+                if let Some(name) = self.app.state.request_switch_session_name.take() {
+                    self.send_to_foreground_client(ServerMessage::SwitchSession { name });
+                    needs_render = true;
+                    needs_full_render = true;
+                    crate::render_prof::event("full_render_cause.session_switch");
+                }
+
+                if self.app.state.request_reload_config {
+                    self.app.state.request_reload_config = false;
+                    self.reload_server_config(true);
+                    needs_render = true;
+                    needs_full_render = true;
+                    crate::render_prof::event("full_render_cause.config_reload");
+                }
+
+                if self.app.state.request_start_self_update {
+                    self.app.state.request_start_self_update = false;
+                    self.app.start_self_update();
+                    needs_render = true;
+                    needs_full_render = true;
+                    crate::render_prof::event("full_render_cause.self_update");
+                }
+
+                if latest_app_client(&self.clients).is_some() && self.app.ensure_default_session() {
+                    needs_render = true;
+                    needs_full_render = true;
+                    crate::render_prof::event("full_render_cause.default_session");
+                }
+
+                self.drain_client_config_reload_request();
+                self.stream_host_mouse_capture_mode();
+
+                self.app.sync_headless_animation_timer(now);
+                now
+            });
+            let Some(now) = handled else {
+                self.recover_from_panic(&mut panics, PanicPhase::Events)?;
                 needs_render = true;
                 needs_full_render = true;
-                crate::render_prof::event("full_render_cause.deferred_new_session");
-            }
-
-            if let Some(name) = self.app.state.request_switch_session_name.take() {
-                self.send_to_foreground_client(ServerMessage::SwitchSession { name });
-                needs_render = true;
-                needs_full_render = true;
-                crate::render_prof::event("full_render_cause.session_switch");
-            }
-
-            if self.app.state.request_reload_config {
-                self.app.state.request_reload_config = false;
-                self.reload_server_config(true);
-                needs_render = true;
-                needs_full_render = true;
-                crate::render_prof::event("full_render_cause.config_reload");
-            }
-
-            if self.app.state.request_start_self_update {
-                self.app.state.request_start_self_update = false;
-                self.app.start_self_update();
-                needs_render = true;
-                needs_full_render = true;
-                crate::render_prof::event("full_render_cause.self_update");
-            }
-
-            if latest_app_client(&self.clients).is_some() && self.app.ensure_default_session() {
-                needs_render = true;
-                needs_full_render = true;
-                crate::render_prof::event("full_render_cause.default_session");
-            }
-
-            self.drain_client_config_reload_request();
-            self.stream_host_mouse_capture_mode();
-
-            self.app.sync_headless_animation_timer(now);
+                continue;
+            };
 
             // 7. Render virtually and stream frames.
             let input_bypass = self.app.input_render_bypass_pending
                 && self.app.render_dirty.load(Ordering::Acquire);
-            if needs_render && (self.app.can_render_now(now) || input_bypass) {
-                crate::render_prof::event("render.attempt");
-                let pty_dirty = self.app.render_dirty.swap(false, Ordering::AcqRel);
-                if pty_dirty {
-                    self.app.clear_input_render_bypass_after_pty_dirty();
-                }
-                if pty_dirty {
-                    crate::render_prof::event("render.attempt.pty_dirty");
-                }
-                if needs_full_render {
-                    crate::render_prof::event("retained_gate.needs_full_render");
-                } else if !pty_dirty {
-                    crate::render_prof::event("retained_gate.not_pty_dirty");
-                }
-                let rendered_focused_latency = pty_dirty
-                    && !needs_full_render
-                    && self.focused_latency_active(now)
-                    && self.render_focused_latency_update_and_stream(now);
-                let rendered_retained = !rendered_focused_latency
-                    && pty_dirty
-                    && !needs_full_render
-                    && self.render_retained_pty_update_and_stream();
-                if !rendered_retained {
-                    if rendered_focused_latency {
-                        crate::render_prof::event("focused_latency.rendered");
-                    } else {
-                        crate::render_prof::event("full_render.invoke");
-                        self.render_and_stream();
+            let render_blocked_until = panics.render_blocked_until(now);
+            if needs_render
+                && render_blocked_until.is_none()
+                && (self.app.can_render_now(now) || input_bypass)
+            {
+                let rendered = catch(|| {
+                    #[cfg(test)]
+                    self.injected_panics.on_render();
+
+                    crate::render_prof::event("render.attempt");
+                    let pty_dirty = self.app.render_dirty.swap(false, Ordering::AcqRel);
+                    if pty_dirty {
+                        self.app.clear_input_render_bypass_after_pty_dirty();
                     }
-                }
-                if !rendered_focused_latency {
-                    self.clear_latency_background_dirty();
-                }
+                    if pty_dirty {
+                        crate::render_prof::event("render.attempt.pty_dirty");
+                    }
+                    if needs_full_render {
+                        crate::render_prof::event("retained_gate.needs_full_render");
+                    } else if !pty_dirty {
+                        crate::render_prof::event("retained_gate.not_pty_dirty");
+                    }
+                    let rendered_focused_latency = pty_dirty
+                        && !needs_full_render
+                        && self.focused_latency_active(now)
+                        && self.render_focused_latency_update_and_stream(now);
+                    let rendered_retained = !rendered_focused_latency
+                        && pty_dirty
+                        && !needs_full_render
+                        && self.render_retained_pty_update_and_stream();
+                    if !rendered_retained {
+                        if rendered_focused_latency {
+                            crate::render_prof::event("focused_latency.rendered");
+                        } else {
+                            crate::render_prof::event("full_render.invoke");
+                            self.render_and_stream();
+                        }
+                    }
+                    if !rendered_focused_latency {
+                        self.clear_latency_background_dirty();
+                    }
+                });
                 self.app.last_render_at = Some(now);
+                if rendered.is_none() {
+                    self.recover_from_panic(&mut panics, PanicPhase::Render)?;
+                    needs_full_render = true;
+                    continue;
+                }
+                panics.render_succeeded();
                 needs_render = false;
                 needs_full_render = false;
                 continue;
@@ -585,8 +628,9 @@ impl HeadlessServer {
             // 8. Wait for next event.
             let next_deadline = self
                 .app
-                .next_headless_loop_deadline(now, needs_render)
+                .next_headless_loop_deadline(now, needs_render && render_blocked_until.is_none())
                 .into_iter()
+                .chain(render_blocked_until)
                 .chain(self.next_focused_latency_deadline(now))
                 .min()
                 .map(|deadline| deadline.min(now + IDLE_WAKE_INTERVAL))
@@ -615,7 +659,7 @@ impl HeadlessServer {
                 }
             };
 
-            match event {
+            let handled = catch(|| match event {
                 LoopEvent::Timer => {}
                 LoopEvent::Internal(ev) => {
                     if self.handle_internal_event_with_forwarding(ev) {
@@ -640,12 +684,17 @@ impl HeadlessServer {
                         needs_render = true;
                     }
                 }
+            });
+            if handled.is_none() {
+                self.recover_from_panic(&mut panics, PanicPhase::Events)?;
+                needs_render = true;
+                needs_full_render = true;
             }
         }
 
         // Save session on exit.
         if !self.app.no_session {
-            self.app.save_session_now();
+            catch(|| self.app.save_session_now());
         }
 
         info!("headless server exiting");
@@ -1028,6 +1077,7 @@ impl HeadlessServer {
             return Err(err);
         }
 
+        self.handoff_committed = true;
         for (terminal_id, runtime) in self.app.terminal_runtimes.drain_for_handoff() {
             if !pane_by_terminal.contains_key(&terminal_id) {
                 continue;
@@ -1574,7 +1624,7 @@ impl HeadlessServer {
                     expected_protocol: None,
                     expected_version: Some(success.version.clone()),
                 };
-                if let Err(err) = self.perform_live_handoff(params) {
+                if let Err(err) = self.perform_guarded_live_handoff(params) {
                     self.app
                         .handle_internal_event(AppEvent::UpdateInstallFinished(
                             crate::update::UpdateInstallResult::Failed {
@@ -2306,7 +2356,7 @@ impl HeadlessServer {
         }
 
         if let api::schema::Method::ServerLiveHandoff(params) = &msg.request.method {
-            let response = match self.perform_live_handoff(params.clone()) {
+            let response = match self.perform_guarded_live_handoff(params.clone()) {
                 Ok(()) => serde_json::to_string(&api::schema::SuccessResponse {
                     id: msg.request.id,
                     result: api::schema::ResponseResult::Ok {},
@@ -3826,7 +3876,7 @@ mod tests {
 
     static TEST_SERVER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    fn test_headless_server() -> HeadlessServer {
+    pub(super) fn test_headless_server() -> HeadlessServer {
         let config = crate::config::Config::default();
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = crate::app::App::new(&config, true, None, api_rx, api::EventHub::default());
@@ -3884,6 +3934,9 @@ mod tests {
             last_app_frame: None,
             shutting_down: false,
             handoff_in_progress: false,
+            handoff_committed: false,
+            #[cfg(test)]
+            injected_panics: Default::default(),
             handoff_restored: false,
             pending_handoff_repaint_nudge: false,
             should_quit,
@@ -4009,6 +4062,93 @@ mod tests {
             ServerMessage::ServerShutdown { reason } => reason,
             other => panic!("expected shutdown, got {other:?}"),
         }
+    }
+
+    /// Runs the loop until its next good frame asks it to quit.
+    async fn run_loop_until_rendered(server: &mut HeadlessServer) -> io::Result<()> {
+        server.injected_panics.quit_once_rendered = Some(server.should_quit.clone());
+        tokio::time::timeout(Duration::from_secs(20), server.run_loop())
+            .await
+            .expect("loop renders and quits")
+    }
+
+    #[tokio::test]
+    async fn main_loop_survives_a_panic_while_handling_events() {
+        let mut server = test_headless_server();
+        server.injected_panics.events = 1;
+
+        run_loop_until_rendered(&mut server).await.unwrap();
+
+        assert_eq!(server.injected_panics.events, 0);
+    }
+
+    #[tokio::test]
+    async fn main_loop_retries_frames_and_closes_overlays_after_render_panics() {
+        let mut server = test_headless_server();
+        server.app.state.sessions = vec![test_workspace("work")];
+        server.app.state.active_session = Some(0);
+        server.app.state.mode = crate::app::Mode::Settings;
+        server.injected_panics.renders = 2;
+
+        run_loop_until_rendered(&mut server).await.unwrap();
+
+        assert_eq!(server.injected_panics.renders, 0);
+        assert_eq!(server.app.state.mode, crate::app::Mode::Terminal);
+    }
+
+    /// Runs a server whose event handling always panics, with its own config
+    /// directory, and returns the loop result and the saved session file.
+    fn run_until_it_gives_up(
+        sessions: Vec<crate::workspace::Workspace>,
+        previously_saved: &str,
+    ) -> (io::Result<()>, String) {
+        let _guard = default_session_env_guard();
+        let config_home = std::env::temp_dir().join(format!(
+            "gmux-panic-save-{}-{}",
+            std::process::id(),
+            TEST_SERVER_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let previous_config_home = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", &config_home);
+        let session_path = crate::session::data_dir().join("session.json");
+        fs::create_dir_all(crate::session::data_dir()).unwrap();
+        fs::write(&session_path, previously_saved).unwrap();
+        let mut server = test_headless_server();
+        server.app.state.active_session = (!sessions.is_empty()).then_some(0);
+        server.app.state.sessions = sessions;
+        server.app.no_session = false;
+        server.injected_panics.events = u32::MAX;
+
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(server.run_loop());
+
+        let saved = fs::read_to_string(&session_path).unwrap();
+        match previous_config_home {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        let _ = fs::remove_dir_all(&config_home);
+        assert!(!server.client_socket_path.exists());
+        (result, saved)
+    }
+
+    #[test]
+    fn main_loop_saves_the_session_and_stops_when_panics_do_not_end() {
+        let (result, saved) = run_until_it_gives_up(vec![test_workspace("work")], "old");
+
+        assert!(result.is_err());
+        assert!(saved.contains("work"), "{saved}");
+    }
+
+    #[test]
+    fn giving_up_without_a_session_keeps_the_saved_one() {
+        let (result, saved) = run_until_it_gives_up(Vec::new(), "old");
+
+        assert!(result.is_err());
+        assert_eq!(saved, "old");
     }
 
     fn queue_ping_requests(server: &mut HeadlessServer, count: usize) {
