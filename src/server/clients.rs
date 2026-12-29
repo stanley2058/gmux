@@ -62,6 +62,8 @@ pub(crate) struct ClientConnection {
     pub(crate) staged_clipboard_files: Vec<PathBuf>,
     /// Channels for sending framed ServerMessage data to the client writer thread.
     pub(crate) writer: Option<ClientWriter>,
+    /// It was told to exit, but its connection is still open.
+    pub(crate) detached: bool,
 }
 
 impl ClientConnection {
@@ -121,6 +123,7 @@ impl ClientConnection {
             host_state: crate::host_state::HostState::default(),
             staged_clipboard_files: Vec::new(),
             writer,
+            detached: false,
         }
     }
 

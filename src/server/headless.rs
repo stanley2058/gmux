@@ -1867,6 +1867,7 @@ impl HeadlessServer {
         );
         if let Some(client) = self.clients.get_mut(&client_id) {
             client.writer = None;
+            client.detached = true;
         }
     }
 
@@ -2016,7 +2017,17 @@ impl HeadlessServer {
             ServerEvent::ClientInput { client_id, .. }
             | ServerEvent::ClientAttachScroll { client_id, .. }
             | ServerEvent::ClientClipboardImage { client_id, .. } => {
-                self.admit_input_sender(*client_id)
+                let admitted = self.admit_input_sender(*client_id);
+                // What a client sent before it learned that it was detached
+                // arrives after that.
+                if self
+                    .clients
+                    .get(client_id)
+                    .is_some_and(|client| client.detached)
+                {
+                    return admitted;
+                }
+                admitted
             }
             _ => false,
         };
@@ -2273,7 +2284,6 @@ impl HeadlessServer {
                     extension = %extension,
                     "client clipboard image received"
                 );
-                // The rest of an image can arrive after its sender was detached.
                 let accepts_input = self
                     .clients
                     .get(&client_id)

@@ -3476,6 +3476,24 @@ fn a_detached_client_can_neither_attach_nor_paste() {
 }
 
 #[test]
+fn a_client_that_was_told_to_detach_can_no_longer_type_or_paste() {
+    let mut server = test_headless_server();
+    let client = connect_client(&mut server, 1, (80, 24), Default::default());
+    server.app.state.mode = crate::app::Mode::Navigate;
+    server.detach_client(client.id);
+
+    assert!(!server.handle_server_event(test_client_input(client.id, b"\x1b".to_vec())));
+    assert_eq!(server.app.state.mode, crate::app::Mode::Navigate);
+    assert!(
+        !server.handle_server_event(ServerEvent::ClientClipboardImage {
+            client_id: client.id,
+            extension: "png".into(),
+            data: b"image".to_vec(),
+        })
+    );
+}
+
+#[test]
 fn a_client_of_a_single_terminal_hears_its_bell() {
     let mut server = test_headless_server();
     let app = connect_client(&mut server, 1, (100, 30), Default::default());
