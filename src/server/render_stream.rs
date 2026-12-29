@@ -24,6 +24,8 @@ pub(crate) struct ClientRenderState {
     baseline: Baseline,
     /// Whether the client may still show Kitty images.
     images_shown: bool,
+    #[cfg(test)]
+    injected_panics: usize,
 }
 
 enum Baseline {
@@ -38,6 +40,8 @@ impl ClientRenderState {
         Self {
             seq: 0,
             images_shown: false,
+            #[cfg(test)]
+            injected_panics: 0,
             baseline: match render_encoding {
                 RenderEncoding::SemanticFrame => Baseline::Semantic(None),
                 RenderEncoding::TerminalAnsi => Baseline::TerminalAnsi(BlitEncoder::new()),
@@ -57,17 +61,17 @@ impl ClientRenderState {
     /// Returns `None` when the client already shows it.
     ///
     /// The caller must deliver the bytes: the next call builds on them.
-    pub(crate) fn encode(&mut self, job: RenderJob) -> Option<Vec<u8>> {
+    pub(crate) fn encode(&mut self, job: &RenderJob) -> Option<Vec<u8>> {
         let started = Instant::now();
         let RenderJob {
-            frame,
-            graphics,
+            ref frame,
+            ref graphics,
             images_shown,
             graphics_base: _,
             target_size: (cols, rows),
             mut debug_timing,
-        } = job;
-        let frame = fit_frame_to_client_size(&frame, cols, rows);
+        } = *job;
+        let frame = fit_frame_to_client_size(frame, cols, rows);
         let seq = self.seq + 1;
         let allow_scroll =
             !std::mem::replace(&mut self.images_shown, images_shown) && !images_shown;
@@ -89,7 +93,7 @@ impl ClientRenderState {
                 crate::render_prof::event("prepare_frame.semantic.changed");
                 let base = last_frame.as_deref().map(|frame| (self.seq, frame));
                 let mut update = FrameUpdate::new(seq, base, &frame);
-                update.graphics = graphics;
+                update.graphics = graphics.clone();
                 update.images_shown = images_shown;
                 update.debug_timing = set_prepare_time();
                 *last_frame = Some(frame);
@@ -109,7 +113,7 @@ impl ClientRenderState {
                 } else {
                     crate::render_prof::event("prepare_frame.ansi.partial");
                 }
-                insert_graphics_before_sync_end(&mut encoded.bytes, &graphics);
+                insert_graphics_before_sync_end(&mut encoded.bytes, graphics);
                 ServerMessage::Terminal(TerminalFrame {
                     seq,
                     width,
@@ -120,6 +124,11 @@ impl ClientRenderState {
                 })
             }
         };
+        #[cfg(test)]
+        if self.injected_panics > 0 {
+            self.injected_panics -= 1;
+            panic!("injected encode panic");
+        }
         self.seq = seq;
         match frame_server_message_with_max(&message, MAX_GRAPHICS_FRAME_SIZE) {
             Ok(framed) => Some(framed),
@@ -129,6 +138,11 @@ impl ClientRenderState {
                 None
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_panics(&mut self, count: usize) {
+        self.injected_panics = count;
     }
 
     #[cfg(test)]

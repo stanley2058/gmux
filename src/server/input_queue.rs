@@ -103,6 +103,10 @@ impl InputReceiver {
         self.queue.recv().await.map(|(event, _permit)| event)
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
     pub(crate) fn try_recv(&mut self) -> Result<ServerEvent, TryRecvError> {
         self.queue.try_recv().map(|(event, _permit)| event)
     }

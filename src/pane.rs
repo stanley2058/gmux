@@ -14,7 +14,7 @@ use ratatui::{layout::Rect, Frame};
 #[cfg(test)]
 use tokio::sync::watch;
 use tokio::sync::{mpsc, Notify};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
 use crate::events::AppEvent;
 use crate::layout::PaneId;
@@ -24,13 +24,16 @@ use crate::pty::actor::{
     PtyReadResult,
 };
 
+mod foreground;
 mod input;
 mod kitty_keyboard;
 mod osc;
+mod shutdown;
 mod state;
 mod terminal;
 mod xtgettcap;
 
+pub(crate) use self::shutdown::wait_for_pane_shutdowns;
 use self::terminal::{GhosttyPaneTerminal, PaneTerminal};
 pub(crate) use self::terminal::{TerminalDirtyPatch, TerminalDirtyPatchOutcome};
 pub use self::{
@@ -39,8 +42,8 @@ pub use self::{
 };
 
 const PANE_TERM: &str = crate::config::DEFAULT_TERMINAL_TERM;
+const CHILD_WATCHER_STACK_BYTES: usize = 256 * 1024;
 const PANE_COLORTERM: &str = "truecolor";
-const FOREGROUND_PROCESS_CACHE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn normalized_pane_term(term: &str) -> &str {
     let trimmed = term.trim();
@@ -73,7 +76,7 @@ fn foreground_member_cwd_different_from_shell(
     shell_pid: u32,
     shell_cwd: Option<&std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
-    let job = crate::platform::foreground_job(shell_pid)?;
+    let job = crate::platform::foreground_job_members(shell_pid)?;
     for process in job.processes {
         if process.pid == shell_pid {
             continue;
@@ -111,17 +114,7 @@ fn process_display_name(process: &crate::platform::ForegroundProcess) -> Option<
 }
 
 fn foreground_process_name(shell_pid: u32) -> Option<String> {
-    let mut job = crate::platform::foreground_job(shell_pid)?;
-    let session_pids = crate::platform::session_processes(shell_pid);
-    if !session_pids.is_empty() {
-        job.processes
-            .retain(|process| session_pids.contains(&process.pid));
-    }
-
-    if job.processes.is_empty() {
-        return None;
-    }
-
+    let job = crate::platform::foreground_job(shell_pid)?;
     job.processes
         .iter()
         .find(|process| process.pid != shell_pid)
@@ -129,74 +122,14 @@ fn foreground_process_name(shell_pid: u32) -> Option<String> {
         .or_else(|| job.processes.iter().find_map(process_display_name))
 }
 
-struct ForegroundProcessNameCache {
-    value: Arc<Mutex<Option<String>>>,
-    stop_tx: Option<std::sync::mpsc::Sender<()>>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl ForegroundProcessNameCache {
-    fn spawn(child_pid: Arc<AtomicU32>) -> Self {
-        let value = Arc::new(Mutex::new(None));
-        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
-        let thread_value = value.clone();
-        let handle = std::thread::Builder::new()
-            .name("gmux-fg-process-cache".to_string())
-            .spawn(move || loop {
-                let pid = child_pid.load(Ordering::Acquire);
-                let next = (pid > 0).then(|| foreground_process_name(pid)).flatten();
-                if let Ok(mut value) = thread_value.lock() {
-                    *value = next;
-                }
-                if stop_rx
-                    .recv_timeout(FOREGROUND_PROCESS_CACHE_INTERVAL)
-                    .is_ok()
-                {
-                    break;
-                }
-            })
-            .ok();
-
-        Self {
-            value,
-            stop_tx: Some(stop_tx),
-            handle,
-        }
-    }
-
-    #[cfg(test)]
-    fn disabled() -> Self {
-        Self {
-            value: Arc::new(Mutex::new(None)),
-            stop_tx: None,
-            handle: None,
-        }
-    }
-
-    fn get(&self) -> Option<String> {
-        self.value.try_lock().ok().and_then(|value| value.clone())
-    }
-}
-
-impl Drop for ForegroundProcessNameCache {
-    fn drop(&mut self) {
-        if let Some(stop_tx) = self.stop_tx.take() {
-            let _ = stop_tx.send(());
-        }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn foreground_process_argv(shell_pid: u32) -> Option<Vec<String>> {
-    let mut job = crate::platform::foreground_job(shell_pid)?;
-    let session_pids = crate::platform::session_processes(shell_pid);
-    if !session_pids.is_empty() {
-        job.processes
-            .retain(|process| session_pids.contains(&process.pid));
-    }
-    select_foreground_process_argv(shell_pid, &job)
+pub(crate) fn foreground_process_argv(shell_pid: u32) -> Option<Vec<String>> {
+    let leader = crate::platform::foreground_job(shell_pid)?;
+    select_foreground_process_argv(shell_pid, &leader).or_else(|| {
+        // A shell without job control keeps its child in its own group, and a
+        // leader can lack a readable command line.
+        let members = crate::platform::foreground_job_members(shell_pid)?;
+        select_foreground_process_argv(shell_pid, &members)
+    })
 }
 
 fn select_foreground_process_argv(
@@ -239,7 +172,7 @@ pub struct PaneRuntime {
     io: PaneRuntimeIo,
     current_size: Cell<(u16, u16, u32, u32)>,
     child_pid: Arc<AtomicU32>,
-    foreground_process_name: ForegroundProcessNameCache,
+    foreground_process_name: foreground::ForegroundProcessName,
     child_wait_completed: Option<Arc<AtomicBool>>,
     kitty_keyboard_flags: Arc<AtomicU16>,
     #[cfg(unix)]
@@ -249,6 +182,16 @@ pub struct PaneRuntime {
     preserve_processes_on_drop: bool,
     // Task handles for deterministic shutdown
     detect_handle: tokio::task::AbortHandle,
+}
+
+/// Scrollback and screen of a pane, readable from any thread.
+pub struct PaneHistorySource(Arc<PaneTerminal>);
+
+impl PaneHistorySource {
+    pub fn read(&self) -> Option<String> {
+        let ansi = self.0.recent_unwrapped_ansi(usize::MAX);
+        (!ansi.trim().is_empty()).then_some(ansi)
+    }
 }
 
 enum PaneRuntimeIo {
@@ -400,138 +343,13 @@ impl Drop for PaneRuntime {
         self.detect_handle.abort();
         self.io.shutdown();
         if !self.preserve_processes_on_drop {
-            shutdown_pane_processes(
+            shutdown::terminate_pane_processes(
                 self.pane_id,
                 self.child_pid.load(Ordering::Acquire),
-                self.child_wait_completed.as_deref(),
+                self.child_wait_completed.clone(),
             );
         }
     }
-}
-
-fn process_alive_for_shutdown(
-    pid: u32,
-    child_pid: u32,
-    child_wait_completed: bool,
-    process_exists: impl FnOnce(u32) -> bool,
-) -> bool {
-    if pid == child_pid && child_wait_completed {
-        return false;
-    }
-    process_exists(pid)
-}
-
-fn wait_for_processes_to_exit(
-    pids: &[u32],
-    child_pid: u32,
-    child_wait_completed: Option<&AtomicBool>,
-    timeout: std::time::Duration,
-) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        let child_wait_completed =
-            child_wait_completed.is_some_and(|flag| flag.load(Ordering::Acquire));
-        if pids.iter().all(|pid| {
-            !process_alive_for_shutdown(
-                *pid,
-                child_pid,
-                child_wait_completed,
-                crate::platform::process_exists,
-            )
-        }) {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-}
-
-fn shutdown_pane_processes(
-    pane_id: PaneId,
-    child_pid: u32,
-    child_wait_completed: Option<&AtomicBool>,
-) {
-    if child_pid == 0 {
-        return;
-    }
-
-    let mut pids = crate::platform::session_processes(child_pid);
-    if pids.is_empty() {
-        pids.push(child_pid);
-    }
-    pids.sort_unstable();
-    pids.dedup();
-
-    for (signal, grace) in [
-        (
-            crate::platform::Signal::Hangup,
-            std::time::Duration::from_millis(250),
-        ),
-        (
-            crate::platform::Signal::Terminate,
-            std::time::Duration::from_millis(250),
-        ),
-        (
-            crate::platform::Signal::Kill,
-            std::time::Duration::from_millis(250),
-        ),
-    ] {
-        crate::platform::signal_processes(&pids, signal);
-        if wait_for_processes_to_exit(&pids, child_pid, child_wait_completed, grace) {
-            info!(
-                pane = pane_id.raw(),
-                pid = child_pid,
-                ?signal,
-                "pane session terminated"
-            );
-            return;
-        }
-    }
-
-    warn!(
-        pane = pane_id.raw(),
-        pid = child_pid,
-        pids = ?pids,
-        "pane session still alive after forced shutdown"
-    );
-}
-
-#[cfg(unix)]
-fn truncate_handoff_replay(
-    replay: String,
-    max_bytes: usize,
-    pane_id: PaneId,
-    replay_kind: &str,
-) -> String {
-    if replay.len() <= max_bytes {
-        return replay;
-    }
-    let original_len = replay.len();
-    let mut start = replay.len().saturating_sub(max_bytes);
-    while !replay.is_char_boundary(start) {
-        start += 1;
-    }
-    let Some(newline_offset) = replay[start..].find('\n') else {
-        eprintln!(
-            "WARNING: gmux live handoff dropped {replay_kind} replay for pane {}: \
-             original {original_len} bytes exceeds {max_bytes} byte cap and no complete line fit; \
-             restored pane screen may be incomplete",
-            pane_id.raw()
-        );
-        return String::new();
-    };
-    start += newline_offset + 1;
-    let truncated = replay[start..].to_owned();
-    eprintln!(
-        "WARNING: gmux live handoff truncated {replay_kind} replay for pane {}: \
-         original {original_len} bytes exceeds {max_bytes} byte cap; replaying {} bytes; \
-         restored pane screen may be incomplete",
-        pane_id.raw(),
-        truncated.len()
-    );
-    truncated
 }
 
 fn pane_shell(configured_shell: &str) -> String {
@@ -667,16 +485,16 @@ fn pane_shell_command_builder(shell_config: PaneShellConfig<'_>) -> io::Result<C
     pane_shell_command_builder_for_target(shell_config, cfg!(target_os = "macos"))
 }
 
+/// Shells that catch the signal exit with the conventional code instead.
+fn exit_was_interrupted(status: &portable_pty::ExitStatus) -> bool {
+    const HANGUP_EXIT: u32 = 128 + libc::SIGHUP as u32;
+    const TERMINATE_EXIT: u32 = 128 + libc::SIGTERM as u32;
+    status.signal().is_some() || matches!(status.exit_code(), HANGUP_EXIT | TERMINATE_EXIT)
+}
+
 impl PaneRuntime {
     pub fn shutdown(mut self) {
-        self.detect_handle.abort();
-        self.io.shutdown();
-        shutdown_pane_processes(
-            self.pane_id,
-            self.child_pid.load(Ordering::Acquire),
-            self.child_wait_completed.as_deref(),
-        );
-        self.preserve_processes_on_drop = true;
+        self.preserve_processes_on_drop = false;
     }
 
     #[cfg(unix)]
@@ -700,6 +518,9 @@ impl PaneRuntime {
     #[cfg(unix)]
     pub fn assume_handoff_ownership(&mut self) {
         self.preserve_processes_on_drop = false;
+        if let Some(pid) = self.child_pid() {
+            crate::platform::isolate_pane(pid);
+        }
     }
 
     #[cfg(unix)]
@@ -740,47 +561,15 @@ impl PaneRuntime {
             keyboard_protocol_ansi: self.terminal.kitty_keyboard_state_ansi(),
             input_state: self.input_state(),
             initial_history_ansi: None,
-            initial_alternate_screen_ansi: self.handoff_alternate_screen_ansi(),
+            initial_alternate_screen_ansi: None,
         }
     }
 
+    /// Both screens with their complete scrollback. Only valid while the reader
+    /// is paused for a handoff.
     #[cfg(unix)]
-    pub fn handoff_alternate_screen_ansi(&self) -> Option<String> {
-        if !self
-            .terminal
-            .input_state()
-            .is_some_and(|input_state| input_state.alternate_screen)
-        {
-            return None;
-        }
-        let ansi = self.terminal.handoff_alternate_screen_ansi();
-        (!ansi.trim().is_empty()).then(|| {
-            truncate_handoff_replay(
-                ansi,
-                crate::server::handoff::MAX_ALT_SCREEN_REPLAY_BYTES_PER_PANE,
-                self.pane_id,
-                "alternate-screen",
-            )
-        })
-    }
-
-    #[cfg(unix)]
-    pub fn handoff_history_ansi(&self) -> Option<String> {
-        if self
-            .terminal
-            .input_state()
-            .is_some_and(|input_state| input_state.alternate_screen)
-        {
-            return None;
-        }
-        self.snapshot_history().map(|history| {
-            truncate_handoff_replay(
-                history,
-                crate::server::handoff::MAX_HISTORY_REPLAY_BYTES_PER_PANE,
-                self.pane_id,
-                "primary-history",
-            )
-        })
+    pub fn handoff_screens(&self) -> crate::server::handoff_screens::PaneScreens {
+        self.terminal.handoff_screens()
     }
 
     pub fn apply_host_terminal_theme(&self, theme: crate::terminal_theme::TerminalTheme) {
@@ -964,7 +753,11 @@ impl PaneRuntime {
         render_notify: Arc<Notify>,
         render_dirty: Arc<AtomicBool>,
     ) -> std::io::Result<Self> {
-        let crate::handoff_runtime::ImportedHandoffRuntime { master_fd, state } = import;
+        let crate::handoff_runtime::ImportedHandoffRuntime {
+            master_fd,
+            state,
+            screens,
+        } = import;
         let crate::handoff_runtime::HandoffRuntimeState {
             pane_id,
             child_pid,
@@ -979,10 +772,6 @@ impl PaneRuntime {
             initial_alternate_screen_ansi,
         } = state;
         let pane_id = PaneId::from_raw(pane_id);
-        use std::os::fd::FromRawFd;
-
-        let master_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(master_fd) };
-
         let (response_tx, _response_rx) = mpsc::channel::<Bytes>(1);
         let mut terminal = crate::ghostty::Terminal::new(cols, rows, scrollback_limit_bytes)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -996,6 +785,16 @@ impl PaneRuntime {
         }
         let pane_terminal = GhosttyPaneTerminal::new(terminal, response_tx.clone())?;
         pane_terminal.apply_host_terminal_theme(host_terminal_theme);
+        let (initial_history_ansi, initial_alternate_screen_ansi) = match screens {
+            Some(screens) => {
+                let screens = screens.read()?;
+                if let Some(primary) = &screens.primary {
+                    pane_terminal.seed_handoff_primary_screen(primary);
+                }
+                (None, screens.alternate)
+            }
+            None => (initial_history_ansi, initial_alternate_screen_ansi),
+        };
         let handoff_input_state = input_state;
         if let Some(input_state) = input_state {
             pane_terminal.seed_handoff_input_state(input_state);
@@ -1013,7 +812,6 @@ impl PaneRuntime {
         }
         let terminal = Arc::new(PaneTerminal::new(pane_terminal));
         let child_pid = Arc::new(AtomicU32::new(child_pid));
-        let foreground_process_name = ForegroundProcessNameCache::spawn(child_pid.clone());
         let kitty_keyboard_flags = Arc::new(AtomicU16::new(keyboard_protocol_flags));
         let pty_debug_timings = Arc::new(Mutex::new(PtyDebugTimings::default()));
 
@@ -1058,7 +856,10 @@ impl PaneRuntime {
             });
             let exit_events = events.clone();
             let on_reader_exit = Box::new(move || {
-                let _ = rt.block_on(exit_events.send(AppEvent::PaneDied { pane_id }));
+                let _ = rt.block_on(exit_events.send(AppEvent::PaneDied {
+                    pane_id,
+                    interrupted: false,
+                }));
                 debug!(pane = pane_id.raw(), "handoff PTY actor exiting");
             });
             PaneRuntimeIo::Actor(PtyIoActor::spawn(PtyIoActorConfig {
@@ -1080,7 +881,7 @@ impl PaneRuntime {
             io,
             current_size: Cell::new((rows, cols, cell_width_px, cell_height_px)),
             child_pid,
-            foreground_process_name,
+            foreground_process_name: Default::default(),
             child_wait_completed: None,
             kitty_keyboard_flags,
             handoff_input_state,
@@ -1130,32 +931,45 @@ impl PaneRuntime {
 
         // --- Child watcher task ---
         let child_pid = Arc::new(AtomicU32::new(0));
-        let foreground_process_name = ForegroundProcessNameCache::spawn(child_pid.clone());
         let child_wait_completed = Arc::new(AtomicBool::new(false));
         {
             let child_pid = child_pid.clone();
             let child_wait_completed = child_wait_completed.clone();
             let events = events.clone();
-            let rt = tokio::runtime::Handle::current();
             let mut child = spawned.child;
             if let Some(pid) = child.process_id() {
+                crate::platform::restore_child_nofile_limit(pid);
                 child_pid.store(pid, Ordering::Release);
                 crate::logging::pane_spawned(pane_id.raw(), pid);
+                crate::platform::isolate_pane(pid);
             }
-            tokio::task::spawn_blocking(move || {
-                match child.wait() {
+            let watch = move || {
+                let interrupted = match child.wait() {
                     Ok(status) => {
                         let status_text = format!("{status:?}");
                         crate::logging::pane_exited(pane_id.raw(), &status_text);
+                        exit_was_interrupted(&status)
                     }
-                    Err(e) => crate::logging::pane_exit_failed(pane_id.raw(), &e.to_string()),
-                }
+                    Err(e) => {
+                        crate::logging::pane_exit_failed(pane_id.raw(), &e.to_string());
+                        false
+                    }
+                };
                 child_wait_completed.store(true, Ordering::Release);
                 // Use blocking send — PaneDied is critical, must not be dropped
-                if let Err(e) = rt.block_on(events.send(AppEvent::PaneDied { pane_id })) {
+                if let Err(e) = events.blocking_send(AppEvent::PaneDied {
+                    pane_id,
+                    interrupted,
+                }) {
                     error!(pane = pane_id.raw(), err = %e, "failed to send PaneDied event");
                 }
-            });
+            };
+            // Not a tokio blocking task: that pool is limited, and a pane that
+            // got no slot would never be noticed to exit.
+            std::thread::Builder::new()
+                .name(format!("gmux-wait-{}", pane_id.raw()))
+                .stack_size(CHILD_WATCHER_STACK_BYTES)
+                .spawn(watch)?;
         }
 
         let io = {
@@ -1236,7 +1050,7 @@ impl PaneRuntime {
             io,
             current_size: Cell::new((rows, cols, 0, 0)),
             child_pid,
-            foreground_process_name,
+            foreground_process_name: Default::default(),
             child_wait_completed: Some(child_wait_completed),
             kitty_keyboard_flags,
             #[cfg(unix)]
@@ -1347,9 +1161,13 @@ impl PaneRuntime {
         self.terminal.recent_unwrapped_ansi(lines)
     }
 
-    pub fn snapshot_history(&self) -> Option<String> {
-        let ansi = self.recent_unwrapped_ansi(usize::MAX);
-        (!ansi.trim().is_empty()).then_some(ansi)
+    pub fn history_source(&self) -> PaneHistorySource {
+        PaneHistorySource(self.terminal.clone())
+    }
+
+    pub fn child_pid(&self) -> Option<u32> {
+        let pid = self.child_pid.load(Ordering::Acquire);
+        (pid > 0).then_some(pid)
     }
 
     pub fn extract_selection(&self, selection: &crate::selection::Selection) -> Option<String> {
@@ -1622,10 +1440,8 @@ impl PaneRuntime {
         {
             let pid = self.child_pid.load(Ordering::Acquire);
             let shell_cwd = usable_process_cwd(pid);
-            let foreground_pgid = self
-                .io
-                .foreground_process_group_id()
-                .or_else(|| crate::platform::foreground_process_group_id(pid));
+            let foreground_pgid = crate::platform::foreground_process_group_id(pid)
+                .or_else(|| self.io.foreground_process_group_id());
             let leader_cwd = foreground_pgid.and_then(usable_process_cwd);
 
             if leader_cwd.as_ref() == shell_cwd.as_ref() {
@@ -1646,12 +1462,12 @@ impl PaneRuntime {
         self.foreground_process_name.get()
     }
 
-    pub fn foreground_process_argv(&self) -> Option<Vec<String>> {
+    /// Refreshes the cached foreground program name. Returns true when the name
+    /// changed right away; a later change arrives as
+    /// [`AppEvent::ForegroundProgramChanged`].
+    pub fn refresh_foreground_process_name(&self, events: &mpsc::Sender<AppEvent>) -> bool {
         let pid = self.child_pid.load(Ordering::Acquire);
-        if pid == 0 {
-            return None;
-        }
-        foreground_process_argv(pid)
+        pid > 0 && self.foreground_process_name.refresh(pid, events)
     }
 }
 
@@ -1712,7 +1528,7 @@ impl PaneRuntime {
                 },
                 current_size: Cell::new((rows, cols, 0, 0)),
                 child_pid: Arc::new(AtomicU32::new(0)),
-                foreground_process_name: ForegroundProcessNameCache::disabled(),
+                foreground_process_name: Default::default(),
                 child_wait_completed: None,
                 kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
                 handoff_input_state: None,
@@ -1733,26 +1549,6 @@ mod tests {
     fn path_env_lock() -> MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
-    }
-
-    #[test]
-    fn shutdown_liveness_treats_reaped_direct_child_as_gone() {
-        assert!(!process_alive_for_shutdown(42, 42, true, |_| true));
-    }
-
-    #[test]
-    fn shutdown_liveness_keeps_unreaped_direct_child_alive() {
-        assert!(process_alive_for_shutdown(42, 42, false, |_| true));
-    }
-
-    #[test]
-    fn shutdown_liveness_keeps_other_session_processes_alive() {
-        assert!(process_alive_for_shutdown(43, 42, true, |_| true));
-    }
-
-    #[test]
-    fn shutdown_liveness_treats_missing_process_as_gone() {
-        assert!(!process_alive_for_shutdown(43, 42, false, |_| false));
     }
 
     fn foreground_process(pid: u32, argv: Option<Vec<&str>>) -> crate::platform::ForegroundProcess {
@@ -1805,6 +1601,158 @@ mod tests {
             select_foreground_process_argv(42, &job),
             Some(vec!["less".to_string(), "README.md".to_string()])
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn foreground_lookup_follows_the_job_that_owns_the_terminal() {
+        let (events, mut event_rx) = mpsc::channel(8);
+        let runtime = PaneRuntime::spawn(
+            PaneId::from_raw(7),
+            24,
+            80,
+            std::env::temp_dir(),
+            0,
+            crate::terminal_theme::TerminalTheme::default(),
+            PaneShellConfig::new("/bin/sh", crate::config::ShellModeConfig::NonLogin),
+            events.clone(),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let shell_pid = runtime.child_pid().unwrap();
+        assert_eq!(foreground_process_argv(shell_pid), None);
+
+        let sleep = vec!["sleep".to_string(), "30".to_string()];
+        runtime
+            .send_bytes(Bytes::from_static(b"sleep 30\n"))
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while foreground_process_argv(shell_pid) != Some(sleep.clone()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sleep never became the foreground job"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        while runtime.foreground_process_name().as_deref() != Some("sleep") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "foreground name was not refreshed"
+            );
+            runtime.refresh_foreground_process_name(&events);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        event_rx.close();
+        runtime.shutdown();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_test_shell(events: mpsc::Sender<AppEvent>) -> PaneRuntime {
+        PaneRuntime::spawn(
+            PaneId::from_raw(8),
+            24,
+            80,
+            std::env::temp_dir(),
+            0,
+            crate::terminal_theme::TerminalTheme::default(),
+            PaneShellConfig::new("/bin/sh", crate::config::ShellModeConfig::NonLogin),
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn background_job_pid(runtime: &PaneRuntime, command: &str) -> u32 {
+        let pid_file = std::env::temp_dir().join(format!(
+            "gmux-pane-job-{}-{}",
+            std::process::id(),
+            runtime.child_pid().unwrap()
+        ));
+        runtime
+            .send_bytes(Bytes::from(format!(
+                "{command} >/dev/null 2>&1 & echo $! > '{}'\n",
+                pid_file.display()
+            )))
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let pid = std::fs::read_to_string(&pid_file)
+                .ok()
+                .filter(|text| text.ends_with('\n'))
+                .and_then(|text| text.trim().parse().ok());
+            if let Some(pid) = pid {
+                std::fs::remove_file(&pid_file).unwrap();
+                return pid;
+            }
+            assert!(std::time::Instant::now() < deadline, "job did not start");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn detached_job_survives_when_the_shell_exits_by_itself() {
+        let (events, mut event_rx) = mpsc::channel(8);
+        let runtime = spawn_test_shell(events);
+        let job = background_job_pid(&runtime, "nohup sleep 300").await;
+
+        runtime
+            .send_bytes(Bytes::from_static(b"exit\n"))
+            .await
+            .unwrap();
+        let died = tokio::time::timeout(std::time::Duration::from_secs(10), event_rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            died,
+            Some(AppEvent::PaneDied {
+                interrupted: false,
+                ..
+            })
+        ));
+        runtime.shutdown();
+        wait_for_pane_shutdowns(std::time::Duration::from_secs(5));
+        // The hangup of the closed terminal is delivered asynchronously.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let survived = crate::platform::process_exists(job);
+        crate::platform::signal_processes(&[job], crate::platform::Signal::Kill);
+        assert!(survived);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn closing_a_running_pane_kills_stubborn_jobs_in_the_background() {
+        let (events, mut event_rx) = mpsc::channel(8);
+        let runtime = spawn_test_shell(events);
+        let job = background_job_pid(
+            &runtime,
+            "sh -c 'trap \"\" HUP TERM; while :; do sleep 0.05; done'",
+        )
+        .await;
+
+        let started = std::time::Instant::now();
+        runtime.shutdown();
+        assert!(started.elapsed() < std::time::Duration::from_millis(150));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while crate::platform::process_exists(job) {
+            assert!(std::time::Instant::now() < deadline, "job was not killed");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(AppEvent::PaneDied {
+                interrupted: true,
+                ..
+            })
+        ));
     }
 
     fn capture_shell_output(command: &str, pane_term: &str, extra_env: &[(&str, &str)]) -> String {
@@ -2026,49 +1974,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handoff_history_ansi_captures_primary_screen() {
-        let runtime =
-            PaneRuntime::test_with_scrollback_bytes(40, 5, 4096, b"handoff-primary-history\r\n");
-
-        let history = runtime.handoff_history_ansi().unwrap();
-
-        assert!(history.contains("handoff-primary-history"));
-    }
-
-    #[tokio::test]
-    async fn handoff_history_ansi_skips_alternate_screen() {
-        let runtime = PaneRuntime::test_with_scrollback_bytes(
-            40,
-            5,
-            4096,
-            b"primary\r\n\x1b[?1049halt-screen",
-        );
-
-        assert!(runtime.handoff_history_ansi().is_none());
-    }
-
-    #[tokio::test]
-    async fn handoff_runtime_state_captures_alternate_screen_contents() {
-        let runtime = PaneRuntime::test_with_scrollback_bytes(
-            40,
-            5,
-            4096,
-            b"primary\r\n\x1b[?1049h\x1b[2JHANDOFF-ALT\x1b[?1002h\x1b[?1006h",
-        );
-
-        let pane = runtime.handoff_runtime_state(12);
-
-        assert!(pane
-            .input_state
-            .is_some_and(|input_state| input_state.alternate_screen));
-        assert_eq!(pane.initial_history_ansi, None);
-        assert!(pane
-            .initial_alternate_screen_ansi
-            .as_deref()
-            .is_some_and(|ansi| ansi.contains("HANDOFF-ALT")));
-    }
-
-    #[tokio::test]
     async fn handoff_runtime_state_captures_terminal_input_state() {
         let runtime = PaneRuntime::test_with_screen_bytes(
             80,
@@ -2094,37 +1999,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn truncate_handoff_replay_keeps_recent_utf8_boundary() {
-        let history = format!("old\n{}\nrecent\n", "é".repeat(8));
-
-        let truncated = truncate_handoff_replay(history, 20, PaneId::from_raw(7), "test-history");
-
-        assert_eq!(truncated, "recent\n");
-        assert!(truncated.is_char_boundary(0));
-    }
-
-    #[test]
-    fn truncate_handoff_replay_drops_partial_long_line() {
-        let history = format!("old\n{}", "x".repeat(64));
-
-        let truncated = truncate_handoff_replay(history, 12, PaneId::from_raw(7), "test-history");
-
-        assert!(truncated.is_empty());
-    }
-
-    #[test]
-    fn handoff_alt_screen_replay_cap_is_larger_than_history_cap() {
-        assert_eq!(
-            crate::server::handoff::MAX_HISTORY_REPLAY_BYTES_PER_PANE,
-            8 * 1024
-        );
-        assert_eq!(
-            crate::server::handoff::MAX_ALT_SCREEN_REPLAY_BYTES_PER_PANE,
-            1024 * 1024
-        );
-    }
-
     #[tokio::test]
     async fn focus_events_are_forwarded_when_enabled() {
         let (tx, mut rx) = mpsc::channel(4);
@@ -2144,7 +2018,7 @@ mod tests {
             },
             current_size: Cell::new((80, 24, 0, 0)),
             child_pid: Arc::new(AtomicU32::new(0)),
-            foreground_process_name: ForegroundProcessNameCache::disabled(),
+            foreground_process_name: Default::default(),
             child_wait_completed: None,
             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
             handoff_input_state: None,
@@ -2173,7 +2047,7 @@ mod tests {
             },
             current_size: Cell::new((80, 24, 0, 0)),
             child_pid: Arc::new(AtomicU32::new(0)),
-            foreground_process_name: ForegroundProcessNameCache::disabled(),
+            foreground_process_name: Default::default(),
             child_wait_completed: None,
             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
             handoff_input_state: None,

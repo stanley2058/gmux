@@ -90,8 +90,8 @@ pub struct SessionUiState {
     pub custom_name: Option<String>,
     /// Fallback session identity source for tests, old snapshots, or missing runtimes.
     pub identity_cwd: PathBuf,
-    /// Stable-ish public pane numbers within this session.
-    /// New panes append at the end; closing a pane compacts higher numbers down.
+    /// Public pane numbers within this session. A number is never reissued while
+    /// the session lives, so a stale id cannot address a different pane.
     pub public_pane_numbers: HashMap<PaneId, usize>,
     pub(crate) next_public_pane_number: usize,
     pub tabs: Vec<Tab>,
@@ -662,6 +662,11 @@ impl SessionUiState {
         self.public_pane_numbers.get(&pane_id).copied()
     }
 
+    /// How many public numbers this session has handed out, including closed panes.
+    pub(crate) fn issued_public_pane_numbers(&self) -> usize {
+        self.next_public_pane_number.saturating_sub(1)
+    }
+
     pub fn resolved_identity_cwd(&self) -> Option<PathBuf> {
         Some(self.identity_cwd.clone())
     }
@@ -726,14 +731,7 @@ impl SessionUiState {
     }
 
     fn unregister_pane(&mut self, pane_id: PaneId) {
-        if let Some(removed_number) = self.public_pane_numbers.remove(&pane_id) {
-            for number in self.public_pane_numbers.values_mut() {
-                if *number > removed_number {
-                    *number -= 1;
-                }
-            }
-            self.next_public_pane_number = self.public_pane_numbers.len() + 1;
-        }
+        self.public_pane_numbers.remove(&pane_id);
     }
 
     fn renumber_tabs(&mut self) {
@@ -852,6 +850,21 @@ mod tests {
             ws.resolved_identity_cwd_from(&terminals, &terminal_runtimes),
             Some(PathBuf::from("/gmux-test/pion"))
         );
+    }
+
+    #[test]
+    fn closing_a_pane_keeps_other_public_numbers() {
+        let mut ws = Workspace::test_new("numbers");
+        let second = ws.test_split(Direction::Horizontal);
+        let third = ws.test_split(Direction::Horizontal);
+        assert_eq!(ws.public_pane_number(third), Some(3));
+
+        ws.unregister_pane(second);
+        assert_eq!(ws.public_pane_number(second), None);
+        assert_eq!(ws.public_pane_number(third), Some(3));
+
+        let fourth = ws.test_split(Direction::Horizontal);
+        assert_eq!(ws.public_pane_number(fourth), Some(4));
     }
 
     #[test]

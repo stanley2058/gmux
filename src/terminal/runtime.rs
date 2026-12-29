@@ -53,8 +53,8 @@ impl TerminalRuntime {
     }
 
     #[cfg(unix)]
-    pub fn handoff_history_ansi(&self) -> Option<String> {
-        self.0.handoff_history_ansi()
+    pub fn handoff_screens(&self) -> crate::server::handoff_screens::PaneScreens {
+        self.0.handoff_screens()
     }
 
     #[cfg(unix)]
@@ -257,8 +257,12 @@ impl TerminalRuntime {
         self.0.recent_unwrapped_ansi(lines)
     }
 
-    pub fn snapshot_history(&self) -> Option<String> {
-        self.0.snapshot_history()
+    pub fn history_source(&self) -> crate::pane::PaneHistorySource {
+        self.0.history_source()
+    }
+
+    pub fn child_pid(&self) -> Option<u32> {
+        self.0.child_pid()
     }
 
     pub fn extract_selection(&self, selection: &crate::selection::Selection) -> Option<String> {
@@ -390,8 +394,8 @@ impl TerminalRuntime {
         self.0.foreground_process_name()
     }
 
-    pub fn foreground_process_argv(&self) -> Option<Vec<String>> {
-        self.0.foreground_process_argv()
+    pub fn refresh_foreground_process_name(&self, events: &mpsc::Sender<AppEvent>) -> bool {
+        self.0.refresh_foreground_process_name(events)
     }
 
     pub(crate) fn current_size(&self) -> (u16, u16) {

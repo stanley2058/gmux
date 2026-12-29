@@ -10,7 +10,6 @@
 
 use std::io;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -164,21 +163,25 @@ fn build_server_daemon_command(exe: PathBuf) -> Command {
     let mut command = Command::new(&exe);
     command
         .arg("server")
-        // Create a new process group so the server survives the parent's exit
-        // and doesn't receive SIGHUP when the client's terminal closes.
-        .process_group(0)
         // Redirect stdio to /dev/null
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
+    detach_server(&mut command);
+    command
+}
+
+/// Settings shared by every way of starting a background server: it runs in its
+/// own session, away from the terminal and job control of whoever started it,
+/// and an explicitly selected session wins over inherited socket paths.
+pub(crate) fn detach_server(command: &mut Command) {
+    crate::platform::start_new_session(command);
     if crate::session::explicit_session_requested() {
         command
             .env_remove(crate::api::SOCKET_PATH_ENV_VAR)
             .env_remove("GMUX_CLIENT_SOCKET_PATH");
     }
-
-    command
 }
 
 // ---------------------------------------------------------------------------

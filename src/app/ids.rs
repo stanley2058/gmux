@@ -62,7 +62,7 @@ impl App {
             .state
             .session_entries()
             .take(ws_idx)
-            .map(|entry| entry.session.public_pane_numbers.len())
+            .map(|entry| entry.session.issued_public_pane_numbers())
             .sum::<usize>();
         Some(preceding + entry.session.public_pane_number(pane_id)?)
     }
@@ -70,7 +70,8 @@ impl App {
     fn pane_by_public_number(&self, number: usize) -> Option<(usize, crate::layout::PaneId)> {
         let mut remaining = number.checked_sub(1)?;
         for entry in self.state.session_entries() {
-            if remaining < entry.session.public_pane_numbers.len() {
+            let issued = entry.session.issued_public_pane_numbers();
+            if remaining < issued {
                 let local_number = remaining + 1;
                 let pane_id = entry
                     .session
@@ -79,9 +80,18 @@ impl App {
                     .find_map(|(pane_id, number)| (*number == local_number).then_some(*pane_id))?;
                 return Some((entry.session_idx, pane_id));
             }
-            remaining = remaining.checked_sub(entry.session.public_pane_numbers.len())?;
+            remaining = remaining.checked_sub(issued)?;
         }
         None
+    }
+
+    fn public_pane_number_was_issued(&self, number: usize) -> bool {
+        let issued = self
+            .state
+            .session_entries()
+            .map(|entry| entry.session.issued_public_pane_numbers())
+            .sum::<usize>();
+        (1..=issued).contains(&number)
     }
 
     pub(super) fn parse_session_id(&self, id: &str) -> Option<usize> {
@@ -135,6 +145,9 @@ impl App {
             let number = rest.parse::<usize>().ok()?;
             if let Some(target) = self.pane_by_public_number(number) {
                 return Some(target);
+            }
+            if self.public_pane_number_was_issued(number) {
+                return None;
             }
             let pane_id = self.resolve_raw_pane_id(number as u32)?;
             return self.find_pane(pane_id).map(|(ws_idx, _)| (ws_idx, pane_id));

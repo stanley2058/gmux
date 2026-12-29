@@ -5,6 +5,7 @@
 //! `HeadlessServer`.
 
 use std::io::{self, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -29,11 +30,23 @@ use crate::server::input_queue::InputSender;
 const MIN_CLIENT_COLS: u16 = 1;
 const MIN_CLIENT_ROWS: u16 = 1;
 
+/// Largest accepted client size. Render buffers are sized from it, and a failed
+/// allocation aborts the server. Covers an 8K display with a 4 px wide font.
+const MAX_CLIENT_COLS: u16 = 2000;
+const MAX_CLIENT_ROWS: u16 = 1000;
+const MAX_CELL_SIZE_PX: u32 = 1024;
+
 /// How long to wait for a client handshake before closing the connection.
 /// Set to 4 seconds (rather than 5) to guarantee the connection is closed
 /// within the 5-second deadline, even with OS timer slack, thread scheduling,
 /// and cleanup overhead.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// How long a client may accept no bytes before the server drops it.
+///
+/// Suspended laptops and stopped terminals legitimately stall for a while, and
+/// a stalled client costs one blocked thread and a bounded queue.
+const CLIENT_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Internal event sent from client transport threads to the main event loop.
 #[derive(Debug)]
@@ -96,10 +109,10 @@ pub(crate) enum ServerEvent {
     QuitSignal,
 }
 
-/// Clamp client-reported terminal dimensions to a minimum viable size.
+/// Clamp client-reported terminal dimensions to a viable size.
 pub(crate) fn clamp_terminal_size(cols: u16, rows: u16) -> (u16, u16) {
-    let clamped_cols = cols.max(MIN_CLIENT_COLS);
-    let clamped_rows = rows.max(MIN_CLIENT_ROWS);
+    let clamped_cols = cols.clamp(MIN_CLIENT_COLS, MAX_CLIENT_COLS);
+    let clamped_rows = rows.clamp(MIN_CLIENT_ROWS, MAX_CLIENT_ROWS);
     (clamped_cols, clamped_rows)
 }
 
@@ -207,8 +220,8 @@ pub(crate) fn handle_client_handshake(
             (
                 clamped_cols,
                 clamped_rows,
-                cell_width_px,
-                cell_height_px,
+                cell_width_px.min(MAX_CELL_SIZE_PX),
+                cell_height_px.min(MAX_CELL_SIZE_PX),
                 requested_encoding,
                 keybindings,
                 launch_mode == ClientLaunchMode::TerminalAttach,
@@ -240,6 +253,15 @@ pub(crate) fn handle_client_handshake(
 
     let (writer, outbox) = ClientWriter::channel(render_encoding);
 
+    // Start the writer before announcing the client, so that running out of
+    // descriptors or threads rejects this connection instead of registering a
+    // client that never receives anything.
+    let write_stream = stream.try_clone()?;
+    write_stream.set_write_timeout(Some(CLIENT_WRITE_STALL_TIMEOUT))?;
+    std::thread::Builder::new()
+        .name(format!("gmux-client-{client_id}-writer"))
+        .spawn(move || client_writer_loop(write_stream, client_id, outbox))?;
+
     // Notify the main loop about the new client.
     let _ = server_event_tx.blocking_send(ServerEvent::ClientConnected {
         client_id,
@@ -251,12 +273,6 @@ pub(crate) fn handle_client_handshake(
         keybindings,
         direct_attach_requested,
         writer,
-    });
-
-    // Spawn a writer thread that forwards queued messages to the stream.
-    let write_stream = stream.try_clone()?;
-    std::thread::spawn(move || {
-        client_writer_loop(write_stream, client_id, outbox);
     });
 
     // Enter read loop — read client messages and forward to main loop.
@@ -276,12 +292,21 @@ fn client_writer_loop(mut stream: UnixStream, client_id: u64, mut outbox: Outbox
             break;
         }
     }
+    // End the stream once the server has dropped this client, so the peer sees
+    // EOF after the last queued message.
+    let _ = stream.shutdown(Shutdown::Write);
     debug!(client_id, "client writer thread exiting");
 }
 
 fn write_framed_bytes(stream: &mut UnixStream, data: &[u8]) -> bool {
     if let Err(err) = stream.write_all(data) {
-        debug!(err = %err, "client write failed, closing writer");
+        if err.kind() == io::ErrorKind::WouldBlock {
+            warn!("client stopped reading, dropping connection");
+        } else {
+            debug!(err = %err, "client write failed, closing writer");
+        }
+        // Unblocks the read loop, which reports the disconnect to the main loop.
+        let _ = stream.shutdown(Shutdown::Both);
         return false;
     }
     if let Err(err) = stream.flush() {
@@ -433,6 +458,49 @@ mod tests {
     #[test]
     fn clamp_terminal_size_one_one() {
         assert_eq!(clamp_terminal_size(1, 1), (1, 1));
+    }
+
+    #[test]
+    fn clamp_terminal_size_caps_huge_clients() {
+        assert_eq!(
+            clamp_terminal_size(u16::MAX, u16::MAX),
+            (MAX_CLIENT_COLS, MAX_CLIENT_ROWS)
+        );
+    }
+
+    #[test]
+    fn stalled_client_is_dropped_and_its_reader_unblocked() {
+        let (client_stream, server_stream) = UnixStream::pair().expect("socket pair");
+        let mut read_side = server_stream.try_clone().expect("clone");
+        server_stream
+            .set_write_timeout(Some(Duration::from_millis(50)))
+            .expect("write timeout");
+        let (writer, outbox) = ClientWriter::channel(RenderEncoding::SemanticFrame);
+        writer
+            .control
+            .send(vec![0; 8 * 1024 * 1024])
+            .expect("queue message");
+
+        client_writer_loop(server_stream, 7, outbox);
+
+        assert_eq!(io::Read::read(&mut read_side, &mut [0u8; 1]).unwrap(), 0);
+        assert!(writer.control.send(vec![0]).is_err());
+        drop(client_stream);
+    }
+
+    #[test]
+    fn dropping_a_client_flushes_control_messages_then_ends_the_stream() {
+        let (mut client_stream, server_stream) = UnixStream::pair().expect("socket pair");
+        let _read_side = server_stream.try_clone().expect("clone");
+        let (writer, outbox) = ClientWriter::channel(RenderEncoding::SemanticFrame);
+        writer.control.send(b"bye".to_vec()).expect("queue message");
+        drop(writer);
+
+        client_writer_loop(server_stream, 7, outbox);
+
+        let mut received = Vec::new();
+        io::Read::read_to_end(&mut client_stream, &mut received).unwrap();
+        assert_eq!(received, b"bye");
     }
 
     #[test]

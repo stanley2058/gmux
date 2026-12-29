@@ -2,6 +2,9 @@ use std::time::{Duration, Instant};
 
 use crossterm::terminal;
 
+/// How often the visible foreground program name is checked for changes.
+const FOREGROUND_NAME_INTERVAL: Duration = Duration::from_secs(1);
+
 use super::{
     repeat_key_identity, App, Mode, ANIMATION_INTERVAL, MIN_RENDER_INTERVAL, RESIZE_POLL_INTERVAL,
     SELECTION_AUTOSCROLL_INTERVAL,
@@ -207,15 +210,37 @@ impl App {
 
         changed |= self.clear_due_selection_highlight(now);
 
-        if self
-            .session_save_deadline
-            .is_some_and(|deadline| now >= deadline)
-        {
-            self.save_session_now();
-        }
+        self.save_session_if_due(now);
+
+        changed |= self.refresh_shown_foreground_name(now, true);
 
         self.sync_animation_timer(now);
         changed
+    }
+
+    /// Keeps the foreground program name of the focused pane current. It is the
+    /// only pane name on screen, and nobody sees it without a client.
+    pub(crate) fn refresh_shown_foreground_name(&mut self, now: Instant, visible: bool) -> bool {
+        let shown = visible
+            .then(|| self.state.session().and_then(|ws| ws.focused_pane_id()))
+            .flatten();
+        let Some(pane_id) = shown else {
+            self.foreground_name_refresh = None;
+            return false;
+        };
+        if self
+            .foreground_name_refresh
+            .is_some_and(|(last_pane, due)| last_pane == pane_id && now < due)
+        {
+            return false;
+        }
+        self.foreground_name_refresh = Some((pane_id, now + FOREGROUND_NAME_INTERVAL));
+        let Some(ws_idx) = self.state.session_index() else {
+            return false;
+        };
+        self.state
+            .runtime_for_pane_in_session_at(&self.terminal_runtimes, ws_idx, pane_id)
+            .is_some_and(|runtime| runtime.refresh_foreground_process_name(&self.event_tx))
     }
 
     /// Clears temporary copied-token highlights, such as after double-click copy.
@@ -391,8 +416,10 @@ impl App {
             self.copy_feedback_deadline,
             self.next_animation_tick,
             self.session_save_deadline,
+            self.next_periodic_save(),
             self.selection_autoscroll_deadline,
             self.selection_highlight_clear_deadline,
+            self.foreground_name_refresh.map(|(_, due)| due),
             render_deadline,
         ]
         .into_iter()

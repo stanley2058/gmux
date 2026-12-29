@@ -2,13 +2,14 @@ use std::{
     collections::VecDeque,
     io::{Read, Write},
     os::fd::{AsRawFd, OwnedFd, RawFd},
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{mpsc as std_mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use bytes::Bytes;
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use crate::pty::{fd, write_queue::WriteQueue};
 
@@ -31,7 +32,6 @@ pub(crate) struct PtyReadResult {
 }
 
 impl PtyReadResult {
-    #[cfg(test)]
     pub(crate) fn empty() -> Self {
         Self {
             terminal_responses: Vec::new(),
@@ -554,7 +554,13 @@ impl PtyIoActorRunner {
                         crate::render_prof::duration("pty.app_response", duration);
                     }
                 }
-                let result = (self.on_read)(&buf[..n]);
+                let on_read = &mut self.on_read;
+                // Losing one chunk is better than losing the shell behind it.
+                let result =
+                    catch_unwind(AssertUnwindSafe(|| on_read(&buf[..n]))).unwrap_or_else(|_| {
+                        error!(pane = self.pane_id, "dropped PTY output after a panic");
+                        PtyReadResult::empty()
+                    });
                 self.enqueue_terminal_responses(result.terminal_responses);
                 true
             }
@@ -775,6 +781,36 @@ mod tests {
         }
         .expect("actor spawn");
         (handle, peer, read_rx, debug_timings)
+    }
+
+    #[test]
+    fn actor_keeps_reading_after_a_read_callback_panics() {
+        let (actor_socket, mut peer) = UnixStream::pair().expect("socket pair");
+        let (read_tx, read_rx) = std_mpsc::channel();
+        let mut calls = 0;
+        let handle = PtyIoActor::spawn(PtyIoActorConfig {
+            pane_id: 1,
+            master_fd: OwnedFd::from(actor_socket),
+            initially_quiesced: false,
+            debug_timings: test_debug_timings(),
+            on_read: Box::new(move |bytes| {
+                calls += 1;
+                read_tx.send(bytes.to_vec()).expect("test is listening");
+                assert_ne!(calls, 1, "first read panics");
+                PtyReadResult::empty()
+            }),
+            on_reader_exit: None,
+        })
+        .expect("actor spawn");
+
+        for chunk in [b"first", b"again"] {
+            peer.write_all(chunk).expect("write to actor");
+            assert_eq!(
+                read_rx.recv_timeout(Duration::from_secs(5)).as_deref(),
+                Ok(chunk.as_slice())
+            );
+        }
+        handle.shutdown();
     }
 
     #[test]

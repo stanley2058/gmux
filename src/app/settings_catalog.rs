@@ -201,6 +201,10 @@ fn bool_setting_value(state: &AppState, path: ConfigFieldPath) -> Option<bool> {
             key: "manage_ssh_config",
         } => Some(state.remote_manage_ssh_config),
         ConfigFieldPath::Section {
+            section: "advanced",
+            key: "systemd_scopes",
+        } => Some(state.systemd_scopes),
+        ConfigFieldPath::Section {
             section: "experimental",
             key: "allow_nested",
         } => Some(state.allow_nested_gmux),

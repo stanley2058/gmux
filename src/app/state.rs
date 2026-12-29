@@ -1165,6 +1165,7 @@ pub struct AppState {
     pub accent: Color,
     pub toast_config: ToastConfig,
     pub remote_manage_ssh_config: bool,
+    pub systemd_scopes: bool,
     pub keybinds: Keybinds,
     /// Frame counter for spinner animations (wraps around).
     pub spinner_tick: u32,
@@ -1503,6 +1504,7 @@ impl AppState {
             accent: Color::Cyan,
             toast_config: ToastConfig::default(),
             remote_manage_ssh_config: true,
+            systemd_scopes: true,
             keybinds: Keybinds::default(),
             spinner_tick: 0,
             palette: Palette::catppuccin(),

@@ -8,6 +8,10 @@ mod tabs;
 use super::{App, Mode, OverlayPaneState, ToastKind};
 use crate::events::AppEvent;
 
+/// Shells without a signal exit status are taken to have died from a hangup when
+/// the server itself was hung up this recently.
+const HANGUP_AFTERMATH: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RuntimeExitAction {
     RespawnShell,
@@ -25,7 +29,24 @@ impl App {
             return;
         }
 
-        if let AppEvent::PaneDied { pane_id } = &ev {
+        if let AppEvent::PaneDied {
+            pane_id,
+            interrupted,
+        } = &ev
+        {
+            let interrupted =
+                *interrupted || crate::platform::hangup_received_within(HANGUP_AFTERMATH);
+            if interrupted && self.find_pane(*pane_id).is_some() {
+                self.keep_session_before_interrupted_exit();
+                self.without_ending_interrupted_hold(|app| app.apply_internal_event(ev));
+                return;
+            }
+        }
+        self.apply_internal_event(ev);
+    }
+
+    fn apply_internal_event(&mut self, ev: AppEvent) {
+        if let AppEvent::PaneDied { pane_id, .. } = &ev {
             if self.runtime_exit_action(*pane_id) == RuntimeExitAction::RespawnShell
                 && self.respawn_shell_for_launch_pane(*pane_id)
             {
@@ -36,13 +57,13 @@ impl App {
             }
         }
 
-        let overlay_state = if let AppEvent::PaneDied { pane_id } = &ev {
+        let overlay_state = if let AppEvent::PaneDied { pane_id, .. } = &ev {
             self.overlay_panes.remove(pane_id)
         } else {
             None
         };
 
-        if let AppEvent::PaneDied { pane_id } = &ev {
+        if let AppEvent::PaneDied { pane_id, .. } = &ev {
             if let Some((ws_idx, _)) = self.find_pane(*pane_id) {
                 if let Some(public_pane_id) = self.public_pane_id(ws_idx, *pane_id) {
                     self.emit_event(crate::api::schema::EventEnvelope {
@@ -346,7 +367,10 @@ mod tests {
             .expect("test terminal should exist");
         terminal.respawn_shell_on_exit = true;
 
-        app.handle_internal_event(AppEvent::PaneDied { pane_id });
+        app.handle_internal_event(AppEvent::PaneDied {
+            pane_id,
+            interrupted: false,
+        });
 
         assert!(
             app.find_pane(pane_id).is_some(),
@@ -387,7 +411,10 @@ mod tests {
             .expect("test terminal should exist");
         terminal.respawn_shell_on_exit = true;
 
-        app.handle_internal_event(AppEvent::PaneDied { pane_id });
+        app.handle_internal_event(AppEvent::PaneDied {
+            pane_id,
+            interrupted: false,
+        });
 
         assert!(
             app.find_pane(pane_id).is_some(),

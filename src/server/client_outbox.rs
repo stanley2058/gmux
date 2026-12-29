@@ -5,13 +5,25 @@
 //! takes them, so every diff is based on the frame that was written before it.
 
 use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tracing::error;
 
 use crate::kitty_graphics::HostGraphicsCache;
 use crate::protocol::{
     self, FrameData, FrameDebugTiming, RenderEncoding, ServerMessage, MAX_FRAME_SIZE,
+    MAX_GRAPHICS_FRAME_SIZE,
 };
 use crate::server::render_stream::ClientRenderState;
+
+/// Control bytes a client may leave unread before it counts as gone. Must hold
+/// at least one maximum-size graphics message.
+const MAX_QUEUED_CONTROL_BYTES: usize = 2 * MAX_GRAPHICS_FRAME_SIZE;
+const MAX_QUEUED_CONTROL_MESSAGES: usize = 4096;
+/// Keeps a frame that always panics from filling the log.
+const ENCODE_PANIC_PAUSE: Duration = Duration::from_millis(100);
 
 /// Senders owned by the server side of a client writer thread.
 #[derive(Clone, Debug)]
@@ -31,6 +43,10 @@ pub(crate) struct RenderSender(Arc<SendHalf>);
 /// The client writer thread is gone.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct OutboxDisconnected;
+
+/// The client is disconnected, or too far behind to be worth keeping.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ControlSendError;
 
 /// One frame for one client.
 #[derive(Debug)]
@@ -67,6 +83,7 @@ struct Outbox {
 #[derive(Debug, Default)]
 struct OutboxState {
     control: VecDeque<Vec<u8>>,
+    control_bytes: usize,
     render: Option<RenderJob>,
     reset_baseline: bool,
     senders_gone: bool,
@@ -82,6 +99,14 @@ struct OutboxState {
 impl Outbox {
     fn lock(&self) -> MutexGuard<'_, OutboxState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl OutboxState {
+    fn take_control(&mut self) -> Option<Vec<u8>> {
+        let message = self.control.pop_front()?;
+        self.control_bytes -= message.len();
+        Some(message)
     }
 }
 
@@ -112,15 +137,20 @@ impl ClientWriter {
 }
 
 impl ControlSender {
-    pub(crate) fn send(&self, message: Vec<u8>) -> Result<(), OutboxDisconnected> {
+    /// Queues a message without ever blocking the caller.
+    pub(crate) fn send(&self, message: Vec<u8>) -> Result<(), ControlSendError> {
         let mut state = self.0.outbox.lock();
         #[cfg(test)]
         if state.control_gone {
-            return Err(OutboxDisconnected);
+            return Err(ControlSendError);
         }
-        if state.receiver_gone {
-            return Err(OutboxDisconnected);
+        if state.receiver_gone
+            || state.control.len() >= MAX_QUEUED_CONTROL_MESSAGES
+            || state.control_bytes.saturating_add(message.len()) > MAX_QUEUED_CONTROL_BYTES
+        {
+            return Err(ControlSendError);
         }
+        state.control_bytes += message.len();
         state.control.push_back(message);
         drop(state);
         self.0.outbox.available.notify_all();
@@ -185,6 +215,7 @@ impl Drop for OutboxReceiver {
         let mut state = self.outbox.lock();
         state.receiver_gone = true;
         state.control.clear();
+        state.control_bytes = 0;
         state.render = None;
     }
 }
@@ -198,7 +229,7 @@ impl OutboxReceiver {
         let outbox = self.outbox.clone();
         let mut state = outbox.lock();
         loop {
-            if let Some(message) = state.control.pop_front() {
+            if let Some(message) = state.take_control() {
                 return Some(message);
             }
             if std::mem::take(&mut state.reset_baseline) {
@@ -206,7 +237,7 @@ impl OutboxReceiver {
             }
             if let Some(job) = state.render.take() {
                 drop(state);
-                if let Some(bytes) = self.render_state.encode(job) {
+                if let Some(bytes) = self.encode(&job) {
                     return Some(bytes);
                 }
                 state = outbox.lock();
@@ -220,6 +251,24 @@ impl OutboxReceiver {
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+    }
+}
+
+impl OutboxReceiver {
+    /// A panic can leave the baseline half updated, so the frame is sent again
+    /// in full. Skipping it would leave the client with stale content.
+    fn encode(&mut self, job: &RenderJob) -> Option<Vec<u8>> {
+        for _ in 0..2 {
+            match catch_unwind(AssertUnwindSafe(|| self.render_state.encode(job))) {
+                Ok(bytes) => return bytes,
+                Err(_) => {
+                    error!("recovered from a panic while encoding a frame");
+                    self.render_state.reset_baseline();
+                }
+            }
+        }
+        std::thread::sleep(ENCODE_PANIC_PAUSE);
+        None
     }
 }
 
@@ -321,7 +370,7 @@ pub(crate) mod testing {
         }
 
         pub(crate) fn recv_timeout(&self, timeout: Duration) -> Result<Vec<u8>, RecvError> {
-            recv_with(&self.0, timeout, |state| state.control.pop_front())
+            recv_with(&self.0, timeout, |state| state.take_control())
         }
     }
 
@@ -356,7 +405,7 @@ pub(crate) mod testing {
                 if reset {
                     encoder.reset_baseline();
                 }
-                let Some(bytes) = encoder.encode(job) else {
+                let Some(bytes) = encoder.encode(&job) else {
                     continue;
                 };
                 self.outbox.lock().terminal_seq = encoder.terminal_seq();
@@ -416,6 +465,70 @@ mod tests {
     }
 
     #[test]
+    fn control_queue_rejects_messages_past_its_limits() {
+        let (writer, mut receiver) = ClientWriter::channel(RenderEncoding::SemanticFrame);
+        for _ in 0..MAX_QUEUED_CONTROL_MESSAGES {
+            writer.control.send(vec![0]).expect("within message limit");
+        }
+        assert!(writer.control.send(vec![0]).is_err());
+        receiver.recv().expect("queued message");
+        assert!(writer.control.send(vec![0]).is_ok());
+
+        let (writer, mut receiver) = ClientWriter::channel(RenderEncoding::SemanticFrame);
+        writer
+            .control
+            .send(vec![0; MAX_QUEUED_CONTROL_BYTES])
+            .expect("within byte limit");
+        assert!(writer.control.send(vec![0]).is_err());
+        receiver.recv().expect("queued message");
+        assert!(writer.control.send(vec![0]).is_ok());
+    }
+
+    #[test]
+    fn a_frame_whose_encoding_panics_is_sent_in_full() {
+        for encoding in [RenderEncoding::SemanticFrame, RenderEncoding::TerminalAnsi] {
+            let (writer, mut receiver) = ClientWriter::channel(encoding);
+            writer.render.publish(job(&frame(&["ab", "cd"]))).unwrap();
+            receiver.recv().unwrap();
+
+            receiver.render_state.inject_panics(1);
+            let mut changed = job(&frame(&["ab", "xd"]));
+            changed.graphics = b"image".to_vec();
+            writer.render.publish(changed).unwrap();
+            match decode(receiver.recv().unwrap()) {
+                ServerMessage::Frame(update) => {
+                    assert_eq!((update.base_seq, update.rows.len()), (None, 2));
+                    assert_eq!(update.graphics, b"image");
+                }
+                ServerMessage::Terminal(frame) => {
+                    assert!(frame.full);
+                    assert!(frame.bytes.windows(5).any(|bytes| bytes == b"image"));
+                }
+                other => panic!("expected a frame, got {other:?}"),
+            }
+
+            receiver.render_state.inject_panics(2);
+            writer.render.publish(job(&frame(&["ab", "yd"]))).unwrap();
+            writer.control.send(b"after".to_vec()).unwrap();
+            assert_eq!(receiver.recv().unwrap(), b"after");
+            let latest = job(&frame(&["ab", "zd"]));
+            let publisher = std::thread::spawn(move || {
+                while writer.render.0.outbox.lock().render.is_some() {
+                    std::thread::yield_now();
+                }
+                writer.render.publish(latest).unwrap();
+                writer
+            });
+            match decode(receiver.recv().unwrap()) {
+                ServerMessage::Frame(update) => assert_eq!(update.base_seq, None),
+                ServerMessage::Terminal(frame) => assert!(frame.full),
+                other => panic!("expected a frame, got {other:?}"),
+            }
+            drop(publisher.join().unwrap());
+        }
+    }
+
+    #[test]
     fn unchanged_frames_are_not_sent() {
         let (writer, mut receiver) = ClientWriter::channel(RenderEncoding::SemanticFrame);
         writer.render.publish(job(&frame(&["a"]))).unwrap();
@@ -445,7 +558,7 @@ mod tests {
     fn senders_notice_a_finished_writer() {
         let (writer, receiver) = ClientWriter::channel(RenderEncoding::SemanticFrame);
         drop(receiver);
-        assert_eq!(writer.control.send(vec![1]), Err(OutboxDisconnected));
+        assert_eq!(writer.control.send(vec![1]), Err(ControlSendError));
         assert_eq!(
             writer.render.publish(job(&frame(&["a"]))),
             Err(OutboxDisconnected)
