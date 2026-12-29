@@ -7,6 +7,7 @@
 pub(crate) mod actions;
 mod api;
 mod api_helpers;
+mod arrange;
 mod config_io;
 pub(crate) mod copy_search;
 mod creation;
@@ -1338,17 +1339,11 @@ impl App {
                             .state
                             .focused_runtime_in_session(&self.terminal_runtimes)
                         {
-                            let sent = runtime.try_send_bytes(bytes::Bytes::from(
-                                if runtime
-                                    .input_state()
-                                    .map(|s| s.bracketed_paste)
-                                    .unwrap_or(false)
-                                {
-                                    format!("\x1b[200~{text}\x1b[201~")
-                                } else {
-                                    text
-                                },
-                            ));
+                            let sent = runtime
+                                .try_send_bytes(bytes::Bytes::from(runtime.paste_payload(&text)));
+                            self.send_to_synchronized_panes(|runtime| {
+                                runtime.paste_payload(&text).into_bytes()
+                            });
                             if sent.is_ok() {
                                 self.arm_input_render_bypass();
                                 if let Some(terminal_id) = self.focused_terminal_id_string() {

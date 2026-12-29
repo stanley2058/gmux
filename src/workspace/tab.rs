@@ -81,6 +81,10 @@ pub struct Tab {
     #[cfg(test)]
     pub runtimes: HashMap<PaneId, TerminalRuntime>,
     pub zoomed: bool,
+    /// Keyboard input goes to every visible tiled pane.
+    pub synchronized: bool,
+    /// Larger for tabs that were active more recently. Zero if never.
+    pub(crate) last_focused: u64,
     pub events: mpsc::Sender<AppEvent>,
     pub(crate) render_notify: Arc<Notify>,
     pub(crate) render_dirty: Arc<AtomicBool>,
@@ -236,6 +240,8 @@ impl Tab {
                 #[cfg(test)]
                 runtimes: HashMap::new(),
                 zoomed: false,
+                synchronized: false,
+                last_focused: 0,
                 events,
                 render_notify,
                 render_dirty,
@@ -506,6 +512,12 @@ impl Tab {
             return self.detach_popup_pane(pane_id);
         }
 
+        self.take_tiled_pane(pane_id)
+            .map(|pane| (pane_id, pane.attached_terminal_id))
+    }
+
+    /// Remove a pane from the layout unless it is the last one.
+    pub(super) fn take_tiled_pane(&mut self, pane_id: PaneId) -> Option<PaneState> {
         if self.layout.pane_count() <= 1 {
             return None;
         }
@@ -522,12 +534,11 @@ impl Tab {
         }
 
         let pane = self.panes.remove(&pane_id)?;
-        let terminal_id = pane.attached_terminal_id;
         self.zoomed = false;
         if let Some(next_root) = next_root {
             self.root_pane = next_root;
         }
-        Some((pane_id, terminal_id))
+        Some(pane)
     }
 
     fn detach_popup_pane(&mut self, pane_id: PaneId) -> Option<DetachedPane> {
@@ -565,6 +576,16 @@ impl Tab {
 
     pub fn tiled_pane_ids(&self) -> Vec<PaneId> {
         self.layout.pane_ids()
+    }
+
+    /// Panes that get keyboard input along with the focused one.
+    pub fn synchronized_pane_ids(&self) -> Vec<PaneId> {
+        if !self.synchronized || self.zoomed || self.focused_popup.is_some() {
+            return Vec::new();
+        }
+        let mut ids = self.layout.pane_ids();
+        ids.retain(|id| *id != self.layout.focused());
+        ids
     }
 
     pub fn focused_pane_id(&self) -> PaneId {

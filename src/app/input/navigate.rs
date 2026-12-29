@@ -125,6 +125,7 @@ impl App {
             return false;
         }
 
+        self.send_to_synchronized_panes(|runtime| runtime.encode_terminal_key(key));
         self.state.mode = Mode::Terminal;
         true
     }
@@ -487,6 +488,8 @@ pub(crate) enum NavigateAction {
     SwapPanePrevious,
     SwapPaneNext,
     LastPane,
+    BreakPane,
+    SynchronizePanes,
     Help,
     Settings,
     ReloadConfig,
@@ -597,6 +600,8 @@ fn action_for_key(
         (&kb.focus_pane_up, NavigateAction::FocusPaneUp),
         (&kb.focus_pane_right, NavigateAction::FocusPaneRight),
         (&kb.last_pane, NavigateAction::LastPane),
+        (&kb.break_pane, NavigateAction::BreakPane),
+        (&kb.synchronize_panes, NavigateAction::SynchronizePanes),
         (&kb.cycle_pane_next, NavigateAction::CyclePaneNext),
         (&kb.cycle_pane_previous, NavigateAction::CyclePanePrevious),
         (&kb.swap_pane_previous, NavigateAction::SwapPanePrevious),
@@ -761,6 +766,14 @@ pub(super) fn execute_navigate_action_in_context(
         }
         NavigateAction::LastPane => {
             state.last_pane();
+            leave_navigate_mode(state);
+        }
+        NavigateAction::BreakPane => {
+            state.break_focused_pane();
+            leave_navigate_mode(state);
+        }
+        NavigateAction::SynchronizePanes => {
+            state.toggle_synchronized_input();
             leave_navigate_mode(state);
         }
         NavigateAction::Help => super::modal::open_keybind_help(state),

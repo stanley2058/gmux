@@ -322,6 +322,10 @@ impl TerminalRuntime {
         self.0.take_pty_app_response_timing()
     }
 
+    pub fn paste_payload(&self, text: &str) -> String {
+        self.0.paste_payload(text)
+    }
+
     pub async fn send_paste(&self, text: String) -> Result<(), mpsc::error::SendError<Bytes>> {
         self.0.send_paste(text).await
     }

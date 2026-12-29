@@ -968,7 +968,7 @@ pub struct ContextMenuState {
 impl ContextMenuState {
     pub fn items(&self) -> &'static [&'static str] {
         match self.kind {
-            ContextMenuKind::Tab { .. } => &["New tab", "Rename", "Close"],
+            ContextMenuKind::Tab { .. } => &["New tab", "Rename", "Synchronize panes", "Close"],
             ContextMenuKind::Pane {
                 has_manual_label: true,
                 ..
@@ -978,6 +978,7 @@ impl ContextMenuState {
                 "Split vertical",
                 "Split horizontal",
                 "Zoom",
+                "Move to new tab",
                 "Close pane",
             ],
             ContextMenuKind::Pane {
@@ -988,6 +989,7 @@ impl ContextMenuState {
                 "Split vertical",
                 "Split horizontal",
                 "Zoom",
+                "Move to new tab",
                 "Close pane",
             ],
         }

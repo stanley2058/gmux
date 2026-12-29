@@ -470,7 +470,7 @@ impl App {
     }
 }
 
-fn pane_not_found(id: String, pane_id: &str) -> String {
+pub(super) fn pane_not_found(id: String, pane_id: &str) -> String {
     encode_error(id, "pane_not_found", format!("pane {pane_id} not found"))
 }
 
@@ -546,7 +546,10 @@ fn nav_direction_from_api(direction: PaneDirection) -> NavDirection {
 }
 
 impl App {
-    fn canonicalize_pane_target(&mut self, public_pane_id: &str) -> Option<(usize, usize, PaneId)> {
+    pub(super) fn canonicalize_pane_target(
+        &mut self,
+        public_pane_id: &str,
+    ) -> Option<(usize, usize, PaneId)> {
         let (_, pane_id) = self.parse_pane_id(public_pane_id)?;
         self.state.collapse_to_single_session();
         self.state.session_tab_entries().find_map(|entry| {

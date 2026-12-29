@@ -2,6 +2,10 @@
 
 use ratatui::layout::{Direction, Rect};
 
+mod presets;
+
+pub use presets::PresetLayout;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PaneId(u32);
 

@@ -1002,7 +1002,7 @@ impl AppState {
         self.tab_scroll_follow_active = true;
     }
 
-    fn refresh_tab_bar_view(&mut self) {
+    pub(super) fn refresh_tab_bar_view(&mut self) {
         let terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
         let area = crate::ui::top_bar_tab_area(self, &terminal_runtimes, self.view.tab_bar_rect);
         let Some(ws) = self.session() else {

@@ -148,13 +148,15 @@ impl CopySearchScan {
         let Some(text) = self.source.rows_text(self.next_row, ROWS_PER_SLICE) else {
             return false;
         };
+        let mut rows = 0;
         for (offset, line) in text.split('\n').enumerate() {
+            rows += 1;
             if !line.is_empty() {
                 self.scan_row(self.next_row + offset, line);
             }
         }
         self.next_row += ROWS_PER_SLICE;
-        true
+        rows >= ROWS_PER_SLICE
     }
 
     fn scan_row(&mut self, row: usize, text: &str) {

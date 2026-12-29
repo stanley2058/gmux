@@ -705,6 +705,17 @@ pub(super) fn apply_context_menu_action(
                 session_idx,
                 tab_idx,
             },
+            Some("Synchronize panes"),
+        ) => {
+            state.focus_session_tab(session_idx, tab_idx);
+            state.toggle_synchronized_input();
+            state.mode = Mode::Terminal;
+        }
+        (
+            ContextMenuKind::Tab {
+                session_idx,
+                tab_idx,
+            },
             Some("Close"),
         ) => {
             state.focus_session_tab(session_idx, tab_idx);
@@ -744,6 +755,11 @@ pub(super) fn apply_context_menu_action(
         (ContextMenuKind::Pane { pane_id, .. }, Some("Zoom")) => {
             state.focus_session_pane(pane_id);
             state.toggle_zoom();
+            state.mode = Mode::Terminal;
+        }
+        (ContextMenuKind::Pane { pane_id, .. }, Some("Move to new tab")) => {
+            state.focus_session_pane(pane_id);
+            state.break_focused_pane();
             state.mode = Mode::Terminal;
         }
         (ContextMenuKind::Pane { pane_id, .. }, Some("Close pane")) => {

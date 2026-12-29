@@ -32,6 +32,15 @@ pub(crate) fn request_changes_ui(request: &Request) -> bool {
             | Method::PaneResize(_)
             | Method::PaneRename(_)
             | Method::PaneClose(_)
+            | Method::TabFocusLast(_)
+            | Method::TabMove(_)
+            | Method::TabLayout(_)
+            | Method::TabSynchronize(_)
+            | Method::PaneFocusLast(_)
+            | Method::PaneZoom(_)
+            | Method::PaneSwap(_)
+            | Method::PaneJoin(_)
+            | Method::PaneBreak(_)
     )
 }
 

@@ -1257,17 +1257,21 @@ impl PaneRuntime {
             .and_then(|mut timings| timings.take_app_response_timing())
     }
 
-    pub async fn send_paste(&self, text: String) -> Result<(), mpsc::error::SendError<Bytes>> {
-        let bracketed = self
+    /// What to send for pasted text, which depends on the mode of the program.
+    pub fn paste_payload(&self, text: &str) -> String {
+        if self
             .input_state()
-            .map(|state| state.bracketed_paste)
-            .unwrap_or(false);
-        let payload = if bracketed {
+            .is_some_and(|state| state.bracketed_paste)
+        {
             format!("\x1b[200~{text}\x1b[201~")
         } else {
-            text
-        };
-        self.send_bytes(Bytes::from(payload)).await
+            text.to_string()
+        }
+    }
+
+    pub async fn send_paste(&self, text: String) -> Result<(), mpsc::error::SendError<Bytes>> {
+        self.send_bytes(Bytes::from(self.paste_payload(&text)))
+            .await
     }
 
     pub fn try_send_focus_event(&self, event: crate::ghostty::FocusEvent) -> bool {

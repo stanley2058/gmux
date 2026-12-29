@@ -598,7 +598,13 @@ fn collect_top_separator_cells(
 }
 
 fn split_border_style(app: &AppState, focused_segment: bool) -> Style {
-    if focused_segment {
+    let synchronized = app
+        .session()
+        .and_then(|session| session.active_tab())
+        .is_some_and(|tab| tab.synchronized);
+    if synchronized {
+        Style::default().fg(app.palette.red)
+    } else if focused_segment {
         Style::default().fg(app.palette.accent)
     } else {
         Style::default().fg(app.palette.overlay0)

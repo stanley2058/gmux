@@ -524,6 +524,10 @@ pub struct KeysConfig {
     pub swap_pane_next: BindingConfig,
     /// Focus the last focused pane across tabs. Unset by default.
     pub last_pane: BindingConfig,
+    /// Move the focused pane to a new tab. Default: unset.
+    pub break_pane: BindingConfig,
+    /// Send keyboard input to every pane of the tab. Default: unset.
+    pub synchronize_panes: BindingConfig,
     /// Split pane vertically (side by side). Default: "prefix+percent" with "prefix+v" as a legacy alias.
     pub split_vertical: BindingConfig,
     /// Split pane horizontally (stacked). Default: "prefix+double_quote" with "prefix+minus" as a legacy alias.
@@ -710,6 +714,8 @@ impl Default for KeysConfig {
             swap_pane_previous: BindingConfig::one("prefix+{"),
             swap_pane_next: BindingConfig::one("prefix+}"),
             last_pane: BindingConfig::empty(),
+            break_pane: BindingConfig::empty(),
+            synchronize_panes: BindingConfig::empty(),
             split_vertical: BindingConfig::Many(vec!["prefix+percent".into(), "prefix+v".into()]),
             split_horizontal: BindingConfig::Many(vec![
                 "prefix+double_quote".into(),
