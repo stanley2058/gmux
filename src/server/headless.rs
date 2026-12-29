@@ -553,7 +553,10 @@ impl HeadlessServer {
                     crate::render_prof::event("full_render_cause.self_update");
                 }
 
+                // Losing every tab to a panic must not save an empty session
+                // over the real one.
                 if latest_app_client(&self.clients).is_some()
+                    && !panics.is_recovering(now)
                     && self
                         .app
                         .without_ending_interrupted_hold(|app| app.ensure_default_session())
@@ -4032,12 +4035,18 @@ mod tests {
         assert_eq!(server.app.state.mode, crate::app::Mode::Terminal);
     }
 
-    /// Runs a server whose event handling always panics, with its own config
-    /// directory, and returns the loop result and the saved session file.
+    struct GaveUp {
+        result: io::Result<()>,
+        session_file: String,
+        backups: Vec<String>,
+    }
+
+    /// Runs a server with its own config directory until panics stop it.
     fn run_until_it_gives_up(
         sessions: Vec<crate::workspace::Workspace>,
         previously_saved: &str,
-    ) -> (io::Result<()>, String) {
+        inject_panics: impl FnOnce(&mut HeadlessServer),
+    ) -> GaveUp {
         let _guard = default_session_env_guard();
         let config_home = std::env::temp_dir().join(format!(
             "gmux-panic-save-{}-{}",
@@ -4053,7 +4062,7 @@ mod tests {
         server.app.state.active_session = (!sessions.is_empty()).then_some(0);
         server.app.state.sessions = sessions;
         server.app.no_session = false;
-        server.injected_panics.events = u32::MAX;
+        inject_panics(&mut server);
 
         let result = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -4061,22 +4070,33 @@ mod tests {
             .unwrap()
             .block_on(server.run_loop());
 
-        let saved = fs::read_to_string(&session_path).unwrap();
+        let session_file = fs::read_to_string(&session_path).unwrap();
+        let backups = fs::read_dir(session_path.with_file_name("session-backups"))
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
         match previous_config_home {
             Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
             None => std::env::remove_var("XDG_CONFIG_HOME"),
         }
         let _ = fs::remove_dir_all(&config_home);
         assert!(!server.client_socket_path.exists());
-        (result, saved)
+        GaveUp {
+            result,
+            session_file,
+            backups,
+        }
     }
 
     #[test]
     fn main_loop_saves_the_session_and_stops_when_panics_do_not_end() {
-        let (result, saved) = run_until_it_gives_up(vec![test_workspace("work")], "old");
+        let gave_up = run_until_it_gives_up(vec![test_workspace("work")], "old", |server| {
+            server.injected_panics.events = u32::MAX;
+        });
 
-        assert!(result.is_err());
-        assert!(saved.contains("work"), "{saved}");
+        assert!(gave_up.result.is_err());
+        assert!(gave_up.session_file.contains("work"));
+        assert!(gave_up.backups.iter().any(|backup| backup == "old"));
     }
 
     #[test]
@@ -4109,8 +4129,9 @@ mod tests {
             );
         });
 
-        assert!(result.is_err());
-        assert_eq!(saved, "old");
+        assert!(gave_up.result.is_err());
+        assert_eq!(gave_up.session_file, "old");
+        assert!(gave_up.backups.iter().any(|backup| backup == "old"));
     }
 
     fn queue_ping_requests(server: &mut HeadlessServer, count: usize) {

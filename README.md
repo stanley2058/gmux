@@ -245,6 +245,16 @@ description = "Open lazygit in a popup"
 command = "${GMUX_BIN_PATH:-gmux} pane popup $GMUX_ACTIVE_PANE_ID --width 80% --height 80% -- lazygit"
 ```
 
+### Recovering a session
+
+gmux saves the layout of each session in `session.json` in its data directory: `~/.config/gmux`, or `~/.config/gmux/sessions/<name>` for a named session. The `session-backups` directory next to it holds earlier copies:
+
+- `last-good.json` is the version before the most recent save.
+- `<time>-session-before-panic.json` was saved when the server recovered from an internal error.
+- Other numbered files could not be read or restored completely.
+
+To go back to a copy, stop the server, copy the file over `session.json`, and start gmux again.
+
 ## Socket API
 
 The local Unix socket lets scripts create tabs, split panes, send input, read pane output, wait for events, and control sessions without driving the terminal UI.

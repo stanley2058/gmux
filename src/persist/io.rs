@@ -252,6 +252,18 @@ pub fn keep_partially_restored_session() {
     }
 }
 
+/// Keeps the session file as it was before a panic, because later saves may
+/// describe damaged state.
+pub(crate) fn keep_session_before_panic_recovery() {
+    let files = SessionFiles::current();
+    if !files.session.exists() {
+        return;
+    }
+    if let Err(err) = preserve(&files, &files.session, "session-before-panic") {
+        warn!(err = %err, "failed to keep the session file after a panic");
+    }
+}
+
 fn preserve(files: &SessionFiles, source: &Path, label: &str) -> io::Result<()> {
     let dir = files.backup_dir();
     let stamp = std::time::SystemTime::now()
@@ -263,7 +275,7 @@ fn preserve(files: &SessionFiles, source: &Path, label: &str) -> io::Result<()> 
     warn!(
         path = %source.display(),
         copy = %copy.display(),
-        "kept a copy of a session file that could not be fully used"
+        "kept a copy of a session file"
     );
     prune_preserved(&dir);
     Ok(())

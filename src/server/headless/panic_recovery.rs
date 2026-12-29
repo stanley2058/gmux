@@ -47,6 +47,7 @@ pub(super) struct PanicHistory {
     events: VecDeque<Instant>,
     renders: VecDeque<Instant>,
     render_retry: Option<RenderRetry>,
+    session_kept: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -91,6 +92,14 @@ impl PanicHistory {
         self.render_retry = None;
     }
 
+    /// Whether the state may still be damaged by a recent panic.
+    pub(super) fn is_recovering(&self, now: Instant) -> bool {
+        [&self.events, &self.renders]
+            .into_iter()
+            .filter_map(|panics| panics.back())
+            .any(|at| now.duration_since(*at) < PANIC_WINDOW)
+    }
+
     /// When the next frame may be tried, if that is still ahead.
     pub(super) fn render_blocked_until(&self, now: Instant) -> Option<Instant> {
         self.render_retry
@@ -115,6 +124,9 @@ impl HeadlessServer {
     ) -> io::Result<()> {
         let response = history.record(phase, Instant::now());
         error!(?phase, ?response, "recovering from a main loop panic");
+        if !self.app.no_session && !std::mem::replace(&mut history.session_kept, true) {
+            catch(crate::persist::keep_session_before_panic_recovery);
+        }
         match response {
             PanicResponse::Continue => {}
             PanicResponse::ResetUi => self.reset_transient_ui(),

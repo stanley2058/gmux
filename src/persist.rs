@@ -8,6 +8,7 @@ mod restore;
 mod snapshot;
 mod writer;
 
+pub(crate) use self::io::keep_session_before_panic_recovery;
 pub(crate) use self::io::BACKUP_DIR_NAME;
 pub use self::io::{keep_partially_restored_session, load, load_history};
 pub use self::restore::restore;
