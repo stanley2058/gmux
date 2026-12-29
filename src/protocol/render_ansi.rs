@@ -15,6 +15,7 @@
 
 mod style;
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::sync::Arc;
 
@@ -204,16 +205,26 @@ fn layout_row(row: Option<&FrameRow>, columns: usize, widths: &mut Vec<u8>) {
     }
 }
 
-fn sanitized_hyperlink_uri(uri: &str) -> Option<String> {
+/// The parameters and URI of the escape sequence that starts a link.
+///
+/// The id makes terminals treat separately drawn pieces of a link as one, for
+/// example when it wraps inside a pane. Ghostty does not report the program's own
+/// id, so pieces belong together when they lead to the same place.
+fn hyperlink_fields(uri: &str) -> Option<String> {
     let sanitized: String = uri.chars().filter(|ch| !ch.is_control()).collect();
-    (!sanitized.is_empty()).then_some(sanitized)
+    if sanitized.is_empty() {
+        return None;
+    }
+    let mut hasher = DefaultHasher::new();
+    sanitized.hash(&mut hasher);
+    Some(format!("id={:x};{sanitized}", hasher.finish() as u32))
 }
 
 fn sanitized_hyperlinks(frame: &FrameData) -> Vec<Option<String>> {
     frame
         .hyperlinks
         .iter()
-        .map(|uri| sanitized_hyperlink_uri(uri))
+        .map(|uri| hyperlink_fields(uri))
         .collect()
 }
 
@@ -434,7 +445,7 @@ impl<'a> Painter<'a> {
         if self.link == link {
             return;
         }
-        let _ = write!(self.out, "\x1b]8;;{}\x1b\\", link.unwrap_or_default());
+        let _ = write!(self.out, "\x1b]8;{}\x1b\\", link.unwrap_or(";"));
         self.link = link;
     }
 
@@ -947,9 +958,35 @@ mod tests {
         blit_frame_to(&mut output, &frame, None);
 
         let output_str = String::from_utf8(output).unwrap();
-        assert!(output_str.contains("\x1b]8;;https://example.com\x1b\\L"));
+        assert!(output_str.contains(";https://example.com\x1b\\L"));
         assert!(output_str.contains('i'));
         assert!(output_str.contains("\x1b]8;;\x1b\\"));
+    }
+
+    #[test]
+    fn pieces_of_a_link_share_an_id() {
+        let mut frame = make_frame(
+            3,
+            1,
+            vec![
+                linked_cell("a", 0),
+                linked_cell("b", 1),
+                linked_cell("a", 0),
+            ],
+        );
+        frame.hyperlinks = vec!["https://a".to_owned(), "https://b".to_owned()];
+        let mut output = Vec::new();
+        blit_frame_to(&mut output, &frame, None);
+
+        let output = String::from_utf8(output).unwrap();
+        let ids: Vec<_> = output
+            .split("\x1b]8;id=")
+            .skip(1)
+            .map(|link| link.split(';').next().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ids[0], ids[2]);
+        assert_ne!(ids[0], ids[1]);
     }
 
     #[test]
@@ -963,7 +1000,7 @@ mod tests {
         blit_frame_to(&mut output, &frame, None);
 
         let output_str = String::from_utf8(output).unwrap();
-        assert!(output_str.contains("\x1b]8;;https://example.com\x1b\\L"));
+        assert!(output_str.contains(";https://example.com\x1b\\L"));
     }
 
     #[test]
@@ -1548,7 +1585,7 @@ mod tests {
                 Style::default().write_transition(Style::of(cell), &mut out);
                 let link = cell_link(&links, cell).unwrap_or_default();
                 let text = Glyph::of(&row[x..]).text;
-                let _ = write!(out, "\x1b]8;;{link}\x1b\\{text}\x1b]8;;\x1b\\");
+                let _ = write!(out, "\x1b]8;{link}\x1b\\{text}\x1b]8;;\x1b\\");
             }
         }
         out
