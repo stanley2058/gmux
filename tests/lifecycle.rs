@@ -3,7 +3,7 @@
 mod support;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde_json::{json, Value};
 use support::{
     cleanup_test_base, register_runtime_dir, register_spawned_gmux_pid,
@@ -195,6 +196,87 @@ impl Drop for Server {
     }
 }
 
+/// A client attached through its own terminal of 100x30 cells.
+struct Client {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    terminal: Box<dyn MasterPty + Send>,
+}
+
+impl Client {
+    fn attach(server: &Server) -> Self {
+        let pty = native_pty_system()
+            .openpty(PtySize {
+                rows: 30,
+                cols: 100,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let template = Server::command(&server.base, &[]);
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_gmux"));
+        for (name, value) in template.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            }
+        }
+        command.env("TERM", "xterm-256color");
+        let child = pty.slave.spawn_command(command).unwrap();
+        register_spawned_gmux_pid(child.process_id());
+        Self {
+            child,
+            terminal: pty.master,
+        }
+    }
+
+    fn pid(&self) -> i32 {
+        self.child.process_id().unwrap() as i32
+    }
+
+    /// Collects output until it contains `text`.
+    fn read_until(&self, text: &[u8]) -> Vec<u8> {
+        let mut reader = self.terminal.try_clone_reader().unwrap();
+        let text = text.to_vec();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let mut buffer = [0; 4096];
+            while let Ok(read @ 1..) = reader.read(&mut buffer) {
+                output.extend_from_slice(&buffer[..read]);
+                if output.windows(text.len()).any(|window| window == text) {
+                    let _ = sender.send(output);
+                    return;
+                }
+            }
+        });
+        receiver.recv_timeout(TIMEOUT).expect("missing output")
+    }
+
+    fn exit_status(&mut self) -> portable_pty::ExitStatus {
+        let mut status = None;
+        assert!(
+            wait_until(TIMEOUT, POLL, || {
+                status = self.child.try_wait().unwrap();
+                status.is_some()
+            }),
+            "client did not exit"
+        );
+        unregister_spawned_gmux_pid(self.child.process_id());
+        status.unwrap()
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        unregister_spawned_gmux_pid(self.child.process_id());
+    }
+}
+
+const ENTER_ALTERNATE_SCREEN: &[u8] = b"\x1b[?1049h";
+const LEAVE_ALTERNATE_SCREEN: &[u8] = b"\x1b[?1049l";
+
 fn kill(pid: i32, signal: i32) {
     assert!(pid > 1);
     assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
@@ -315,4 +397,75 @@ fn server_stop_returns_after_the_sockets_are_gone() {
     server.assert_exits();
     assert!(!exists(stubborn));
     assert_eq!(server.saved_panes(), Some(2));
+}
+
+#[test]
+fn client_restores_its_terminal_after_termination_signals() {
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        let mut server = Server::start("");
+        server.create_panes(1);
+        let mut client = Client::attach(&server);
+        client.read_until(ENTER_ALTERNATE_SCREEN);
+
+        kill(client.pid(), signal);
+
+        client.read_until(LEAVE_ALTERNATE_SCREEN);
+        assert!(client.exit_status().success());
+        server.assert_running();
+    }
+}
+
+#[test]
+fn client_detaches_when_its_terminal_disappears_and_panes_keep_their_size() {
+    let server = Server::start("");
+    let panes = server.create_panes(1);
+    let mut client = Client::attach(&server);
+    client.read_until(ENTER_ALTERNATE_SCREEN);
+    let columns = || server.run_and_read_pid(&panes[0], "stty size | cut -d' ' -f2 > PIDFILE");
+    assert!(wait_until(TIMEOUT, POLL, || columns() > 80));
+
+    // Without the hangup signal, only the terminal itself tells the client.
+    let (_, unused) = {
+        let pty = native_pty_system().openpty(PtySize::default()).unwrap();
+        (pty.slave, pty.master)
+    };
+    drop(std::mem::replace(&mut client.terminal, unused));
+
+    let status = client.exit_status();
+    assert!(status.signal().is_none(), "client crashed: {status:?}");
+    assert!(columns() > 80);
+}
+
+#[test]
+fn client_exits_on_a_signal_while_its_terminal_reads_nothing() {
+    let server = Server::start("");
+    let panes = server.create_panes(1);
+    let mut client = Client::attach(&server);
+    client.read_until(ENTER_ALTERNATE_SCREEN);
+    server.request(
+        "pane.send_input",
+        json!({"pane_id": panes[0], "text": "while :; do seq 1 1000; done", "keys": ["Enter"]}),
+    );
+    // Nobody reads the terminal from here on, so the client blocks in a write.
+    let terminal = client.terminal.as_raw_fd().unwrap();
+    let mut unread = 0;
+    let mut unchanged = 0;
+    assert!(wait_until(TIMEOUT, POLL, || {
+        let mut now: libc::c_int = 0;
+        assert_eq!(
+            unsafe { libc::ioctl(terminal, libc::FIONREAD, &mut now) },
+            0
+        );
+        unchanged = if now > 0 && now == unread {
+            unchanged + 1
+        } else {
+            0
+        };
+        unread = now;
+        unchanged == 20
+    }));
+
+    kill(client.pid(), libc::SIGTERM);
+
+    client.exit_status();
 }

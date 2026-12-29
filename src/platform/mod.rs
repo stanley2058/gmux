@@ -91,10 +91,12 @@ pub(crate) fn read_limited_reader(
     }
 }
 
-mod hangup;
-pub use hangup::{hangup_received_within, survive_hangup};
 mod reap;
 pub use reap::spawn_and_reap;
+mod signals;
+pub use signals::{
+    hangup_received_within, record_window_changes, survive_hangup, take_window_change,
+};
 
 #[cfg(target_os = "linux")]
 mod linux;

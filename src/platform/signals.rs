@@ -1,13 +1,11 @@
-//! Notes when this process was sent SIGHUP.
-//!
-//! The server keeps running when its login session ends. The signal still
-//! matters: shells that die right after it were hung up too, not closed.
+//! Signals that are only noted when they arrive and acted on later.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 /// Milliseconds on the monotonic clock, or 0 when no hangup arrived.
 static LAST_HANGUP_MS: AtomicI64 = AtomicI64::new(0);
+static WINDOW_CHANGED: AtomicBool = AtomicBool::new(false);
 
 fn monotonic_ms() -> i64 {
     let mut now = libc::timespec {
@@ -23,22 +21,41 @@ extern "C" fn record_hangup(_signal: libc::c_int) {
     LAST_HANGUP_MS.store(monotonic_ms().max(1), Ordering::Relaxed);
 }
 
-/// Survive SIGHUP. A handler is used instead of ignoring the signal because an
-/// ignored signal stays ignored in every program started later.
-pub fn survive_hangup() {
-    // SAFETY: the action is fully initialized and the handler only performs
-    // async-signal-safe operations.
+extern "C" fn record_window_change(_signal: libc::c_int) {
+    WINDOW_CHANGED.store(true, Ordering::Relaxed);
+}
+
+/// The handler may only perform async-signal-safe operations.
+fn install(signal: libc::c_int, handler: extern "C" fn(libc::c_int)) {
+    // SAFETY: the action is fully initialized before it is installed.
     let result = unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
-        let handler: extern "C" fn(libc::c_int) = record_hangup;
         action.sa_sigaction = handler as usize;
         action.sa_flags = libc::SA_RESTART;
         libc::sigemptyset(&mut action.sa_mask);
-        libc::sigaction(libc::SIGHUP, &action, std::ptr::null_mut())
+        libc::sigaction(signal, &action, std::ptr::null_mut())
     };
     if result != 0 {
-        tracing::warn!(err = %std::io::Error::last_os_error(), "failed to handle SIGHUP");
+        tracing::warn!(signal, err = %std::io::Error::last_os_error(), "failed to handle signal");
     }
+}
+
+/// Keeps this process running when its login session ends. The signal still
+/// matters: shells that die right after it were hung up too, not closed.
+///
+/// A handler is used instead of ignoring the signal because an ignored signal
+/// stays ignored in every program started later.
+pub fn survive_hangup() {
+    install(libc::SIGHUP, record_hangup);
+}
+
+pub fn record_window_changes() {
+    install(libc::SIGWINCH, record_window_change);
+}
+
+/// Whether the terminal window changed since the last call.
+pub fn take_window_change() -> bool {
+    WINDOW_CHANGED.swap(false, Ordering::Relaxed)
 }
 
 pub fn hangup_received_within(age: Duration) -> bool {
