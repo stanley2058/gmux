@@ -2267,7 +2267,9 @@ impl HeadlessServer {
                 }
                 let should_resize_shared = self.foreground_client_id == Some(client_id)
                     || self.foreground_client_id.is_none() && !self.is_read_only(client_id);
+                let own_size_changed;
                 if let Some(client) = self.clients.get_mut(&client_id) {
+                    own_size_changed = client.terminal_size != (cols, rows);
                     client.terminal_size = (cols, rows);
                     client.cell_size = crate::kitty_graphics::HostCellSize {
                         width_px: cell_width_px,
@@ -2282,7 +2284,7 @@ impl HeadlessServer {
                     self.resize_shared_runtime_to_effective_size();
                     return true;
                 }
-                self.sync_shared_size()
+                self.sync_shared_size() || own_size_changed
             }
             ServerEvent::ClientRequestedFullFrame { client_id } => {
                 let Some(client) = self.clients.get_mut(&client_id) else {
@@ -6885,7 +6887,7 @@ next_tab = ""
         server.foreground_client_id = Some(1);
         server.sync_foreground_client_state();
 
-        assert!(!server.handle_server_event(ServerEvent::ClientResize {
+        assert!(server.handle_server_event(ServerEvent::ClientResize {
             client_id: 2,
             cols: 100,
             rows: 30,
@@ -7007,7 +7009,7 @@ next_tab = ""
             server.handle_server_event(test_client_input(viewer.id, input.to_vec()));
             assert_eq!(server.app.state.mode, crate::app::Mode::Terminal);
         }
-        assert!(!resize_client(&mut server, viewer.id, (70, 25)));
+        assert!(resize_client(&mut server, viewer.id, (70, 25)));
         assert!(
             !server.handle_server_event(ServerEvent::ClientClipboardImage {
                 client_id: viewer.id,
