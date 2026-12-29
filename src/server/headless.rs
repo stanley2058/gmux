@@ -1659,7 +1659,8 @@ impl HeadlessServer {
             }
             // The name lives in the pane runtime; only a redraw is needed.
             AppEvent::ForegroundProgramChanged => true,
-            AppEvent::UpdateCheckFinished(_)
+            AppEvent::CopySearchFinished(_)
+            | AppEvent::UpdateCheckFinished(_)
             | AppEvent::UpdateInstallFinished(_)
             | AppEvent::NavigatorDirectoryCandidates { .. }
             | AppEvent::NavigatorSessionCandidates { .. } => {

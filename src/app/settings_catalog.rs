@@ -194,6 +194,10 @@ fn bool_setting_value(state: &AppState, path: ConfigFieldPath) -> Option<bool> {
         } => Some(state.redraw_on_focus_gained),
         ConfigFieldPath::Section {
             section: "ui",
+            key: "copy_search_smart_case",
+        } => Some(state.copy_search_smart_case),
+        ConfigFieldPath::Section {
+            section: "ui",
             key: "mouse_capture",
         } => Some(state.mouse_capture),
         ConfigFieldPath::Section {

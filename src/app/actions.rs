@@ -1672,8 +1672,8 @@ impl AppState {
                 self.handle_pane_died(pane_id);
             }
             // Intercepted in App::handle_internal_event before reaching this
-            // dispatch; never touches AppState.
-            AppEvent::ClipboardWrite { .. } => {}
+            // dispatch.
+            AppEvent::ClipboardWrite { .. } | AppEvent::CopySearchFinished(_) => {}
             AppEvent::ForegroundProgramChanged => {}
             AppEvent::UpdateCheckFinished(result) => {
                 self.update.checking = false;

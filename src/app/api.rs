@@ -29,6 +29,12 @@ impl App {
             return;
         }
 
+        if let AppEvent::CopySearchFinished(scan) = ev {
+            self.state
+                .finish_copy_search_scan(&self.terminal_runtimes, *scan);
+            return;
+        }
+
         if let AppEvent::PaneDied {
             pane_id,
             interrupted,

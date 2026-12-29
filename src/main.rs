@@ -207,6 +207,9 @@ const DEFAULT_CONFIG: &str = r##"# gmux configuration
 # Trade-off: rare host terminal surface corruption may persist until the next full redraw.
 # redraw_on_focus_gained = true
 
+# Ignore case in copy mode searches that contain no uppercase letter.
+# copy_search_smart_case = false
+
 # Pane scrollback lines to scroll per mouse wheel notch.
 # mouse_scroll_lines = 3
 

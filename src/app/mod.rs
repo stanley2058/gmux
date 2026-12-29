@@ -8,6 +8,7 @@ pub(crate) mod actions;
 mod api;
 mod api_helpers;
 mod config_io;
+pub(crate) mod copy_search;
 mod creation;
 mod ids;
 mod input;
@@ -474,6 +475,7 @@ impl App {
             request_start_self_update: false,
             request_client_config_reload: false,
             request_clipboard_write: None,
+            request_copy_search_scan: None,
             request_new_session_cwd: None,
             request_switch_session_name: None,
             request_navigator_session_candidates: None,
@@ -532,6 +534,7 @@ impl App {
             right_click_passthrough_modifiers: config.ui.right_click_passthrough_modifiers(),
             right_click_passthrough: None,
             redraw_on_focus_gained: config.ui.redraw_on_focus_gained,
+            copy_search_smart_case: config.ui.copy_search_smart_case,
             mouse_scroll_lines: config.ui.mouse_scroll_lines(),
             confirm_close: config.ui.confirm_close,
             prompt_new_tab_name: config.ui.prompt_new_tab_name,
@@ -1130,6 +1133,7 @@ impl App {
                     self.state.request_client_config_reload = true;
                 }
                 self.state.redraw_on_focus_gained = config.ui.redraw_on_focus_gained;
+                self.state.copy_search_smart_case = config.ui.copy_search_smart_case;
                 self.state.mouse_scroll_lines = config.ui.mouse_scroll_lines();
                 self.state.right_click_passthrough_modifiers =
                     config.ui.right_click_passthrough_modifiers();

@@ -9,7 +9,8 @@ use std::collections::HashMap;
 
 use super::scrollbar::{render_pane_scrollbar, should_show_scrollbar};
 use super::widgets::panel_contrast_fg;
-use crate::app::state::{CopyModeSearchMatch, Palette};
+use crate::app::copy_search::{matches_on_rows, CopySearchMatch};
+use crate::app::state::Palette;
 use crate::app::{AppState, Mode};
 use crate::layout::{PaneInfo, SplitBorder};
 use crate::terminal::{TerminalRuntime, TerminalRuntimeRegistry};
@@ -810,7 +811,9 @@ fn render_copy_mode_search_highlights(
         .bg(app.palette.accent)
         .add_modifier(Modifier::BOLD);
 
-    for (idx, search_match) in app.copy_mode_search.matches.iter().enumerate() {
+    let matches = &app.copy_mode_search.matches;
+    for idx in matches_on_rows(matches, viewport_top, info.inner_rect.height) {
+        let search_match = &matches[idx];
         let Some(viewport_row) = search_match_viewport_row(*search_match, viewport_top, info)
         else {
             continue;
@@ -851,7 +854,11 @@ fn render_copy_mode_search_indicator(app: &AppState, frame: &mut Frame, info: &P
         .current_match
         .map(|idx| idx.saturating_add(1))
         .unwrap_or(0);
-    let label = format!("[{current}/{total}]");
+    let label = if app.copy_mode_search.pending.is_some() {
+        "[searching]".to_string()
+    } else {
+        format!("[{current}/{total}]")
+    };
     let width = label
         .chars()
         .count()
@@ -887,7 +894,7 @@ fn viewport_top_row(scroll_metrics: Option<crate::pane::ScrollMetrics>) -> u32 {
 }
 
 fn search_match_viewport_row(
-    search_match: CopyModeSearchMatch,
+    search_match: CopySearchMatch,
     viewport_top: u32,
     info: &PaneInfo,
 ) -> Option<u16> {
@@ -1328,12 +1335,12 @@ mod tests {
     fn copy_mode_search_highlights_visible_matches() {
         let (mut app, info) = copy_mode_search_app();
         app.copy_mode_search.matches = vec![
-            CopyModeSearchMatch {
+            CopySearchMatch {
                 row: 0,
                 start_col: 1,
                 end_col: 3,
             },
-            CopyModeSearchMatch {
+            CopySearchMatch {
                 row: 1,
                 start_col: 2,
                 end_col: 4,
@@ -1360,17 +1367,17 @@ mod tests {
         let (mut app, info) = copy_mode_search_app();
         app.copy_mode_search.last_query = "needle".to_string();
         app.copy_mode_search.matches = vec![
-            CopyModeSearchMatch {
+            CopySearchMatch {
                 row: 0,
                 start_col: 0,
                 end_col: 1,
             },
-            CopyModeSearchMatch {
+            CopySearchMatch {
                 row: 1,
                 start_col: 0,
                 end_col: 1,
             },
-            CopyModeSearchMatch {
+            CopySearchMatch {
                 row: 2,
                 start_col: 0,
                 end_col: 1,

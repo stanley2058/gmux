@@ -424,6 +424,7 @@ pub(crate) const CONFIG_FIELD_SPECS: &[ConfigFieldSpec] = &[
     bool_field!("ui"."confirm_close", Interface, "confirm close", "live", "confirm close setting"),
     bool_field!("ui"."prompt_new_tab_name", Interface, "prompt new tab name", "live", "new tab prompt setting"),
     bool_field!("ui"."redraw_on_focus_gained", Interface, "redraw on focus gained", "live", "focus redraw setting"),
+    bool_field!("ui"."copy_search_smart_case", Interface, "copy search smart case", "lowercase ignores case", "copy search setting"),
     readonly_field!("ui"."accent", Interface, "legacy accent", "readonly", "edit config.toml", "legacy compatibility setting"),
     bool_field!("ui"."mouse_capture", Mouse, "mouse capture", "live", "mouse capture setting"),
     subpage_field!("ui"."right_click_passthrough_modifier", Mouse, "right-click passthrough modifier", "live", RightClickPassthroughModifier),
@@ -566,6 +567,8 @@ pub struct UiConfig {
     pub right_click_passthrough_modifier: RightClickPassthroughModifierConfig,
     /// Force a full host-terminal redraw when the outer terminal regains focus. Default: true.
     pub redraw_on_focus_gained: bool,
+    /// Ignore case in copy mode searches without uppercase letters. Default: false.
+    pub copy_search_smart_case: bool,
     /// Lines to scroll per mouse wheel notch. Default: 3.
     pub mouse_scroll_lines: Option<NonZeroUsize>,
     /// Ask for confirmation before closing a session item. Default: true.
@@ -732,6 +735,7 @@ impl Default for UiConfig {
             mouse_capture: true,
             right_click_passthrough_modifier: RightClickPassthroughModifierConfig::default(),
             redraw_on_focus_gained: true,
+            copy_search_smart_case: false,
             mouse_scroll_lines: None,
             confirm_close: true,
             prompt_new_tab_name: true,

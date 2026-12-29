@@ -192,6 +192,14 @@ impl PaneHistorySource {
         let ansi = self.0.recent_unwrapped_ansi(usize::MAX);
         (!ansi.trim().is_empty()).then_some(ansi)
     }
+
+    pub(crate) fn content_revision(&self) -> u64 {
+        self.0.content_revision()
+    }
+
+    pub(crate) fn rows_text(&self, first: usize, count: usize) -> Option<String> {
+        self.0.rows_text(first, count)
+    }
 }
 
 enum PaneRuntimeIo {

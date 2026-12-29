@@ -3,6 +3,9 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::{Direction, Rect};
 use ratatui::style::Color;
 
+use crate::app::copy_search::{
+    CopySearchKey, CopySearchMatch, CopySearchScan, PendingCopySearch, SearchDirection,
+};
 use crate::layout::{PaneId, PaneInfo, SplitBorder};
 use crate::selection::Selection;
 
@@ -694,21 +697,30 @@ pub(crate) enum CopyModeSelection {
     Linewise { anchor_row: u32 },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub(crate) struct CopyModeSearchState {
     pub query: String,
     pub last_query: String,
     pub active: bool,
-    pub matches: Vec<CopyModeSearchMatch>,
+    /// Direction of the search being typed.
+    pub prompt_direction: SearchDirection,
+    /// Direction of the last search, which `n` repeats.
+    pub direction: SearchDirection,
+    /// Ordered by row and column.
+    pub matches: Vec<CopySearchMatch>,
+    /// What `matches` was found for.
+    pub searched: Option<CopySearchKey>,
     pub current_match: Option<usize>,
+    pub pending: Option<PendingCopySearch>,
     pub invalid_regex: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CopyModeSearchMatch {
-    pub row: u32,
-    pub start_col: u16,
-    pub end_col: u16,
+impl CopyModeSearchState {
+    pub(crate) fn clear_matches(&mut self) {
+        self.matches.clear();
+        self.searched = None;
+        self.current_match = None;
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1086,6 +1098,8 @@ pub struct AppState {
     /// Set when UI interaction requested a clipboard write that must be
     /// handled by the outer App/event loop instead of directly from AppState.
     pub request_clipboard_write: Option<Vec<u8>>,
+    /// Copy mode search too long for the main loop, to be finished on a thread.
+    pub(crate) request_copy_search_scan: Option<Box<CopySearchScan>>,
     pub request_new_session_cwd: Option<std::path::PathBuf>,
     pub request_switch_session_name: Option<String>,
     pub request_navigator_session_candidates: Option<u64>,
@@ -1136,6 +1150,7 @@ pub struct AppState {
     pub right_click_passthrough_modifiers: Option<KeyModifiers>,
     pub right_click_passthrough: Option<RightClickPassthroughGesture>,
     pub redraw_on_focus_gained: bool,
+    pub copy_search_smart_case: bool,
     pub mouse_scroll_lines: usize,
     pub confirm_close: bool,
     pub prompt_new_tab_name: bool,
@@ -1425,6 +1440,7 @@ impl AppState {
             request_start_self_update: false,
             request_client_config_reload: false,
             request_clipboard_write: None,
+            request_copy_search_scan: None,
             request_new_session_cwd: None,
             request_switch_session_name: None,
             request_navigator_session_candidates: None,
@@ -1483,6 +1499,7 @@ impl AppState {
             right_click_passthrough_modifiers: None,
             right_click_passthrough: None,
             redraw_on_focus_gained: true,
+            copy_search_smart_case: false,
             mouse_scroll_lines: crate::config::DEFAULT_MOUSE_SCROLL_LINES,
             confirm_close: true,
             prompt_new_tab_name: true,

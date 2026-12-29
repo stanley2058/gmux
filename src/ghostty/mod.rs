@@ -955,6 +955,20 @@ impl Terminal {
         )
     }
 
+    /// Text of screen rows `first..=last`, one line per row even where a line
+    /// wraps. Blank cells at the end of a row and blank rows at the end of the
+    /// range are left out.
+    pub fn read_text_rows(&self, first: u32, last: u32) -> Result<String, Error> {
+        self.read_formatted_selection(
+            ghostty_screen_point(0, first),
+            ghostty_screen_point(self.cols()?.saturating_sub(1), last),
+            false,
+            FormatterFormat::Plain,
+            false,
+            true,
+        )
+    }
+
     pub fn read_ansi_screen(
         &self,
         start: (u16, u32),

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -131,6 +132,7 @@ pub(crate) struct GhosttyPaneCore {
 pub(crate) struct PaneTerminal {
     pub(crate) ghostty: GhosttyPaneTerminal,
     compression: IdleCompression,
+    content_revision: AtomicU64,
 }
 
 impl PaneTerminal {
@@ -138,7 +140,26 @@ impl PaneTerminal {
         Self {
             ghostty,
             compression: IdleCompression::default(),
+            content_revision: AtomicU64::new(0),
         }
+    }
+
+    /// Changes whenever the text of the pane may have changed.
+    pub fn content_revision(&self) -> u64 {
+        self.content_revision.load(Ordering::Acquire)
+    }
+
+    /// Only after the change is made, or a reader could take the old text for
+    /// the new revision.
+    fn content_changed(&self) {
+        self.content_revision.fetch_add(1, Ordering::Release);
+    }
+
+    /// Text of up to `count` screen rows from `first` on, one line per row.
+    /// `None` past the last row.
+    pub fn rows_text(&self, first: usize, count: usize) -> Option<String> {
+        self.compression.touch();
+        self.ghostty.rows_text(first, count)
     }
 
     /// Compress scrollback in the background whenever the pane is quiet.
@@ -158,8 +179,11 @@ impl PaneTerminal {
         response_writer: &mpsc::Sender<Bytes>,
     ) -> ProcessBytesResult {
         self.compression.touch();
-        self.ghostty
-            .process_pty_bytes(pane_id, shell_pid, bytes, response_writer)
+        let result = self
+            .ghostty
+            .process_pty_bytes(pane_id, shell_pid, bytes, response_writer);
+        self.content_changed();
+        result
     }
 
     pub fn resize(
@@ -170,8 +194,11 @@ impl PaneTerminal {
         cell_height_px: u32,
     ) -> Vec<Bytes> {
         self.compression.touch();
-        self.ghostty
-            .resize(rows, cols, cell_width_px, cell_height_px)
+        let responses = self
+            .ghostty
+            .resize(rows, cols, cell_width_px, cell_height_px);
+        self.content_changed();
+        responses
     }
 
     pub fn scroll_up(&self, lines: usize) {
@@ -571,6 +598,17 @@ impl GhosttyPaneTerminal {
             .lock()
             .map(|mut writes| std::mem::take(&mut *writes))
             .unwrap_or_default()
+    }
+
+    fn rows_text(&self, first: usize, count: usize) -> Option<String> {
+        let core = self.core.lock().ok()?;
+        let end = core.terminal.total_rows().ok()?.min(first + count);
+        if first >= end {
+            return None;
+        }
+        core.terminal
+            .read_text_rows(first as u32, end as u32 - 1)
+            .ok()
     }
 
     pub fn seed_history_ansi(&self, ansi: &str) {
