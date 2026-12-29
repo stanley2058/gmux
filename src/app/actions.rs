@@ -1044,7 +1044,14 @@ impl AppState {
         let Some(tab) = self.session().and_then(|ws| ws.active_tab()) else {
             return false;
         };
-        let panes = if tab.zoomed {
+        // An API request can arrive before a changed layout is drawn.
+        let drawn = self.view.pane_infos.iter();
+        let view_is_current = drawn.clone().map(|pane| pane.id).eq(tab.layout.pane_ids())
+            && drawn
+                .filter(|pane| pane.is_focused)
+                .map(|pane| pane.id)
+                .eq([tab.layout.focused()]);
+        let panes = if tab.zoomed || !view_is_current {
             tab.layout.panes(self.view.terminal_area)
         } else {
             self.view.pane_infos.clone()
@@ -3028,6 +3035,19 @@ mod tests {
         assert!(state.navigate_pane(NavDirection::Right));
 
         assert_eq!(state.sessions[0].focused_pane_id(), Some(right_top));
+    }
+
+    #[test]
+    fn navigate_pane_sees_a_split_that_was_not_drawn_yet() {
+        let mut state = app_with_workspaces(&["test"]);
+        let left = state.sessions[0].tabs[0].root_pane;
+        crate::ui::compute_view(&mut state, ratatui::layout::Rect::new(0, 0, 100, 30));
+        let right = state.sessions[0].test_split(Direction::Horizontal);
+        state.sessions[0].layout.focus_pane(left);
+
+        assert!(state.navigate_pane(NavDirection::Right));
+
+        assert_eq!(state.sessions[0].focused_pane_id(), Some(right));
     }
 
     #[test]
