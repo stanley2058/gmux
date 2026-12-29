@@ -212,6 +212,10 @@ const DEFAULT_CONFIG: &str = r##"# gmux configuration
 # Ignore case in copy mode searches that contain no uppercase letter.
 # copy_search_smart_case = false
 
+# Session size when clients with different terminal sizes are attached.
+# latest = the client used last, largest = the largest client, smallest = the smallest client
+# window_size = "latest"
+
 # Pane scrollback lines to scroll per mouse wheel notch.
 # mouse_scroll_lines = 3
 
@@ -365,7 +369,7 @@ fn main() -> io::Result<()> {
         println!();
         println!("Usage: gmux [options]");
         println!("       gmux new [-s name]");
-        println!("       gmux attach [-t name]");
+        println!("       gmux attach [-t name] [-r|--read-only] [-d|--detach-others]");
         println!("       gmux --session <name> [options]");
         println!("       gmux --remote <ssh-target> [--session <name>]");
         for command in cli::spec::PUBLIC_COMMANDS {

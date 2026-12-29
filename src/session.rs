@@ -45,7 +45,11 @@ pub fn configure_from_args(args: &[String]) -> Result<Vec<String>, String> {
             return Ok(args.to_vec());
         }
         let session_flag = if command == "new" { "-s" } else { "-t" };
-        let session = parse_launch_session_arg(&args[2..], session_flag, command)?;
+        let mut rest = args[2..].to_vec();
+        if command == "attach" {
+            crate::client::set_attach_options(take_attach_options(&mut rest));
+        }
+        let session = parse_launch_session_arg(&rest, session_flag, command)?;
         if let Some(name) = session {
             apply_explicit_name(&name)?;
         }
@@ -55,18 +59,20 @@ pub fn configure_from_args(args: &[String]) -> Result<Vec<String>, String> {
     if args.get(1).map(String::as_str) == Some("session")
         && args.get(2).map(String::as_str) == Some("attach")
     {
-        if matches!(
-            args.get(3).map(String::as_str),
-            Some("help" | "--help" | "-h")
-        ) {
+        if args[3..]
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "help" | "--help" | "-h"))
+        {
             return Ok(args.to_vec());
         }
-        let Some(name) = args.get(3) else {
-            return Err("usage: gmux session attach <name>".to_string());
+        let mut rest = args[3..].to_vec();
+        crate::client::set_attach_options(take_attach_options(&mut rest));
+        let [name] = rest.as_slice() else {
+            return Err(
+                "usage: gmux session attach <name> [-r|--read-only] [-d|--detach-others]"
+                    .to_string(),
+            );
         };
-        if args.len() != 4 {
-            return Err("usage: gmux session attach <name>".to_string());
-        }
         apply_explicit_name(name)?;
         return Ok(cleaned);
     }
@@ -113,12 +119,33 @@ pub fn configure_from_args(args: &[String]) -> Result<Vec<String>, String> {
     Ok(cleaned)
 }
 
+fn take_attach_options(args: &mut Vec<String>) -> crate::protocol::AttachOptions {
+    let mut options = crate::protocol::AttachOptions::default();
+    args.retain(|arg| match arg.as_str() {
+        "-r" | "--read-only" => {
+            options.read_only = true;
+            false
+        }
+        "-d" | "--detach-others" => {
+            options.detach_others = true;
+            false
+        }
+        _ => true,
+    });
+    options
+}
+
 fn parse_launch_session_arg(
     args: &[String],
     short_flag: &str,
     command: &str,
 ) -> Result<Option<String>, String> {
-    let usage = format!("usage: gmux {command} [{short_flag} name]");
+    let usage = match command {
+        "attach" => {
+            "usage: gmux attach [-t name] [-r|--read-only] [-d|--detach-others]".to_string()
+        }
+        _ => format!("usage: gmux {command} [{short_flag} name]"),
+    };
     let mut session = None;
     let mut index = 0;
     while index < args.len() {
@@ -644,6 +671,22 @@ mod tests {
 
     fn env_lock() -> &'static Mutex<()> {
         crate::test_support::env_lock()
+    }
+
+    #[test]
+    fn attach_options_are_separate_from_the_session_name() {
+        for (line, read_only, detach_others, rest) in [
+            ("-t work", false, false, "-t work"),
+            ("-r -t work -d", true, true, "-t work"),
+            ("--read-only work", true, false, "work"),
+            ("work --detach-others", false, true, "work"),
+        ] {
+            let mut args = line.split(' ').map(str::to_string).collect();
+            let options = take_attach_options(&mut args);
+            assert_eq!(options.read_only, read_only, "{line}");
+            assert_eq!(options.detach_others, detach_others, "{line}");
+            assert_eq!(args.join(" "), rest);
+        }
     }
 
     #[test]

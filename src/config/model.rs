@@ -35,6 +35,29 @@ impl PanePanelScopeConfig {
     }
 }
 
+/// Which attached client decides how large the session is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowSizeConfig {
+    /// The client used last.
+    #[default]
+    Latest,
+    Largest,
+    Smallest,
+}
+
+impl WindowSizeConfig {
+    pub const ALL: [Self; 3] = [Self::Latest, Self::Largest, Self::Smallest];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Latest => "latest",
+            Self::Largest => "largest",
+            Self::Smallest => "smallest",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RightClickPassthroughModifierConfig(Option<KeyModifiers>);
 
@@ -232,6 +255,7 @@ pub(crate) enum ConfigUiPage {
     NewTerminalCwd,
     Interface,
     PanePanelScope,
+    WindowSize,
     Mouse,
     RightClickPassthroughModifier,
     Remote,
@@ -421,6 +445,7 @@ pub(crate) const CONFIG_FIELD_SPECS: &[ConfigFieldSpec] = &[
     text_field!("ui"."sidebar_max_width", Interface, "sidebar max width", "live"),
     text_field!("ui"."mobile_width_threshold", Interface, "mobile width threshold", "live"),
     subpage_field!("ui"."pane_panel_scope", Interface, "pane panel scope", "live", PanePanelScope),
+    subpage_field!("ui"."window_size", Interface, "window size", "with several clients", WindowSize),
     bool_field!("ui"."confirm_close", Interface, "confirm close", "live", "confirm close setting"),
     bool_field!("ui"."prompt_new_tab_name", Interface, "prompt new tab name", "live", "new tab prompt setting"),
     bool_field!("ui"."redraw_on_focus_gained", Interface, "redraw on focus gained", "live", "focus redraw setting"),
@@ -581,6 +606,8 @@ pub struct UiConfig {
     pub prompt_new_tab_name: bool,
     /// Pane detail panel scope. Saved values are "current" or "all". Default: "all".
     pub pane_panel_scope: PanePanelScopeConfig,
+    /// Which attached client sets the session size. Default: "latest".
+    pub window_size: WindowSizeConfig,
     /// Accent color for highlights, borders, and navigation UI.
     /// Accepts hex (#89b4fa), named colors (cyan, blue), or RGB (rgb(137,180,250)).
     pub accent: String,
@@ -746,6 +773,7 @@ impl Default for UiConfig {
             confirm_close: true,
             prompt_new_tab_name: true,
             pane_panel_scope: PanePanelScopeConfig::All,
+            window_size: WindowSizeConfig::Latest,
             accent: "cyan".into(),
             toast: ToastConfig::default(),
         }

@@ -124,7 +124,7 @@ pub(crate) const TOP_LEVEL_COMMANDS: &[CommandSpec] = &[
 
 pub(crate) const PUBLIC_COMMANDS: &[PublicCommandSpec] = &[
     PublicCommandSpec::new(&["new"], "gmux new [-s name]").options(SESSION_NAME_OPTIONS),
-    PublicCommandSpec::new(&["attach"], "gmux attach [-t name]").options(SESSION_TARGET_OPTIONS),
+    PublicCommandSpec::new(&["attach"], "gmux attach [-t name] [-r|--read-only] [-d|--detach-others]").options(ATTACH_OPTIONS),
     PublicCommandSpec::new(&["ls"], "gmux ls [--json]").options(JSON_OPTIONS),
     PublicCommandSpec::new(&["kill-session"], "gmux kill-session [-t name] [--json]").options(KILL_SESSION_OPTIONS),
     PublicCommandSpec::new(&["detach"], "gmux detach"),
@@ -140,7 +140,7 @@ pub(crate) const PUBLIC_COMMANDS: &[PublicCommandSpec] = &[
     PublicCommandSpec::new(&["server", "reload-config"], "gmux server reload-config"),
     PublicCommandSpec::new(&["session"], "gmux session <subcommand>").notes(&["rename and delete only support stopped sessions","use 'default' as <name> to target the default session"]),
     PublicCommandSpec::new(&["session", "list"], "gmux session list [--json]").options(JSON_OPTIONS),
-    PublicCommandSpec::new(&["session", "attach"], "gmux session attach <name>").args(&[ValueKind::Session]),
+    PublicCommandSpec::new(&["session", "attach"], "gmux session attach <name> [-r|--read-only] [-d|--detach-others]").options(SESSION_ATTACH_OPTIONS).args(&[ValueKind::Session]),
     PublicCommandSpec::new(&["session", "stop"], "gmux session stop <name> [--json]").options(JSON_OPTIONS).args(&[ValueKind::Session]),
     PublicCommandSpec::new(&["session", "rename"], "gmux session rename <old> <new> [--json]").options(JSON_OPTIONS).args(&[ValueKind::Session, ValueKind::Opaque]),
     PublicCommandSpec::new(&["session", "delete"], "gmux session delete <name> [--json]").options(JSON_OPTIONS).args(&[ValueKind::Session]),
@@ -323,11 +323,21 @@ pub(crate) const SESSION_NAME_OPTIONS: &[OptionSpec] = &[OptionSpec::value(
     ValueKind::Session,
 )];
 
-pub(crate) const SESSION_TARGET_OPTIONS: &[OptionSpec] = &[OptionSpec::value(
-    &["-t", "--target"],
-    "Target session",
-    ValueKind::Session,
-)];
+pub(crate) const ATTACH_OPTIONS: &[OptionSpec] = &[
+    OptionSpec::value(&["-t", "--target"], "Target session", ValueKind::Session),
+    READ_ONLY_OPTION,
+    DETACH_OTHERS_OPTION,
+];
+
+pub(crate) const SESSION_ATTACH_OPTIONS: &[OptionSpec] = &[READ_ONLY_OPTION, DETACH_OTHERS_OPTION];
+
+const READ_ONLY_OPTION: OptionSpec = OptionSpec::flag(
+    &["-r", "--read-only"],
+    "Watch without sending input or changing the size",
+);
+
+const DETACH_OTHERS_OPTION: OptionSpec =
+    OptionSpec::flag(&["-d", "--detach-others"], "Detach the other clients");
 
 pub(crate) const KILL_SESSION_OPTIONS: &[OptionSpec] = &[
     OptionSpec::value(&["-t", "--target"], "Target session", ValueKind::Session),

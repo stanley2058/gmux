@@ -86,6 +86,16 @@ pub enum ClientLaunchMode {
     App,
     /// Direct terminal attach client.
     TerminalAttach,
+    /// Full app client with options that differ from the defaults.
+    AppWith(AttachOptions),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachOptions {
+    /// The server ignores this client's input, size and theme.
+    pub read_only: bool,
+    /// Detach the other app clients of the session.
+    pub detach_others: bool,
 }
 
 /// Messages sent from the client to the server over the client protocol socket.
@@ -1077,6 +1087,25 @@ mod tests {
         let (decoded, _): (ServerMessage, _) =
             bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
         assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn launch_mode_options_leave_the_older_encodings_alone() {
+        let watch = ClientLaunchMode::AppWith(AttachOptions {
+            read_only: true,
+            detach_others: false,
+        });
+        for (mode, expected) in [
+            (ClientLaunchMode::App, &[0u8][..]),
+            (ClientLaunchMode::TerminalAttach, &[1]),
+            (watch, &[2, 1, 0]),
+        ] {
+            let encoded = bincode::serde::encode_to_vec(mode, bincode::config::standard()).unwrap();
+            assert_eq!(encoded, expected);
+            let (decoded, _): (ClientLaunchMode, _) =
+                bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
+            assert_eq!(decoded, mode);
+        }
     }
 
     // ---- Framing ----

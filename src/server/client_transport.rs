@@ -15,9 +15,9 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::protocol::{
-    self, AttachScrollDirection, AttachScrollSource, ClientKeybindings, ClientLaunchMode,
-    ClientMessage, RenderEncoding, ServerMessage, MAX_CLIPBOARD_IMAGE_PAYLOAD, MAX_FRAME_SIZE,
-    MAX_GRAPHICS_FRAME_SIZE, PROTOCOL_VERSION,
+    self, AttachOptions, AttachScrollDirection, AttachScrollSource, ClientKeybindings,
+    ClientLaunchMode, ClientMessage, RenderEncoding, ServerMessage, MAX_CLIPBOARD_IMAGE_PAYLOAD,
+    MAX_FRAME_SIZE, MAX_GRAPHICS_FRAME_SIZE, PROTOCOL_VERSION,
 };
 
 /// Minimum accepted attached client size.
@@ -286,6 +286,7 @@ pub(crate) enum ServerEvent {
         render_encoding: RenderEncoding,
         keybindings: Option<Box<crate::config::LiveKeybindConfig>>,
         direct_attach_requested: bool,
+        options: AttachOptions,
         writer: ClientWriter,
     },
     /// A client sent an input message.
@@ -398,7 +399,7 @@ pub(crate) fn handle_client_handshake(
         cell_height_px,
         render_encoding,
         keybindings,
-        direct_attach_requested,
+        launch_mode,
     ) = match hello {
         ClientMessage::Hello {
             version,
@@ -447,7 +448,7 @@ pub(crate) fn handle_client_handshake(
                 cell_height_px.min(MAX_CELL_SIZE_PX),
                 requested_encoding,
                 keybindings,
-                launch_mode == ClientLaunchMode::TerminalAttach,
+                launch_mode,
             )
         }
         _ => {
@@ -500,7 +501,11 @@ pub(crate) fn handle_client_handshake(
         cell_height_px,
         render_encoding,
         keybindings,
-        direct_attach_requested,
+        direct_attach_requested: launch_mode == ClientLaunchMode::TerminalAttach,
+        options: match launch_mode {
+            ClientLaunchMode::AppWith(options) => options,
+            ClientLaunchMode::App | ClientLaunchMode::TerminalAttach => AttachOptions::default(),
+        },
         writer,
     });
 
@@ -942,6 +947,7 @@ new_tab = "ctrl+notakey"
                 render_encoding,
                 keybindings,
                 direct_attach_requested,
+                options,
                 writer,
             } => {
                 assert_eq!(client_id, 42);
@@ -950,6 +956,7 @@ new_tab = "ctrl+notakey"
                 assert_eq!(render_encoding, RenderEncoding::TerminalAnsi);
                 assert!(keybindings.is_none());
                 assert!(!direct_attach_requested);
+                assert_eq!(options, AttachOptions::default());
                 drop(writer);
             }
             other => panic!("expected ClientConnected, got {other:?}"),

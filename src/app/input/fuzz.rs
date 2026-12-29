@@ -37,6 +37,7 @@ const SETTINGS_PAGES: &[SettingsPage] = &[
     SettingsPage::NewTerminalCwd,
     SettingsPage::Interface,
     SettingsPage::PanePanelScope,
+    SettingsPage::WindowSize,
     SettingsPage::Mouse,
     SettingsPage::RightClickPassthroughModifier,
     SettingsPage::Remote,

@@ -536,6 +536,7 @@ impl App {
             right_click_passthrough: None,
             redraw_on_focus_gained: config.ui.redraw_on_focus_gained,
             copy_search_smart_case: config.ui.copy_search_smart_case,
+            window_size: config.ui.window_size,
             mouse_scroll_lines: config.ui.mouse_scroll_lines(),
             confirm_close: config.ui.confirm_close,
             prompt_new_tab_name: config.ui.prompt_new_tab_name,
@@ -1135,6 +1136,7 @@ impl App {
                 }
                 self.state.redraw_on_focus_gained = config.ui.redraw_on_focus_gained;
                 self.state.copy_search_smart_case = config.ui.copy_search_smart_case;
+                self.state.window_size = config.ui.window_size;
                 self.state.mouse_scroll_lines = config.ui.mouse_scroll_lines();
                 self.state.right_click_passthrough_modifiers =
                     config.ui.right_click_passthrough_modifiers();

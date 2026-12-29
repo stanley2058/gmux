@@ -35,9 +35,9 @@ use tracing::{debug, info, warn};
 
 use crate::protocol::render_ansi;
 use crate::protocol::{
-    self, AttachScrollDirection, AttachScrollSource, ClientKeybindings, ClientLaunchMode,
-    ClientMessage, NotifyKind, RenderEncoding, ServerMessage, MAX_CLIPBOARD_IMAGE_PAYLOAD,
-    MAX_FRAME_SIZE, MAX_GRAPHICS_FRAME_SIZE, PROTOCOL_VERSION,
+    self, AttachOptions, AttachScrollDirection, AttachScrollSource, ClientKeybindings,
+    ClientLaunchMode, ClientMessage, NotifyKind, RenderEncoding, ServerMessage,
+    MAX_CLIPBOARD_IMAGE_PAYLOAD, MAX_FRAME_SIZE, MAX_GRAPHICS_FRAME_SIZE, PROTOCOL_VERSION,
 };
 use crate::server::socket_paths::client_socket_path;
 
@@ -438,6 +438,17 @@ fn requested_keybindings() -> ClientKeybindings {
     }
 }
 
+static ATTACH_OPTIONS: std::sync::OnceLock<AttachOptions> = std::sync::OnceLock::new();
+
+/// Set how the app client of this process attaches.
+pub(crate) fn set_attach_options(options: AttachOptions) {
+    let _ = ATTACH_OPTIONS.set(options);
+}
+
+fn attach_options() -> AttachOptions {
+    ATTACH_OPTIONS.get().copied().unwrap_or_default()
+}
+
 /// Performs the client→server handshake.
 ///
 /// Sends Hello with the terminal size and protocol version, reads the Welcome
@@ -450,6 +461,7 @@ fn do_handshake(
     cell_height_px: u32,
     requested_encoding: RenderEncoding,
     direct_attach_requested: bool,
+    options: AttachOptions,
 ) -> Result<RenderEncoding, ClientError> {
     stream
         .set_nonblocking(false)
@@ -466,8 +478,11 @@ fn do_handshake(
         keybindings: requested_keybindings(),
         launch_mode: if direct_attach_requested {
             ClientLaunchMode::TerminalAttach
-        } else {
+        } else if options == AttachOptions::default() {
+            // Older servers with this protocol version know only this mode.
             ClientLaunchMode::App
+        } else {
+            ClientLaunchMode::AppWith(options)
         },
     };
     protocol::write_message(stream, &hello)
@@ -725,6 +740,10 @@ fn connect_and_handshake(
     direct_attach_requested: bool,
     relaunch_after_handoff: bool,
 ) -> Result<(UnixStream, RenderEncoding), ClientError> {
+    let mut options = attach_options();
+    // Every client comes back after a handoff. This one must not detach the
+    // others a second time.
+    options.detach_others &= !relaunch_after_handoff;
     let deadline = Instant::now() + crate::server::autodetect::HANDOFF_RELAUNCH_WAIT_TIMEOUT;
     loop {
         let mut stream = match UnixStream::connect(socket_path) {
@@ -747,6 +766,7 @@ fn connect_and_handshake(
             cell_height_px,
             requested_encoding,
             direct_attach_requested,
+            options,
         ) {
             Ok(encoding) => return Ok((stream, encoding)),
             Err(err) => {

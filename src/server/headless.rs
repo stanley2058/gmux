@@ -41,8 +41,8 @@ use crate::protocol::{
 use crate::server::client_accept::{ClientAcceptContext, ClientAcceptor};
 use crate::server::client_transport::ServerEvent;
 use crate::server::clients::{
-    events_include_interaction, latest_app_client, render_targets, terminal_attach_client_ids,
-    ClientConnection, ClientConnectionMode,
+    events_include_interaction, latest_app_client, render_targets, shared_size,
+    terminal_attach_client_ids, ClientConnection, ClientConnectionMode,
 };
 use crate::server::keybindings::{app_keybindings, apply_keybindings};
 use crate::server::notifications::{should_forward_toast_to_clients, toast_notify_kind};
@@ -212,6 +212,8 @@ pub struct HeadlessServer {
     /// Shared pane runtime size derived from the foreground client,
     /// or MIN_COLS × MIN_ROWS when no clients are connected.
     effective_size: (u16, u16),
+    /// Shared size while a client that can set it was last attached.
+    last_foreground_size: Option<(u16, u16)>,
     /// App client that should receive the next frame before mirrors.
     latency_critical_client_id: Option<u64>,
     /// Monotonic generation for active-sized app render snapshots.
@@ -376,6 +378,7 @@ impl HeadlessServer {
             terminal_attach_owners: HashMap::new(),
             next_activity_stamp: 1,
             effective_size: (MIN_COLS, MIN_ROWS),
+            last_foreground_size: None,
             latency_critical_client_id: None,
             next_app_snapshot_generation: 1,
             last_app_frame: None,
@@ -857,17 +860,18 @@ impl HeadlessServer {
     }
 
     fn sync_foreground_client_state(&mut self) {
-        let Some(client_id) = self.foreground_client_id else {
-            self.effective_size = (MIN_COLS, MIN_ROWS);
-            self.app.state.outer_terminal_focus = None;
-            let server_keybindings = self.server_keybindings.clone();
-            apply_keybindings(&mut self.app, &server_keybindings);
-            self.sync_visible_server_config_diagnostic(false);
-            return;
-        };
-        let Some(client) = self.clients.get(&client_id) else {
+        let foreground = self
+            .foreground_client_id
+            .and_then(|client_id| self.clients.get(&client_id));
+        let Some(client) = foreground else {
             self.foreground_client_id = None;
-            self.effective_size = (MIN_COLS, MIN_ROWS);
+            // Panes keep the size of the last client that could set one, which
+            // is what a read-only client should see.
+            let watched = self.clients.values().any(|client| client.read_only);
+            self.effective_size = self
+                .last_foreground_size
+                .filter(|_| watched)
+                .unwrap_or((MIN_COLS, MIN_ROWS));
             self.app.state.outer_terminal_focus = None;
             let server_keybindings = self.server_keybindings.clone();
             apply_keybindings(&mut self.app, &server_keybindings);
@@ -875,7 +879,11 @@ impl HeadlessServer {
             return;
         };
 
-        let terminal_size = client.terminal_size;
+        let effective_size = shared_size(
+            &self.clients,
+            client.terminal_size,
+            self.app.state.window_size,
+        );
         let outer_terminal_focus = client.outer_terminal_focus;
         let host_terminal_theme = client.host_terminal_theme;
         let uses_local_keybindings = client.keybindings.is_some();
@@ -885,7 +893,8 @@ impl HeadlessServer {
             .unwrap_or(&self.server_keybindings)
             .clone();
 
-        self.effective_size = terminal_size;
+        self.effective_size = effective_size;
+        self.last_foreground_size = Some(effective_size);
         self.app.state.outer_terminal_focus = outer_terminal_focus;
         apply_keybindings(&mut self.app, &keybindings);
         self.sync_visible_server_config_diagnostic(uses_local_keybindings);
@@ -1199,8 +1208,19 @@ impl HeadlessServer {
         self.server_config_diagnostic = server_config_diagnostic;
         self.server_config_diagnostic_without_keybindings =
             server_config_diagnostic_without_keybindings;
-        self.sync_foreground_client_state();
+        self.sync_shared_size();
         report
+    }
+
+    /// Pick up client and setting changes. Returns whether panes were resized.
+    fn sync_shared_size(&mut self) -> bool {
+        let previous = self.effective_size;
+        self.sync_foreground_client_state();
+        let changed = self.effective_size != previous;
+        if changed {
+            self.resize_shared_runtime_to_effective_size();
+        }
+        changed
     }
 
     fn promote_client_to_foreground(&mut self, client_id: u64) -> bool {
@@ -1273,6 +1293,8 @@ impl HeadlessServer {
         let foreground_changed = self.remove_client(client_id);
         if needs_shared_resize || foreground_changed {
             self.resize_shared_runtime_to_effective_size();
+        } else {
+            self.sync_shared_size();
         }
     }
 
@@ -1815,6 +1837,62 @@ impl HeadlessServer {
         }
     }
 
+    /// Tell a client to exit. It stays registered until its connection closes,
+    /// but gets no more frames.
+    fn detach_client(&mut self, client_id: u64) {
+        // Without this the outer terminal would keep stale images.
+        self.send_client_graphics_cleanup(client_id);
+        self.send_to_client(
+            client_id,
+            ServerMessage::ServerShutdown {
+                reason: Some("detached".to_owned()),
+            },
+        );
+        if let Some(client) = self.clients.get_mut(&client_id) {
+            client.writer = None;
+        }
+    }
+
+    fn detach_other_clients(&mut self, client_id: u64) {
+        let others = self
+            .clients
+            .iter()
+            .filter(|(id, client)| **id != client_id && client.is_full_app_client())
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        for other in others {
+            info!(client_id = other, by = client_id, "detaching client");
+            self.detach_client(other);
+            self.remove_client_and_resize_if_needed(other);
+        }
+    }
+
+    fn is_read_only(&self, client_id: u64) -> bool {
+        self.clients
+            .get(&client_id)
+            .is_some_and(|client| client.read_only)
+    }
+
+    fn handle_read_only_input(&mut self, client_id: u64, data: &[u8]) -> bool {
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            return false;
+        };
+        let events = client.parse_input(data);
+        if client.read_only_detach_requested(&events, &self.server_keybindings) {
+            info!(client_id, "read-only client detach requested via keybind");
+            self.detach_client(client_id);
+            return false;
+        }
+        let redraw = crate::raw_input::events_require_host_surface_redraw(
+            &events,
+            self.app.state.redraw_on_focus_gained,
+        );
+        if redraw {
+            client.request_full_redraw();
+        }
+        redraw
+    }
+
     fn disconnect_all_clients_for_handoff(&mut self) {
         let client_ids = self.clients.keys().copied().collect::<Vec<_>>();
         for client_id in client_ids {
@@ -1841,6 +1919,10 @@ impl HeadlessServer {
         terminal_id: String,
         takeover: bool,
     ) -> bool {
+        if self.is_read_only(client_id) {
+            warn!(client_id, "ignored terminal attach from a read-only client");
+            return false;
+        }
         let Some(real_terminal_id) = self.terminal_id_by_string(&terminal_id) else {
             self.send_to_client(
                 client_id,
@@ -1959,6 +2041,7 @@ impl HeadlessServer {
                 writer,
                 render_encoding,
                 direct_attach_requested,
+                options,
             } => {
                 if self.handoff_in_progress {
                     if let Ok(message) =
@@ -1980,7 +2063,7 @@ impl HeadlessServer {
                     "client connected"
                 );
                 let last_activity = self.allocate_activity_stamp();
-                let connection = match ClientConnection::new_with_mode(
+                let mut connection = match ClientConnection::new_with_mode(
                     ClientConnectionMode::App,
                     keybindings,
                     (cols, rows),
@@ -2001,15 +2084,18 @@ impl HeadlessServer {
                         return false;
                     }
                 };
+                connection.read_only = options.read_only;
+                let takes_part = connection.takes_part();
                 self.clients.insert(client_id, connection);
-                let became_foreground =
-                    !direct_attach_requested && self.foreground_client_id.is_none();
-                if became_foreground {
-                    self.foreground_client_id = Some(client_id);
+                if options.detach_others {
+                    self.detach_other_clients(client_id);
                 }
-                if became_foreground {
+                if takes_part && self.foreground_client_id.is_none() {
+                    self.foreground_client_id = Some(client_id);
                     self.sync_foreground_client_state();
                     self.resize_shared_runtime_to_effective_size();
+                } else {
+                    self.sync_shared_size();
                 }
                 self.nudge_handoff_panes_on_first_client_attach();
                 true
@@ -2044,6 +2130,9 @@ impl HeadlessServer {
                     return false;
                 }
                 debug!(client_id, len = data.len(), "client input received");
+                if self.is_read_only(client_id) {
+                    return self.handle_read_only_input(client_id, &data);
+                }
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.record_debug_input_received(received_at, Instant::now());
                 }
@@ -2069,12 +2158,7 @@ impl HeadlessServer {
                     return false;
                 }
                 let events = if let Some(client) = self.clients.get_mut(&client_id) {
-                    let mut events = client.raw_input.push(&data);
-                    // The thin client only forwards a bare ESC after its local input timeout.
-                    if data.as_slice() == b"\x1b" {
-                        events.extend(client.raw_input.flush_timeout());
-                    }
-                    events
+                    client.parse_input(&data)
                 } else {
                     Vec::new()
                 };
@@ -2155,32 +2239,7 @@ impl HeadlessServer {
                     self.app.state.detach_requested = false;
                     info!(client_id, "client detach requested via keybind");
 
-                    // Clear client-local host graphics before sending ServerShutdown
-                    // so the outer terminal does not retain stale images.
-                    self.send_client_graphics_cleanup(client_id);
-
-                    // Send a ServerShutdown with "detached" reason to this client
-                    // so it exits cleanly (not with a connection-lost error).
-                    // The client will close its connection after receiving this,
-                    // which triggers a ClientDisconnected event that removes it.
-                    self.send_to_client(
-                        client_id,
-                        ServerMessage::ServerShutdown {
-                            reason: Some("detached".to_owned()),
-                        },
-                    );
-
-                    // Don't remove the client here — let the client disconnect
-                    // naturally after receiving the ServerShutdown. The client's
-                    // read loop will see EOF and the server will get a
-                    // ClientDisconnected event which handles cleanup.
-                    //
-                    // However, we do need to stop sending frames to this client
-                    // since it's detaching. Drop the writer channel so no more
-                    // frames are queued for this client.
-                    if let Some(client) = self.clients.get_mut(&client_id) {
-                        client.writer = None;
-                    }
+                    self.detach_client(client_id);
 
                     // No re-render needed for remaining clients.
                     false
@@ -2202,6 +2261,9 @@ impl HeadlessServer {
                     extension = %extension,
                     "client clipboard image received"
                 );
+                if self.is_read_only(client_id) {
+                    return false;
+                }
                 match self.write_client_clipboard_image(client_id, &extension, &data) {
                     Ok(path) => self.paste_client_clipboard_image_path(client_id, path),
                     Err(err) => {
@@ -2248,7 +2310,7 @@ impl HeadlessServer {
                     return true;
                 }
                 let should_resize_shared = self.foreground_client_id == Some(client_id)
-                    || self.foreground_client_id.is_none();
+                    || self.foreground_client_id.is_none() && !self.is_read_only(client_id);
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.terminal_size = (cols, rows);
                     client.cell_size = crate::kitty_graphics::HostCellSize {
@@ -2262,8 +2324,9 @@ impl HeadlessServer {
                 if should_resize_shared {
                     self.promote_client_to_foreground(client_id);
                     self.resize_shared_runtime_to_effective_size();
+                    return true;
                 }
-                should_resize_shared
+                self.sync_shared_size()
             }
             ServerEvent::ClientDetach { client_id } => {
                 info!(client_id, "client detached");
@@ -2498,7 +2561,9 @@ impl HeadlessServer {
 
         let mut broken_clients: Vec<u64> = Vec::new();
         for (&client_id, client) in &mut self.clients {
-            if !client.is_full_app_client() {
+            // A read-only client's terminal keeps the mouse, so that text can be
+            // selected there.
+            if !client.takes_part() {
                 continue;
             }
             if client.host_mouse_capture_active == Some(enabled) {
@@ -3998,6 +4063,7 @@ mod tests {
             terminal_attach_owners: HashMap::new(),
             next_activity_stamp: 1,
             effective_size: (MIN_COLS, MIN_ROWS),
+            last_foreground_size: None,
             latency_critical_client_id: None,
             next_app_snapshot_generation: 1,
             last_app_frame: None,
@@ -4299,6 +4365,7 @@ mod tests {
                 render_encoding: RenderEncoding::SemanticFrame,
                 keybindings: None,
                 direct_attach_requested: false,
+                options: Default::default(),
                 writer,
             })
             .unwrap();
@@ -5703,6 +5770,7 @@ new_tab = "prefix+t"
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: Some(Box::new(local_keybindings)),
             direct_attach_requested: false,
+            options: Default::default(),
             writer: writer_a,
         }));
         assert_eq!(
@@ -5727,6 +5795,7 @@ new_tab = "prefix+t"
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            options: Default::default(),
             writer: writer_b,
         }));
         assert_eq!(server.foreground_client_id, Some(1));
@@ -5774,6 +5843,7 @@ new_tab = "prefix+t"
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: Some(Box::new(local_keybindings)),
             direct_attach_requested: false,
+            options: Default::default(),
             writer: writer_a,
         }));
         assert_eq!(server.app.state.config_diagnostic, without_keybindings);
@@ -5787,6 +5857,7 @@ new_tab = "prefix+t"
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            options: Default::default(),
             writer: writer_b,
         }));
         assert_eq!(server.app.state.config_diagnostic, without_keybindings);
@@ -5832,6 +5903,7 @@ next_tab = ""
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: Some(Box::new(local_keybindings)),
             direct_attach_requested: false,
+            options: Default::default(),
             writer,
         }));
         server.app.state.mode = crate::app::Mode::Settings;
@@ -5903,6 +5975,7 @@ next_tab = ""
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: Some(Box::new(local_config.live_keybinds().unwrap())),
             direct_attach_requested: false,
+            options: Default::default(),
             writer: writer_a,
         }));
         server.app.state.mode = crate::app::Mode::Settings;
@@ -5920,6 +5993,7 @@ next_tab = ""
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            options: Default::default(),
             writer: writer_b,
         }));
         assert_eq!(
@@ -5959,6 +6033,7 @@ next_tab = ""
             render_encoding: RenderEncoding::TerminalAnsi,
             keybindings: None,
             direct_attach_requested: true,
+            options: Default::default(),
             writer,
         }));
         assert!(server.clients.contains_key(&7));
@@ -5997,6 +6072,7 @@ next_tab = ""
             render_encoding: RenderEncoding::TerminalAnsi,
             keybindings: None,
             direct_attach_requested: true,
+            options: Default::default(),
             writer,
         }));
 
@@ -6028,6 +6104,7 @@ next_tab = ""
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            options: Default::default(),
             writer,
         }));
         assert!(server.has_app_client());
@@ -6066,6 +6143,7 @@ next_tab = ""
             render_encoding: RenderEncoding::TerminalAnsi,
             keybindings: None,
             direct_attach_requested: true,
+            options: Default::default(),
             writer,
         }));
         assert!(
@@ -7030,6 +7108,189 @@ next_tab = ""
         assert_eq!(server.clients[&2].cell_size.height_px, 18);
     }
 
+    struct ConnectedClient {
+        id: u64,
+        control: ControlReceiver,
+        _render: LatestRenderReceiver,
+    }
+
+    impl ConnectedClient {
+        fn was_told_to_detach(&self) -> bool {
+            std::iter::from_fn(|| self.control.try_recv().ok()).any(|bytes| {
+                matches!(
+                    read_server_message(bytes),
+                    ServerMessage::ServerShutdown { reason: Some(reason) } if reason == "detached"
+                )
+            })
+        }
+    }
+
+    fn connect_client(
+        server: &mut HeadlessServer,
+        id: u64,
+        (cols, rows): (u16, u16),
+        options: crate::protocol::AttachOptions,
+    ) -> ConnectedClient {
+        let (writer, control, _render) = test_client_writer();
+        server.handle_server_event(ServerEvent::ClientConnected {
+            client_id: id,
+            cols,
+            rows,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            render_encoding: RenderEncoding::SemanticFrame,
+            keybindings: None,
+            direct_attach_requested: false,
+            options,
+            writer,
+        });
+        ConnectedClient {
+            id,
+            control,
+            _render,
+        }
+    }
+
+    fn resize_client(server: &mut HeadlessServer, id: u64, (cols, rows): (u16, u16)) -> bool {
+        server.handle_server_event(ServerEvent::ClientResize {
+            client_id: id,
+            cols,
+            rows,
+            cell_width_px: 0,
+            cell_height_px: 0,
+        })
+    }
+
+    const READ_ONLY: crate::protocol::AttachOptions = crate::protocol::AttachOptions {
+        read_only: true,
+        detach_others: false,
+    };
+
+    #[test]
+    fn window_size_setting_picks_the_shared_size() {
+        use crate::config::WindowSizeConfig;
+        let mut server = test_headless_server();
+        let _wide = connect_client(&mut server, 1, (160, 30), Default::default());
+        let _tall = connect_client(&mut server, 2, (100, 50), Default::default());
+        assert_eq!(server.effective_size, (160, 30));
+
+        server.app.state.window_size = WindowSizeConfig::Largest;
+        assert!(server.sync_shared_size());
+        assert_eq!(server.effective_size, (160, 50));
+        server.handle_server_event(test_client_input(2, b"x".to_vec()));
+        assert_eq!(server.foreground_client_id, Some(2));
+        assert_eq!(server.effective_size, (160, 50));
+
+        server.app.state.window_size = WindowSizeConfig::Smallest;
+        assert!(server.sync_shared_size());
+        assert_eq!(server.effective_size, (100, 30));
+        assert!(resize_client(&mut server, 1, (90, 40)));
+        assert_eq!(server.effective_size, (90, 40));
+        assert_eq!(server.foreground_client_id, Some(2));
+        let area = server.app.state.view.terminal_area;
+        assert!(area.right() <= 90 && area.bottom() <= 40, "{area:?}");
+
+        server.handle_server_event(ServerEvent::ClientDisconnected { client_id: 1 });
+        assert_eq!(server.effective_size, (100, 50));
+    }
+
+    #[test]
+    fn read_only_client_changes_nothing() {
+        let mut server = test_headless_server();
+        server.app.state.sessions = vec![test_workspace("one")];
+        server.app.state.active_session = Some(0);
+        server.app.state.mode = crate::app::Mode::Terminal;
+        let _user = connect_client(&mut server, 1, (120, 40), Default::default());
+        let viewer = connect_client(&mut server, 2, (60, 20), READ_ONLY);
+        let theme = server.app.state.host_terminal_theme;
+
+        for input in [
+            &b"\x02"[..],
+            b"c",
+            b"\x1b[<0;1;1M",
+            b"\x1b[200~text\x1b[201~",
+            b"\x1b[I",
+            b"\x1b]11;rgb:1111/2222/3333\x1b\\",
+        ] {
+            server.handle_server_event(test_client_input(viewer.id, input.to_vec()));
+            assert_eq!(server.app.state.mode, crate::app::Mode::Terminal);
+        }
+        assert!(!resize_client(&mut server, viewer.id, (70, 25)));
+        assert!(
+            !server.handle_server_event(ServerEvent::ClientClipboardImage {
+                client_id: viewer.id,
+                extension: "png".into(),
+                data: vec![1],
+            })
+        );
+        assert!(
+            !server.handle_server_event(ServerEvent::ClientAttachTerminal {
+                client_id: viewer.id,
+                terminal_id: "any".into(),
+                takeover: true,
+            })
+        );
+
+        assert_eq!(server.foreground_client_id, Some(1));
+        assert_eq!(server.effective_size, (120, 40));
+        assert_eq!(server.app.state.host_terminal_theme, theme);
+        assert_eq!(server.app.state.sessions[0].tabs.len(), 1);
+        assert_eq!(server.clients[&viewer.id].terminal_size, (70, 25));
+        assert!(!viewer.was_told_to_detach());
+    }
+
+    #[test]
+    fn read_only_client_keeps_the_size_of_the_last_client() {
+        let mut server = test_headless_server();
+        connect_client(&mut server, 1, (120, 40), Default::default());
+        server.handle_server_event(ServerEvent::ClientDisconnected { client_id: 1 });
+        let _viewer = connect_client(&mut server, 2, (60, 20), READ_ONLY);
+
+        assert_eq!(server.foreground_client_id, None);
+        assert_eq!(server.effective_size, (120, 40));
+    }
+
+    #[test]
+    fn read_only_client_can_detach_itself() {
+        let mut server = test_headless_server();
+        let user = connect_client(&mut server, 1, (120, 40), Default::default());
+        let viewer = connect_client(&mut server, 2, (60, 20), READ_ONLY);
+
+        for input in [&b"d"[..], b"\x02", b"x", b"d"] {
+            server.handle_server_event(test_client_input(viewer.id, input.to_vec()));
+        }
+        assert!(!viewer.was_told_to_detach());
+        server.handle_server_event(test_client_input(viewer.id, b"\x02d".to_vec()));
+        assert!(viewer.was_told_to_detach());
+        assert!(!user.was_told_to_detach());
+    }
+
+    #[test]
+    fn attaching_can_detach_the_other_clients() {
+        let mut server = test_headless_server();
+        let first = connect_client(&mut server, 1, (120, 40), Default::default());
+        let second = connect_client(&mut server, 2, (80, 24), Default::default());
+        let last = connect_client(
+            &mut server,
+            3,
+            (100, 30),
+            crate::protocol::AttachOptions {
+                read_only: false,
+                detach_others: true,
+            },
+        );
+
+        assert!(first.was_told_to_detach());
+        assert!(second.was_told_to_detach());
+        assert!(!last.was_told_to_detach());
+        assert_eq!(server.clients.len(), 1);
+        assert_eq!(server.foreground_client_id, Some(3));
+        assert_eq!(server.effective_size, (100, 30));
+        // Their connections close later.
+        server.handle_server_event(ServerEvent::ClientDisconnected { client_id: 1 });
+        assert_eq!(server.foreground_client_id, Some(3));
+    }
+
     #[test]
     fn background_client_attach_does_not_change_effective_size() {
         let mut server = test_headless_server();
@@ -7045,6 +7306,7 @@ next_tab = ""
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            options: Default::default(),
             writer: active_writer,
         }));
         assert_eq!(server.foreground_client_id, Some(1));
@@ -7059,6 +7321,7 @@ next_tab = ""
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            options: Default::default(),
             writer: mirror_writer,
         }));
 
@@ -7632,6 +7895,7 @@ next_tab = ""
             render_encoding: RenderEncoding::TerminalAnsi,
             keybindings: None,
             direct_attach_requested: true,
+            options: Default::default(),
             writer,
         }));
         assert!(
