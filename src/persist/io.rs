@@ -270,8 +270,12 @@ fn preserve(files: &SessionFiles, source: &Path, label: &str) -> io::Result<()> 
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let copy = dir.join(format!("{stamp:015}-{label}.json"));
-    copy_aside(source, &copy)?;
+    let copy = (stamp..)
+        .map(|stamp| dir.join(format!("{stamp:015}-{label}.json")))
+        .find(|copy| !copy.exists())
+        .unwrap_or_else(|| dir.join(format!("{label}.json")));
+    // Not a link: the README has users copy files over the session file.
+    copy_aside_with(source, &copy, copy_synced)?;
     warn!(
         path = %source.display(),
         copy = %copy.display(),
@@ -304,12 +308,26 @@ fn prune_preserved(dir: &Path) {
 /// Atomically makes `copy` hold the content of `source`. A hard link is enough
 /// because session files are only ever replaced, never modified.
 fn copy_aside(source: &Path, copy: &Path) -> io::Result<()> {
+    copy_aside_with(source, copy, |source, copy| {
+        std::fs::hard_link(source, copy).or_else(|_| copy_synced(source, copy))
+    })
+}
+
+fn copy_synced(source: &Path, copy: &Path) -> io::Result<()> {
+    std::fs::copy(source, copy)?;
+    std::fs::File::open(copy)?.sync_all()
+}
+
+fn copy_aside_with(
+    source: &Path,
+    copy: &Path,
+    create: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     let source = resolve_write_target(source)?;
     let dir = parent_dir(copy);
     std::fs::create_dir_all(dir)?;
     let tmp_path = temp_path(copy);
-    let result = std::fs::hard_link(&source, &tmp_path)
-        .or_else(|_| std::fs::copy(&source, &tmp_path).map(|_| ()))
+    let result = create(&source, &tmp_path)
         .and_then(|()| std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)))
         .and_then(|()| std::fs::rename(&tmp_path, copy));
     // Renaming one link over another link of the same file leaves both.
@@ -536,6 +554,28 @@ mod tests {
 
         assert!(load_from(&files).is_none());
         assert_eq!(stored_name(&files.last_good()), "closed");
+    }
+
+    #[test]
+    fn preserved_file_keeps_its_content_when_the_session_file_is_edited() {
+        let files = temp_files("edited");
+        std::fs::create_dir_all(files.session.parent().unwrap()).unwrap();
+        std::fs::write(&files.session, "garbage").unwrap();
+        load_from(&files);
+        save_session(&files, &snapshot("mine")).unwrap();
+        let (name, _) = preserved(&files).remove(0);
+
+        let backup = files.backup_dir().join(name);
+        std::fs::copy(&backup, &files.session).unwrap();
+        std::fs::write(&files.session, "other garbage").unwrap();
+        save_session(&files, &snapshot("mine")).unwrap();
+        std::fs::write(&files.session, "edited in place").unwrap();
+
+        let kept: Vec<_> = preserved(&files)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(kept, ["garbage", "other garbage"]);
     }
 
     #[test]
