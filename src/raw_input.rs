@@ -121,8 +121,30 @@ pub(crate) struct RawInputFramer {
 }
 
 impl RawInputFramer {
+    pub(crate) fn for_host_input() -> Self {
+        Self {
+            byte_framer: RawInputByteFramer::for_host_input(),
+        }
+    }
+
     pub(crate) fn push(&mut self, data: &[u8]) -> Vec<RawInputEvent> {
         Self::events_from_chunks(self.byte_framer.push(data))
+    }
+
+    /// Pushes bytes that a client has already framed.
+    ///
+    /// The client only forwards an ambiguous prefix such as `ESC` or `ESC [` after
+    /// its own input timeout, so a chunk that is still pending here is a finished
+    /// key and must not be joined with the next chunk.
+    pub(crate) fn push_client_chunk(&mut self, data: &[u8]) -> Vec<RawInputEvent> {
+        let mut events = self.push(data);
+        if self.byte_framer.buffer == data
+            && is_key_and_prefix(data)
+            && control_string(data).is_none()
+        {
+            events.extend(self.flush_timeout());
+        }
+        events
     }
 
     pub(crate) fn flush_timeout(&mut self) -> Vec<RawInputEvent> {
@@ -133,16 +155,12 @@ impl RawInputFramer {
         chunks
             .into_iter()
             .filter_map(|chunk| {
-                if chunk.as_slice() == [ESC] {
-                    return Some(RawInputEvent::Key(TerminalKey::new(
-                        crossterm::event::KeyCode::Esc,
-                        KeyModifiers::empty(),
-                    )));
-                }
-                extract_one_event(&chunk).map(|(event, _consumed)| {
-                    tracing::debug!(raw_bytes = ?chunk, event = ?event, "raw input event parsed");
-                    event
-                })
+                let event = match extract_one_event(&chunk) {
+                    Some((event, _consumed)) => event,
+                    None => RawInputEvent::Key(ambiguous_prefix_key(&chunk)?),
+                };
+                tracing::debug!(raw_bytes = ?chunk, event = ?event, "raw input event parsed");
+                Some(event)
             })
             .collect()
     }
@@ -150,6 +168,13 @@ impl RawInputFramer {
 
 #[derive(Default)]
 pub(crate) struct RawInputByteFramer {
+    /// Set for a framer that reads the host terminal directly and is flushed on idle.
+    host_input: bool,
+    /// Length of an unfinished SGR mouse report that is kept past an idle timeout.
+    stale_mouse_prefix_len: Option<usize>,
+    /// `ESC` or `ESC [` if the last timeout released it as a key. A mouse report may
+    /// still have been split there.
+    released_prefix: Option<&'static [u8]>,
     buffer: Vec<u8>,
     /// Bytes of an unfinished bracketed paste already searched for its end.
     paste_searched: usize,
@@ -160,6 +185,13 @@ pub(crate) struct RawInputByteFramer {
 }
 
 impl RawInputByteFramer {
+    pub(crate) fn for_host_input() -> Self {
+        Self {
+            host_input: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn push(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
         self.buffer.extend_from_slice(data);
         self.drain_available_chunks()
@@ -167,6 +199,17 @@ impl RawInputByteFramer {
 
     pub(crate) fn flush_timeout(&mut self) -> Vec<Vec<u8>> {
         let mut chunks = self.drain_available_chunks();
+
+        if !self.buffer.is_empty() {
+            if let Some(prefix) = self.released_prefix.take() {
+                let rejoined = [prefix, &self.buffer].concat();
+                if is_incomplete_sgr_mouse(&rejoined) && rejoined.len() > SGR_MOUSE_START.len() {
+                    self.buffer = rejoined;
+                } else {
+                    chunks.extend(self.drain_available_chunks());
+                }
+            }
+        }
 
         if let Some(family) = self.discard_until {
             let keep_split_st = self.buffer.last() == Some(&ESC);
@@ -197,6 +240,12 @@ impl RawInputByteFramer {
             return chunks;
         }
 
+        if is_incomplete_sgr_mouse(&self.buffer) && self.buffer.len() <= MAX_SGR_MOUSE_BYTES {
+            tracing::trace!(bytes = ?self.buffer, "waiting for the rest of a mouse report");
+            self.stale_mouse_prefix_len.get_or_insert(self.buffer.len());
+            return chunks;
+        }
+
         if starts_with_incomplete_default_color_response(&self.buffer) {
             tracing::trace!(
                 len = self.buffer.len(),
@@ -223,15 +272,15 @@ impl RawInputByteFramer {
                 bytes = ?self.buffer,
                 "flushing lone escape after input timeout; if this follows an alt chord or focus switch it may reach the pane as plain esc"
             );
+            self.released_prefix = self.host_input.then_some(b"\x1b");
             chunks.push(std::mem::take(&mut self.buffer));
             return chunks;
         }
 
-        if let Ok(text) = std::str::from_utf8(&self.buffer) {
-            if parse_terminal_key_sequence(text).is_some() {
-                chunks.push(std::mem::take(&mut self.buffer));
-                return chunks;
-            }
+        if ambiguous_prefix_key(&self.buffer).is_some() {
+            self.released_prefix = (self.host_input && self.buffer == b"\x1b[").then_some(b"\x1b[");
+            chunks.push(std::mem::take(&mut self.buffer));
+            return chunks;
         }
 
         if starts_with_incomplete_utf8_char(&self.buffer) {
@@ -252,21 +301,35 @@ impl RawInputByteFramer {
 
     fn drain_available_chunks(&mut self) -> Vec<Vec<u8>> {
         let mut chunks = Vec::new();
+        if !self.resolve_released_prefix() || !self.resolve_stale_mouse_prefix() {
+            return chunks;
+        }
 
+        let mut start = 0;
         loop {
+            let pending = &self.buffer[start..];
             if let Some(family) = self.discard_until {
-                let Some(terminator_len) =
-                    control_string_terminator_for_family(&self.buffer, family)
+                let Some(terminator_len) = control_string_terminator_for_family(pending, family)
                 else {
                     break;
                 };
-                self.buffer.drain(..terminator_len);
+                start += terminator_len;
                 self.discard_until = None;
                 self.discarded_tail_bytes = 0;
                 continue;
             }
 
-            if self.buffer.starts_with(BRACKETED_PASTE_START) {
+            if self.host_input
+                && !crate::platform::HOST_SENDS_DOUBLED_ESCAPE_FOR_ALT
+                && pending.starts_with(b"\x1b\x1b")
+            {
+                chunks.push(vec![ESC]);
+                start += 1;
+                continue;
+            }
+
+            if pending.starts_with(BRACKETED_PASTE_START) {
+                self.buffer.drain(..std::mem::take(&mut start));
                 let Some(end) = self.bracketed_paste_end() else {
                     break;
                 };
@@ -278,21 +341,20 @@ impl RawInputByteFramer {
                 continue;
             }
 
-            // Removed together, because moving the rest of the buffer for every
-            // key makes pasted text quadratic.
-            let mut consumed = 0;
-            while !self.buffer[consumed..].starts_with(BRACKETED_PASTE_START) {
-                let Some((_event, len)) = extract_one_event(&self.buffer[consumed..]) else {
-                    break;
-                };
-                chunks.push(self.buffer[consumed..consumed + len].to_vec());
-                consumed += len;
-            }
-            if consumed == 0 {
+            let Some((event, consumed)) = extract_one_event(pending) else {
                 break;
+            };
+            let chunk = &pending[..consumed];
+            // Do not forward garbage. A sequence cut short by the next byte would even
+            // swallow the following chunk in the server's framer.
+            let garbage = matches!(event, RawInputEvent::Unsupported)
+                && (std::str::from_utf8(chunk).is_err() || extract_one_event(chunk).is_none());
+            if !garbage {
+                chunks.push(chunk.to_vec());
             }
-            self.buffer.drain(..consumed);
+            start += consumed;
         }
+        self.buffer.drain(..start);
 
         chunks
     }
@@ -316,6 +378,85 @@ impl RawInputByteFramer {
         }
         end.map(|end| from + end + BRACKETED_PASTE_END.len())
     }
+
+    /// Puts a released `ESC` or `ESC [` back if the rest of a mouse report follows it.
+    /// Returns false while that is still undecided.
+    fn resolve_released_prefix(&mut self) -> bool {
+        let Some(prefix) = self.released_prefix else {
+            return true;
+        };
+        if self.buffer.is_empty() {
+            return true;
+        }
+        let rejoined = [
+            prefix,
+            &self.buffer[..self.buffer.len().min(MAX_SGR_MOUSE_BYTES)],
+        ]
+        .concat();
+        if rejoined.len() <= MAX_SGR_MOUSE_BYTES
+            && (is_incomplete_sgr_mouse(&rejoined) || SGR_MOUSE_START.starts_with(&rejoined))
+        {
+            return false;
+        }
+        if sgr_mouse_report_len(&rejoined).is_some() {
+            self.buffer.splice(..0, prefix.iter().copied());
+        }
+        self.released_prefix = None;
+        true
+    }
+
+    /// Drops a timed-out mouse prefix once the bytes after it cannot complete the report.
+    /// Returns false while that is still undecided.
+    fn resolve_stale_mouse_prefix(&mut self) -> bool {
+        let Some(prefix_len) = self.stale_mouse_prefix_len else {
+            return true;
+        };
+        if is_incomplete_sgr_mouse(&self.buffer) && self.buffer.len() <= MAX_SGR_MOUSE_BYTES {
+            return false;
+        }
+        if sgr_mouse_report_len(&self.buffer).is_none() {
+            tracing::debug!(
+                bytes = ?&self.buffer[..prefix_len],
+                "dropping mouse report prefix without a valid tail"
+            );
+            self.buffer.drain(..prefix_len);
+        }
+        self.stale_mouse_prefix_len = None;
+        true
+    }
+}
+
+const SGR_MOUSE_START: &[u8] = b"\x1b[<";
+
+/// Longest SGR mouse report worth waiting for, with room for padded parameters.
+const MAX_SGR_MOUSE_BYTES: usize = 32;
+
+fn is_incomplete_sgr_mouse(buffer: &[u8]) -> bool {
+    buffer.strip_prefix(SGR_MOUSE_START).is_some_and(|body| {
+        body.iter()
+            .all(|byte| byte.is_ascii_digit() || *byte == b';')
+    })
+}
+
+fn sgr_mouse_report_len(buffer: &[u8]) -> Option<usize> {
+    let body = buffer.strip_prefix(SGR_MOUSE_START)?;
+    let final_idx = body
+        .iter()
+        .position(|byte| !byte.is_ascii_digit() && *byte != b';')?;
+    let len = SGR_MOUSE_START.len() + final_idx + 1;
+    parse_sgr_mouse(std::str::from_utf8(&buffer[..len]).ok()?).map(|_| len)
+}
+
+/// Interprets a buffer that is a prefix of longer sequences as the key it also encodes,
+/// for example `ESC` as Escape or `ESC [` as Alt+[.
+fn ambiguous_prefix_key(buffer: &[u8]) -> Option<TerminalKey> {
+    parse_terminal_key_sequence(std::str::from_utf8(buffer).ok()?)
+}
+
+/// Whether `data` is a key such as Escape or Alt+[ that would turn into something
+/// else if more bytes were appended.
+pub(crate) fn is_key_and_prefix(data: &[u8]) -> bool {
+    extract_one_event(data).is_none() && ambiguous_prefix_key(data).is_some()
 }
 
 /// Pastes are held in memory until they are complete.
@@ -369,7 +510,7 @@ pub fn spawn_input_reader() -> mpsc::Receiver<RawInputEvent> {
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
         let mut scratch = [0u8; 1024];
-        let mut framer = RawInputFramer::default();
+        let mut framer = RawInputFramer::for_host_input();
 
         loop {
             match reader.read(&mut scratch) {
@@ -440,7 +581,7 @@ fn flush_incomplete_buffer(buffer: &mut Vec<u8>, tx: &mpsc::Sender<RawInputEvent
 pub(crate) fn flush_incomplete_input_bytes(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
     let mut framer = RawInputByteFramer {
         buffer: std::mem::take(buffer),
-        ..Default::default()
+        ..RawInputByteFramer::default()
     };
     let mut chunks = framer.flush_timeout();
     *buffer = framer.buffer;
@@ -497,16 +638,19 @@ fn extract_one_event(buffer: &[u8]) -> Option<(RawInputEvent, usize)> {
 
     if buffer.starts_with(BRACKETED_PASTE_START) {
         let end = find_subsequence(buffer, BRACKETED_PASTE_END)?;
-        let content = std::str::from_utf8(&buffer[BRACKETED_PASTE_START.len()..end]).ok()?;
+        let content = String::from_utf8_lossy(&buffer[BRACKETED_PASTE_START.len()..end]);
         return Some((
-            RawInputEvent::Paste(content.to_string()),
+            RawInputEvent::Paste(content.into_owned()),
             end + BRACKETED_PASTE_END.len(),
         ));
     }
 
     if buffer[0] == ESC {
         let seq_len = complete_escape_sequence_len(buffer)?;
-        let seq = std::str::from_utf8(&buffer[..seq_len]).ok()?;
+        let Ok(seq) = std::str::from_utf8(&buffer[..seq_len]) else {
+            tracing::debug!(sequence = ?&buffer[..seq_len], "dropping escape sequence with invalid UTF-8");
+            return Some((RawInputEvent::Unsupported, seq_len));
+        };
 
         if let Some((kind, color)) = parse_default_color_response(seq) {
             return Some((RawInputEvent::HostDefaultColor { kind, color }, seq_len));
@@ -530,10 +674,22 @@ fn extract_one_event(buffer: &[u8]) -> Option<(RawInputEvent, usize)> {
         return Some((RawInputEvent::Unsupported, seq_len));
     }
 
-    let consumed = first_complete_utf8_char_len(buffer)?;
-    let text = std::str::from_utf8(&buffer[..consumed]).ok()?;
-    let key = parse_terminal_key_sequence(text)?;
-    Some((RawInputEvent::Key(key), consumed))
+    match leading_char(buffer) {
+        LeadingChar::Complete(len) => {
+            let key = std::str::from_utf8(&buffer[..len])
+                .ok()
+                .and_then(parse_terminal_key_sequence);
+            Some((
+                key.map_or(RawInputEvent::Unsupported, RawInputEvent::Key),
+                len,
+            ))
+        }
+        LeadingChar::Incomplete => None,
+        LeadingChar::Invalid(len) => {
+            tracing::debug!(bytes = ?&buffer[..len], "dropping invalid UTF-8 input");
+            Some((RawInputEvent::Unsupported, len))
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -554,12 +710,14 @@ enum ControlString {
 }
 
 fn starts_with_incomplete_default_color_response(buffer: &[u8]) -> bool {
-    matches!(
-        control_string(buffer),
-        Some(ControlString::Incomplete {
-            family: ControlStringFamily::Osc
-        })
-    ) && matches!(buffer.get(..5), Some(b"\x1b]10;" | b"\x1b]11;"))
+    let body = match buffer.get(..5) {
+        Some(b"\x1b]10;" | b"\x1b]11;") => &buffer[5..],
+        _ => return false,
+    };
+    // Anything else means the reply was abandoned and later keys are being swallowed.
+    body.iter().all(|byte| {
+        byte.is_ascii_hexdigit() || matches!(byte, b'r' | b'g' | b':' | b'/' | b'#' | &ESC)
+    })
 }
 
 fn control_string(buffer: &[u8]) -> Option<ControlString> {
@@ -575,15 +733,26 @@ fn control_string(buffer: &[u8]) -> Option<ControlString> {
     })
 }
 
-fn first_complete_utf8_char_len(buffer: &[u8]) -> Option<usize> {
-    let width = utf8_char_width(*buffer.first()?)?;
+enum LeadingChar {
+    Complete(usize),
+    Incomplete,
+    Invalid(usize),
+}
 
-    if buffer.len() < width {
-        return None;
+fn leading_char(buffer: &[u8]) -> LeadingChar {
+    let head = &buffer[..buffer.len().min(4)];
+    let (valid, error) = match std::str::from_utf8(head) {
+        Ok(text) => (text, None),
+        Err(err) => (
+            std::str::from_utf8(&head[..err.valid_up_to()]).unwrap_or_default(),
+            err.error_len(),
+        ),
+    };
+    match (valid.chars().next(), error) {
+        (Some(ch), _) => LeadingChar::Complete(ch.len_utf8()),
+        (None, Some(len)) => LeadingChar::Invalid(len),
+        (None, None) => LeadingChar::Incomplete,
     }
-
-    std::str::from_utf8(&buffer[..width]).ok()?;
-    Some(width)
 }
 
 fn starts_with_incomplete_utf8_char(buffer: &[u8]) -> bool {
@@ -593,37 +762,25 @@ fn starts_with_incomplete_utf8_char(buffer: &[u8]) -> bool {
     }
 }
 
-fn utf8_char_width(first: u8) -> Option<usize> {
-    if first < 0x80 {
-        Some(1)
-    } else if first & 0b1110_0000 == 0b1100_0000 {
-        Some(2)
-    } else if first & 0b1111_0000 == 0b1110_0000 {
-        Some(3)
-    } else if first & 0b1111_1000 == 0b1111_0000 {
-        Some(4)
-    } else {
-        None
-    }
-}
-
 fn complete_escape_sequence_len(buffer: &[u8]) -> Option<usize> {
     if buffer.len() == 1 {
         return None;
     }
 
     if buffer.starts_with(b"\x1b\x1b") {
-        return complete_escape_sequence_len(&buffer[1..]).map(|len| len + 1);
+        // Some terminals send Alt+arrow as a doubled escape. Otherwise the first one is
+        // an Escape key press that arrived together with the next sequence.
+        if buffer.get(2) == Some(&ESC) {
+            return Some(1);
+        }
+        let len = complete_escape_sequence_len(&buffer[1..])? + 1;
+        let is_key = std::str::from_utf8(&buffer[..len])
+            .is_ok_and(|seq| parse_terminal_key_sequence(seq).is_some());
+        return Some(if is_key { len } else { 1 });
     }
 
     if buffer.starts_with(b"\x1b[") {
-        if buffer.starts_with(b"\x1b[<") {
-            return find_csi_final(buffer, b"Mm");
-        }
-        return find_csi_final(
-            buffer,
-            b"@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
-        );
+        return csi_sequence_len(buffer);
     }
 
     if let Some(control) = control_string(buffer) {
@@ -634,15 +791,30 @@ fn complete_escape_sequence_len(buffer: &[u8]) -> Option<usize> {
     }
 
     if buffer.starts_with(b"\x1bO") {
-        return (buffer.len() >= 3).then_some(3);
+        return buffer.get(2).map(|byte| match byte {
+            0x20..=0x7e => 3,
+            _ => 2,
+        });
     }
 
-    let escaped_char_width = utf8_char_width(buffer[1])?;
-    if buffer.len() < 1 + escaped_char_width {
-        return None;
+    match leading_char(&buffer[1..]) {
+        LeadingChar::Complete(len) | LeadingChar::Invalid(len) => Some(1 + len),
+        LeadingChar::Incomplete => None,
     }
-    std::str::from_utf8(&buffer[1..1 + escaped_char_width]).ok()?;
-    Some(1 + escaped_char_width)
+}
+
+/// Length of the CSI sequence at the start of `buffer`. A byte that cannot be part of a
+/// CSI sequence ends it, so a truncated sequence never swallows the input after it.
+fn csi_sequence_len(buffer: &[u8]) -> Option<usize> {
+    let idx = buffer
+        .iter()
+        .skip(2)
+        .position(|byte| !matches!(byte, 0x20..=0x3f))?
+        + 2;
+    Some(match buffer[idx] {
+        0x40..=0x7e => idx + 1,
+        _ => idx,
+    })
 }
 
 fn osc_string_terminator(buffer: &[u8]) -> Option<usize> {
@@ -672,15 +844,6 @@ fn control_string_terminator_for_family(
         ControlStringFamily::Osc => osc_string_terminator(buffer),
         ControlStringFamily::StTerminated => st_string_terminator(buffer),
     }
-}
-
-fn find_csi_final(buffer: &[u8], finals: &[u8]) -> Option<usize> {
-    for (idx, byte) in buffer.iter().enumerate().skip(2) {
-        if finals.contains(byte) {
-            return Some(idx + 1);
-        }
-    }
-    None
 }
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -753,6 +916,9 @@ fn parse_mouse_cb(cb: u8) -> Option<(MouseEventKind, KeyModifiers)> {
 
     Some((kind, modifiers))
 }
+
+#[cfg(test)]
+mod property_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1769,5 +1935,166 @@ mod tests {
 
         assert_eq!(chunks.len(), 11);
         assert!(framer.flush_timeout().is_empty());
+    }
+
+    fn assert_mouse_moved(event: &RawInputEvent, column: u16, row: u16) {
+        assert!(
+            matches!(
+                event,
+                RawInputEvent::Mouse(MouseEvent { kind: MouseEventKind::Moved, column: c, row: r, .. })
+                    if (*c, *r) == (column, row)
+            ),
+            "expected mouse move to {column},{row}, got {event:?}"
+        );
+    }
+
+    #[test]
+    fn mouse_report_split_across_timeouts_is_reassembled() {
+        let report = b"\x1b[<35;58;30M";
+        for split in SGR_MOUSE_START.len()..report.len() {
+            let mut framer = RawInputFramer::for_host_input();
+            assert!(framer.push(&report[..split]).is_empty());
+            assert!(framer.flush_timeout().is_empty());
+            assert!(framer.flush_timeout().is_empty());
+
+            let events = framer.push(&[&report[split..], b"x"].concat());
+            assert_eq!(events.len(), 2, "split at {split}: {events:?}");
+            assert_mouse_moved(&events[0], 57, 29);
+        }
+    }
+
+    #[test]
+    fn mouse_report_split_after_released_escape_does_not_leak_text() {
+        for (prefix, tail) in [
+            (b"\x1b".as_slice(), b"[<35;58;30M".as_slice()),
+            (b"\x1b[", b"<35;58;30M"),
+        ] {
+            for tail_split in 1..tail.len() {
+                let mut framer = RawInputFramer::for_host_input();
+                assert!(framer.push(prefix).is_empty());
+                assert_eq!(framer.flush_timeout().len(), 1);
+
+                assert!(framer.push(&tail[..tail_split]).is_empty());
+                let events = framer.push(&tail[tail_split..]);
+                assert_eq!(events.len(), 1, "{prefix:?} {tail_split}: {events:?}");
+                assert_mouse_moved(&events[0], 57, 29);
+            }
+        }
+    }
+
+    #[test]
+    fn keys_after_released_escape_are_not_mistaken_for_a_mouse_report() {
+        for text in ["[", "<", "[<", "[x", "[<x", "x"] {
+            let mut framer = RawInputFramer::for_host_input();
+            framer.push(b"\x1b");
+            assert_eq!(framer.flush_timeout().len(), 1);
+
+            let mut events = framer.push(text.as_bytes());
+            events.extend(framer.flush_timeout());
+            assert_eq!(events.len(), text.len(), "{text:?}: {events:?}");
+        }
+    }
+
+    #[test]
+    fn abandoned_mouse_prefix_does_not_swallow_later_keys() {
+        for later in ["x", "5x", "\x1b[A"] {
+            let mut framer = RawInputFramer::for_host_input();
+            assert!(framer.push(b"\x1b[<3").is_empty());
+            assert!(framer.flush_timeout().is_empty());
+
+            let expected = parse_raw_input_bytes_sync(later.as_bytes());
+            let events = framer.push(later.as_bytes());
+            assert_eq!(format!("{events:?}"), format!("{expected:?}"));
+        }
+    }
+
+    #[test]
+    fn escape_before_a_complete_sequence_is_kept() {
+        for framer in [RawInputFramer::default, RawInputFramer::for_host_input] {
+            let mut framer = framer();
+            let events = framer.push(b"\x1b\x1b[<35;10;20M");
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert_mouse_moved(&events[1], 9, 19);
+            assert_raw_key(
+                events.into_iter().next().unwrap(),
+                KeyCode::Esc,
+                KeyModifiers::empty(),
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn host_input_splits_escape_from_a_following_arrow() {
+        let mut framer = RawInputByteFramer::for_host_input();
+        assert_eq!(
+            framer.push(b"\x1b\x1b[D"),
+            vec![b"\x1b".to_vec(), b"\x1b[D".to_vec()]
+        );
+    }
+
+    #[test]
+    fn long_escape_runs_do_not_recurse() {
+        let events = parse_raw_input_bytes_sync(&vec![ESC; 200_000]);
+        assert!(events.len() >= 199_999);
+    }
+
+    #[test]
+    fn truncated_sequence_does_not_swallow_the_next_one() {
+        for truncated in [b"\x1b[".as_slice(), b"\x1bO", b"\x1b[1;", b"\x1b[<35;"] {
+            let events = parse_raw_input_bytes_sync(&[truncated, b"\x1b[A"].concat());
+            assert_raw_key(
+                events.into_iter().last().unwrap(),
+                KeyCode::Up,
+                KeyModifiers::empty(),
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_does_not_drop_the_input_after_it() {
+        for invalid in [
+            b"\xc0".as_slice(),
+            b"\xe4\xb8",
+            b"\x1b\xff",
+            b"\x1b]0;\xff\x07",
+        ] {
+            let events = parse_raw_input_bytes_sync(&[invalid, b"x"].concat());
+            assert_raw_key(
+                events.into_iter().last().unwrap(),
+                KeyCode::Char('x'),
+                KeyModifiers::empty(),
+            );
+        }
+
+        let events = parse_raw_input_bytes_sync(b"\x1b[200~a\xffb\x1b[201~x");
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[0], RawInputEvent::Paste(text) if text == "a\u{fffd}b"));
+    }
+
+    #[test]
+    fn client_chunk_that_timed_out_is_a_finished_key() {
+        for (chunk, code) in [
+            (b"\x1b[".as_slice(), KeyCode::Char('[')),
+            (b"\x1bO", KeyCode::Char('O')),
+        ] {
+            let mut server = RawInputFramer::default();
+            let events = server.push_client_chunk(chunk);
+            assert_eq!(events.len(), 1);
+            assert_raw_key(events.into_iter().next().unwrap(), code, KeyModifiers::ALT);
+            assert_eq!(server.push_client_chunk(b"a").len(), 1);
+        }
+    }
+
+    #[test]
+    fn unfinished_host_color_reply_is_released_by_later_keys() {
+        let mut framer = RawInputByteFramer::for_host_input();
+        assert!(framer.push(b"\x1b]11;rgb:28").is_empty());
+        assert!(framer.flush_timeout().is_empty());
+        for key in [b"x", b"y"] {
+            framer.push(key);
+            framer.flush_timeout();
+        }
+        assert_eq!(framer.push(b"z"), vec![b"z".to_vec()]);
     }
 }

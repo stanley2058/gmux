@@ -14,7 +14,7 @@ use crate::accept::AcceptLoop;
 use crate::api::schema::{
     ErrorBody, ErrorResponse, Method, Request, ResponseResult, ServerCapabilities, SuccessResponse,
 };
-use crate::api::subscriptions::ActiveSubscription;
+use crate::api::subscriptions::ActiveSubscriptions;
 use crate::api::wait::wait_for_output;
 use crate::api::{request_changes_ui, socket_path, ApiRequestMessage, ApiRequestSender, EventHub};
 use crate::ipc::{remove_socket_file_if_owned, SocketFileIdentity};
@@ -353,23 +353,11 @@ fn stream_subscriptions(
     event_hub: &EventHub,
     running: &Arc<AtomicBool>,
 ) -> std::io::Result<()> {
-    let mut subscriptions = Vec::with_capacity(params.subscriptions.len());
-    for (index, subscription) in params.subscriptions.into_iter().enumerate() {
-        let active =
-            match ActiveSubscription::new(subscription, &request_id, index, api_tx, event_hub) {
-                Ok(active) => active,
-                Err(response) => {
-                    if let Err(err) = write_json_line(&mut stream, &response) {
-                        if is_connection_closed_error(&err) {
-                            return Ok(());
-                        }
-                        return Err(err);
-                    }
-                    return Ok(());
-                }
-            };
-        subscriptions.push(active);
-    }
+    let mut subscriptions =
+        match ActiveSubscriptions::new(params.subscriptions, &request_id, api_tx) {
+            Ok(subscriptions) => subscriptions,
+            Err(response) => return write_json_line_allow_disconnect(&mut stream, &response),
+        };
 
     if let Err(err) = write_json_line(
         &mut stream,
@@ -389,14 +377,12 @@ fn stream_subscriptions(
             return Ok(());
         }
 
-        for subscription in &mut subscriptions {
-            if let Some(event) = subscription.poll(api_tx, event_hub) {
-                if let Err(err) = write_json_line(&mut stream, &event) {
-                    if is_connection_closed_error(&err) {
-                        return Ok(());
-                    }
-                    return Err(err);
+        for message in subscriptions.poll(api_tx, event_hub) {
+            if let Err(err) = write_json_line(&mut stream, &message) {
+                if is_connection_closed_error(&err) {
+                    return Ok(());
                 }
+                return Err(err);
             }
         }
         std::thread::sleep(CONNECTION_POLL_INTERVAL);
@@ -551,12 +537,7 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::Mutex;
     use tokio::sync::mpsc;
-
-    fn env_lock() -> &'static Mutex<()> {
-        crate::test_support::env_lock()
-    }
 
     fn unique_test_path(name: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -575,7 +556,7 @@ mod tests {
 
     #[test]
     fn socket_path_prefers_explicit_env_override() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         let unique = format!("/tmp/gmux-test-{}.sock", std::process::id());
         std::env::remove_var(crate::session::SESSION_ENV_VAR);
         crate::session::clear_explicit_session_for_test();
@@ -586,7 +567,7 @@ mod tests {
 
     #[test]
     fn socket_path_defaults_to_config_dir_even_when_xdg_runtime_dir_is_set() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         let config_home = unique_test_path("socket-default-config-home");
         let runtime_dir = unique_test_path("socket-default-runtime");
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
@@ -606,7 +587,7 @@ mod tests {
 
     #[test]
     fn socket_path_uses_named_session_dir() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         let config_home = unique_test_path("socket-named-config-home");
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
         crate::session::clear_explicit_session_for_test();

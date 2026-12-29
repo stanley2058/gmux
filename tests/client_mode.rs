@@ -14,12 +14,12 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use serde::Deserialize;
+use support::protocol::FrameUpdate;
 use support::{
-    cleanup_test_base, client_handshake, drain_messages, encode_varint_u16, encode_varint_u32,
-    frame_message, read_server_message, register_runtime_dir, register_spawned_gmux_pid,
-    unregister_spawned_gmux_pid, wait_for_file, wait_for_message_variant, wait_for_socket,
-    wait_until, TEST_PROTOCOL_VERSION,
+    cleanup_test_base, client_handshake, decode_frame_payload, drain_messages, encode_varint_u16,
+    encode_varint_u32, frame_message, read_server_message, register_runtime_dir,
+    register_spawned_gmux_pid, unregister_spawned_gmux_pid, wait_for_file,
+    wait_for_message_variant, wait_for_socket, wait_until, TEST_PROTOCOL_VERSION,
 };
 
 fn unique_test_dir() -> PathBuf {
@@ -178,84 +178,6 @@ fn ping_socket(socket_path: &PathBuf) -> String {
     response.trim().to_string()
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct FrameRowWire {
-    y: u16,
-    cells: Vec<CellWire>,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct FrameWire {
-    seq: u64,
-    base_seq: Option<u64>,
-    width: u16,
-    height: u16,
-    rows: Vec<FrameRowWire>,
-    cursor: Option<CursorWire>,
-    hyperlinks: Vec<String>,
-    graphics: Vec<u8>,
-    images_shown: bool,
-    debug_timing: Option<FrameDebugTimingWire>,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct FrameDebugTimingWire {
-    server_input_queue_us: u64,
-    server_input_to_frame_us: u64,
-    server_pty_dirty_to_frame_us: Option<u64>,
-    server_render_us: Option<u64>,
-    server_frame_build_us: Option<u64>,
-    server_graphics_us: Option<u64>,
-    server_prepare_us: Option<u64>,
-    server_target_count: u16,
-    server_active_only: bool,
-    server_mirror_flush: bool,
-    server_pending_mirror: bool,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct CellWire {
-    symbol: String,
-    fg: u32,
-    bg: u32,
-    modifier: u16,
-    underline_color: u32,
-    underline_style: u8,
-    overline: bool,
-    skip: bool,
-    hyperlink: Option<u32>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CursorWire {
-    x: u16,
-    y: u16,
-    visible: bool,
-    shape: u8,
-}
-
-fn decode_frame_payload(payload: &[u8]) -> std::io::Result<FrameWire> {
-    bincode::serde::decode_from_slice(payload, bincode::config::standard())
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))
-        .and_then(|(frame, consumed): (FrameWire, usize)| {
-            if consumed != payload.len() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "frame payload had trailing bytes: consumed={}, len={}",
-                        consumed,
-                        payload.len()
-                    ),
-                ));
-            }
-            Ok(frame)
-        })
-}
-
 fn read_next_frame_payload(stream: &mut UnixStream, timeout: Duration) -> Result<Vec<u8>, String> {
     stream
         .set_read_timeout(Some(Duration::from_millis(200)))
@@ -271,14 +193,14 @@ fn read_next_frame_payload(stream: &mut UnixStream, timeout: Duration) -> Result
     Err("timed out waiting for Frame message".into())
 }
 
-fn frame_contains_text(frame: &FrameWire, needle: &str) -> bool {
+fn frame_contains_text(frame: &FrameUpdate, needle: &str) -> bool {
     if frame.rows.is_empty() {
         return false;
     }
 
     let mut text = String::new();
     for row in &frame.rows {
-        for cell in &row.cells {
+        for cell in row.cells.iter() {
             let _ = (
                 cell.fg,
                 cell.bg,

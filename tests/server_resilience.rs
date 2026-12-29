@@ -3,7 +3,7 @@
 mod support;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -151,6 +151,8 @@ fn sockets_keep_accepting_after_file_descriptors_run_out() {
 #[cfg(target_os = "linux")]
 #[test]
 fn server_raises_its_descriptor_limit_but_panes_keep_the_original() {
+    use std::io::Read;
+
     let server = TestServer::start("ulimit -Sn 256 && ulimit -Hn 4096");
 
     let mut limits = String::new();

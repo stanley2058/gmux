@@ -1,7 +1,7 @@
 use regex::Regex;
 
 use crate::api::schema::{
-    ErrorBody, ErrorResponse, Method, PaneOutputMatchedEvent, Request, Subscription,
+    ErrorBody, ErrorResponse, EventKind, Method, PaneOutputMatchedEvent, Request, Subscription,
     SubscriptionEventData, SubscriptionEventEnvelope, SubscriptionEventKind,
 };
 use crate::api::server::{dispatch_to_app_with_timeout, APP_RESPONSE_TIMEOUT};
@@ -45,57 +45,46 @@ pub(super) struct ActiveOutputMatchedSubscription {
     request_prefix: String,
 }
 
-pub(super) struct ActiveEventSubscription {
-    event_kind: crate::api::schema::EventKind,
+/// Everything one connection subscribed to.
+pub(super) struct ActiveSubscriptions {
+    event_kinds: Vec<EventKind>,
     last_sequence: u64,
+    output_matches: Vec<ActiveOutputMatchedSubscription>,
 }
 
-pub(super) enum ActiveSubscription {
-    Event(ActiveEventSubscription),
-    OutputMatched(ActiveOutputMatchedSubscription),
-}
-
-impl ActiveSubscription {
+impl ActiveSubscriptions {
     pub(super) fn new(
+        subscriptions: Vec<Subscription>,
+        request_id: &str,
+        api_tx: &ApiRequestSender,
+    ) -> Result<Self, ErrorResponse> {
+        let mut active = Self {
+            event_kinds: Vec::new(),
+            last_sequence: 0,
+            output_matches: Vec::new(),
+        };
+        for (index, subscription) in subscriptions.into_iter().enumerate() {
+            active.add(subscription, request_id, index, api_tx)?;
+        }
+        Ok(active)
+    }
+
+    fn add(
+        &mut self,
         subscription: Subscription,
         request_id: &str,
         index: usize,
         api_tx: &ApiRequestSender,
-        _event_hub: &EventHub,
-    ) -> Result<Self, ErrorResponse> {
+    ) -> Result<(), ErrorResponse> {
         match subscription {
-            Subscription::TabCreated {} => Ok(Self::Event(ActiveEventSubscription {
-                event_kind: crate::api::schema::EventKind::TabCreated,
-                last_sequence: 0,
-            })),
-            Subscription::TabClosed {} => Ok(Self::Event(ActiveEventSubscription {
-                event_kind: crate::api::schema::EventKind::TabClosed,
-                last_sequence: 0,
-            })),
-            Subscription::TabFocused {} => Ok(Self::Event(ActiveEventSubscription {
-                event_kind: crate::api::schema::EventKind::TabFocused,
-                last_sequence: 0,
-            })),
-            Subscription::TabRenamed {} => Ok(Self::Event(ActiveEventSubscription {
-                event_kind: crate::api::schema::EventKind::TabRenamed,
-                last_sequence: 0,
-            })),
-            Subscription::PaneCreated {} => Ok(Self::Event(ActiveEventSubscription {
-                event_kind: crate::api::schema::EventKind::PaneCreated,
-                last_sequence: 0,
-            })),
-            Subscription::PaneClosed {} => Ok(Self::Event(ActiveEventSubscription {
-                event_kind: crate::api::schema::EventKind::PaneClosed,
-                last_sequence: 0,
-            })),
-            Subscription::PaneFocused {} => Ok(Self::Event(ActiveEventSubscription {
-                event_kind: crate::api::schema::EventKind::PaneFocused,
-                last_sequence: 0,
-            })),
-            Subscription::PaneExited {} => Ok(Self::Event(ActiveEventSubscription {
-                event_kind: crate::api::schema::EventKind::PaneExited,
-                last_sequence: 0,
-            })),
+            Subscription::TabCreated {} => self.event_kinds.push(EventKind::TabCreated),
+            Subscription::TabClosed {} => self.event_kinds.push(EventKind::TabClosed),
+            Subscription::TabFocused {} => self.event_kinds.push(EventKind::TabFocused),
+            Subscription::TabRenamed {} => self.event_kinds.push(EventKind::TabRenamed),
+            Subscription::PaneCreated {} => self.event_kinds.push(EventKind::PaneCreated),
+            Subscription::PaneClosed {} => self.event_kinds.push(EventKind::PaneClosed),
+            Subscription::PaneFocused {} => self.event_kinds.push(EventKind::PaneFocused),
+            Subscription::PaneExited {} => self.event_kinds.push(EventKind::PaneExited),
             Subscription::PaneOutputMatched {
                 pane_id,
                 source,
@@ -129,7 +118,7 @@ impl ActiveSubscription {
                 );
                 probe?;
 
-                Ok(Self::OutputMatched(ActiveOutputMatchedSubscription {
+                self.output_matches.push(ActiveOutputMatchedSubscription {
                     pane_id,
                     source,
                     lines,
@@ -138,34 +127,34 @@ impl ActiveSubscription {
                     strip_ansi,
                     currently_matching: false,
                     request_prefix: format!("{request_id}:sub:{index}"),
-                }))
+                });
             }
         }
+        Ok(())
     }
 
+    /// Returns new messages, with events in the order they happened. All kinds share one
+    /// position in the log, because an event can arrive between two separate reads.
     pub(super) fn poll(
         &mut self,
         api_tx: &ApiRequestSender,
         event_hub: &EventHub,
-    ) -> Option<serde_json::Value> {
-        match self {
-            Self::Event(subscription) => subscription.poll(event_hub),
-            Self::OutputMatched(subscription) => {
-                serde_json::to_value(subscription.poll(api_tx)?).ok()
-            }
-        }
-    }
-}
-
-impl ActiveEventSubscription {
-    fn poll(&mut self, event_hub: &EventHub) -> Option<serde_json::Value> {
+    ) -> Vec<serde_json::Value> {
+        let mut messages = Vec::new();
         for (sequence, event) in event_hub.events_after(self.last_sequence) {
             self.last_sequence = sequence;
-            if event.event == self.event_kind {
-                return serde_json::to_value(event).ok();
+            if self.event_kinds.contains(&event.event) {
+                messages.extend(serde_json::to_value(event));
             }
         }
-        None
+        for subscription in &mut self.output_matches {
+            messages.extend(
+                subscription
+                    .poll(api_tx)
+                    .and_then(|event| serde_json::to_value(event).ok()),
+            );
+        }
+        messages
     }
 }
 
@@ -250,4 +239,53 @@ fn pane_read(
             message: "failed to decode pane read result".into(),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::schema::{EventData, EventEnvelope};
+
+    #[test]
+    fn events_of_different_kinds_arrive_in_the_order_they_happened() {
+        let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let event_hub = EventHub::default();
+        let mut subscriptions = ActiveSubscriptions::new(
+            vec![Subscription::TabFocused {}, Subscription::TabClosed {}],
+            "req",
+            &api_tx,
+        )
+        .unwrap();
+        for tab_id in ["1", "2"] {
+            event_hub.push(EventEnvelope {
+                event: EventKind::TabClosed,
+                data: EventData::TabClosed {
+                    tab_id: tab_id.into(),
+                },
+            });
+            event_hub.push(EventEnvelope {
+                event: EventKind::TabFocused,
+                data: EventData::TabFocused {
+                    tab_id: tab_id.into(),
+                },
+            });
+        }
+
+        let received: Vec<_> = subscriptions
+            .poll(&api_tx, &event_hub)
+            .into_iter()
+            .map(|message| format!("{} {}", message["event"], message["data"]["tab_id"]))
+            .collect();
+
+        assert_eq!(
+            received,
+            [
+                r#""tab_closed" "1""#,
+                r#""tab_focused" "1""#,
+                r#""tab_closed" "2""#,
+                r#""tab_focused" "2""#,
+            ]
+        );
+        assert!(subscriptions.poll(&api_tx, &event_hub).is_empty());
+    }
 }

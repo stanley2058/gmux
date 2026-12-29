@@ -166,9 +166,6 @@ const IDLE_WAKE_INTERVAL: Duration = Duration::from_secs(1);
 const FOCUSED_INPUT_LATENCY_WINDOW: Duration = Duration::from_millis(50);
 const LATENCY_BACKGROUND_RENDER_INTERVAL: Duration = Duration::from_millis(100);
 const LATENCY_OPPORTUNISTIC_PATCH_BUDGET: Duration = Duration::from_millis(2);
-/// What a client sends for the Escape key itself. Joined with what follows, it
-/// would turn into an Alt chord.
-const LONE_ESCAPE: &[u8] = b"\x1b";
 /// Keep continuous input bursts from monopolizing the loop and starving render.
 const PRIORITY_INPUT_DRAIN_LIMIT: usize = 64;
 const PRIORITY_INPUT_DRAIN_BYTES: usize = 16 * 1024;
@@ -1369,8 +1366,8 @@ impl HeadlessServer {
                             data: next_data,
                             ..
                         } if next_client_id == client_id
-                            && data != LONE_ESCAPE
-                            && next_data != LONE_ESCAPE =>
+                            && !crate::raw_input::is_key_and_prefix(&data)
+                            && !crate::raw_input::is_key_and_prefix(&next_data) =>
                         {
                             data.extend(next_data)
                         }
@@ -2016,12 +2013,7 @@ impl HeadlessServer {
                     return false;
                 }
                 let events = if let Some(client) = self.clients.get_mut(&client_id) {
-                    let mut events = client.raw_input.push(&data);
-                    // The thin client only forwards a bare ESC after its local input timeout.
-                    if data == LONE_ESCAPE {
-                        events.extend(client.raw_input.flush_timeout());
-                    }
-                    events
+                    client.raw_input.push_client_chunk(&data)
                 } else {
                     Vec::new()
                 };
@@ -3743,7 +3735,7 @@ mod tests {
     }
 
     fn default_session_env_guard() -> std::sync::MutexGuard<'static, ()> {
-        let guard = crate::test_support::env_lock().lock().unwrap();
+        let guard = crate::test_support::env_lock();
         std::env::remove_var(crate::session::SESSION_ENV_VAR);
         crate::session::clear_explicit_session_for_test();
         guard
@@ -5505,7 +5497,7 @@ new_tab = "prefix+t"
                 .unwrap_or(0)
         ));
         std::fs::write(&path, "onboarding = false\n").unwrap();
-        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
         let mut server = test_headless_server();
@@ -5572,7 +5564,7 @@ next_tab = ""
             "onboarding = false\n[keys]\nnew_tab = \"x\"\n[ui.toast]\ndelivery = \"off\"\n",
         )
         .unwrap();
-        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
         let mut server = test_headless_server();
@@ -5908,9 +5900,9 @@ next_tab = ""
     }
 
     #[test]
-    fn escape_key_is_not_joined_with_the_next_key() {
+    fn keys_that_begin_longer_sequences_are_not_joined() {
         let mut server = test_headless_server();
-        for data in [&b"a"[..], b"b", b"\x1b", b"c", b"d"] {
+        for data in [&b"a"[..], b"b", b"\x1b", b"c", b"d", b"\x1b[", b"A"] {
             server
                 .server_input_tx
                 .send(ServerEvent::ClientInput {
@@ -5932,7 +5924,7 @@ next_tab = ""
                 other => panic!("unexpected event {other:?}"),
             }
         }
-        assert_eq!(joined, [&b"ab"[..], b"\x1b", b"cd"]);
+        assert_eq!(joined, [&b"ab"[..], b"\x1b", b"cd", b"\x1b[", b"A"]);
     }
 
     #[test]

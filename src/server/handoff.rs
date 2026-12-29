@@ -464,7 +464,7 @@ fn send_fds(stream: &UnixStream, fds: &[RawFd]) -> io::Result<()> {
 
 #[cfg(unix)]
 fn send_fd_batch(stream: &UnixStream, fds: &[RawFd]) -> io::Result<()> {
-    let byte = [b'F'];
+    let byte = *b"F";
     let iov = [libc::iovec {
         iov_base: byte.as_ptr() as *mut libc::c_void,
         iov_len: byte.len(),
