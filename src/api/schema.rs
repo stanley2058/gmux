@@ -72,6 +72,16 @@ pub enum Method {
     PaneJoin(PaneJoinParams),
     #[serde(rename = "pane.break")]
     PaneBreak(PaneBreakParams),
+    #[serde(rename = "buffer.list")]
+    BufferList(EmptyParams),
+    #[serde(rename = "buffer.show")]
+    BufferShow(BufferTarget),
+    #[serde(rename = "buffer.set")]
+    BufferSet(BufferSetParams),
+    #[serde(rename = "buffer.delete")]
+    BufferDelete(BufferTarget),
+    #[serde(rename = "buffer.paste")]
+    BufferPaste(BufferPasteParams),
     #[serde(rename = "events.subscribe")]
     EventsSubscribe(EventsSubscribeParams),
     #[serde(rename = "events.wait")]
@@ -266,6 +276,33 @@ pub struct PaneBreakParams {
     pub label: Option<String>,
     #[serde(default)]
     pub focus: bool,
+}
+
+/// Without `name`, this is the newest buffer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct BufferTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BufferSetParams {
+    /// Replaces the buffer of this name. A new name is chosen when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct BufferPasteParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The focused pane when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -500,6 +537,17 @@ pub enum ResponseResult {
     PaneRead {
         read: PaneReadResult,
     },
+    BufferList {
+        /// Newest first.
+        buffers: Vec<BufferInfo>,
+    },
+    BufferInfo {
+        buffer: BufferInfo,
+    },
+    BufferText {
+        buffer: BufferInfo,
+        text: String,
+    },
     SubscriptionStarted {},
     WaitMatched {
         event: EventEnvelope,
@@ -515,6 +563,14 @@ pub enum ResponseResult {
         diagnostics: Vec<String>,
     },
     Ok {},
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BufferInfo {
+    pub name: String,
+    pub bytes: usize,
+    /// The start of the text on one line.
+    pub preview: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

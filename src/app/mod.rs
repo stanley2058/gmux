@@ -13,6 +13,7 @@ pub(crate) mod copy_search;
 mod creation;
 mod ids;
 mod input;
+mod paste_buffers;
 mod runtime;
 mod session;
 pub(crate) mod settings_catalog;
@@ -55,6 +56,7 @@ use tracing::info;
 use crate::config::Config;
 use crate::events::AppEvent;
 
+pub(crate) use self::paste_buffers::MAX_BUFFER_BYTES as MAX_PASTE_BUFFER_BYTES;
 pub use state::{AppState, Mode, ToastKind, ViewState};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -537,6 +539,8 @@ impl App {
             redraw_on_focus_gained: config.ui.redraw_on_focus_gained,
             copy_search_smart_case: config.ui.copy_search_smart_case,
             window_size: config.ui.window_size,
+            paste_buffers: Default::default(),
+            paste_buffer_picker: Default::default(),
             mouse_scroll_lines: config.ui.mouse_scroll_lines(),
             confirm_close: config.ui.confirm_close,
             prompt_new_tab_name: config.ui.prompt_new_tab_name,
@@ -1336,24 +1340,13 @@ impl App {
                 crate::raw_input::RawInputEvent::Paste(text) => {
                     if self.handle_copy_mode_paste(&text) {
                         result.visual_change = true;
-                    } else if self.state.mode == Mode::Terminal {
-                        if let Some(runtime) = self
-                            .state
-                            .focused_runtime_in_session(&self.terminal_runtimes)
-                        {
-                            let sent = runtime
-                                .try_send_bytes(bytes::Bytes::from(runtime.paste_payload(&text)));
-                            self.send_to_synchronized_panes(|runtime| {
-                                runtime.paste_payload(&text).into_bytes()
-                            });
-                            if sent.is_ok() {
-                                self.arm_input_render_bypass();
-                                if let Some(terminal_id) = self.focused_terminal_id_string() {
-                                    result.record_forwarded_terminal(terminal_id);
-                                } else {
-                                    result.forwarded_to_pty = true;
-                                }
-                            }
+                    } else if self.state.mode == Mode::Terminal
+                        && self.paste_into_focused_pane(&text)
+                    {
+                        if let Some(terminal_id) = self.focused_terminal_id_string() {
+                            result.record_forwarded_terminal(terminal_id);
+                        } else {
+                            result.forwarded_to_pty = true;
                         }
                     }
                 }
@@ -1462,6 +1455,9 @@ impl App {
             }
             Mode::Settings => {
                 self.handle_settings_key(key_event);
+            }
+            Mode::PasteBuffers => {
+                self.handle_paste_buffer_key(key_event);
             }
             Mode::Navigator => {
                 input::handle_navigator_key(&mut self.state, &self.terminal_runtimes, key_event);

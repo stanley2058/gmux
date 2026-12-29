@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -11,6 +12,7 @@ use crate::api::schema::{
 
 mod args;
 mod arrange;
+mod buffer;
 mod completions;
 mod pane;
 mod preflight;
@@ -104,6 +106,12 @@ fn run_command(args: &[String]) -> std::io::Result<CommandOutcome> {
         "send-keys" => send_keys_alias(&args[2..])?,
         "split-pane" => split_pane_alias(&args[2..])?,
         "kill-pane" => kill_pane_alias(&args[2..])?,
+        "buffer" => buffer::run_buffer_command(&args[2..])?,
+        "list-buffers" => buffer::list()?,
+        "show-buffer" => buffer::show(&args[2..])?,
+        "set-buffer" => buffer::set(&args[2..])?,
+        "delete-buffer" => buffer::delete(&args[2..])?,
+        "paste-buffer" => buffer::paste(&args[2..])?,
         "last-pane" => arrange::last_pane()?,
         "swap-pane" => arrange::swap_pane(&args[2..])?,
         "join-pane" => arrange::join_pane(&args[2..])?,
@@ -1198,6 +1206,18 @@ fn wait_output(args: &[String]) -> std::io::Result<i32> {
 
     println!("{}", serde_json::to_string(&response).unwrap());
     Ok(0)
+}
+
+/// Print text as it is. A closed pipe, as in `| head`, is not an error.
+fn print_text(text: &str) -> std::io::Result<i32> {
+    let mut stdout = std::io::stdout().lock();
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Err(err) if err.kind() != std::io::ErrorKind::BrokenPipe => Err(err),
+        _ => Ok(0),
+    }
 }
 
 pub(super) fn print_response(response: &serde_json::Value) -> std::io::Result<i32> {

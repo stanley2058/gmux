@@ -549,6 +549,8 @@ pub struct KeysConfig {
     pub swap_pane_next: BindingConfig,
     /// Focus the last focused pane across tabs. Unset by default.
     pub last_pane: BindingConfig,
+    /// Pick recently copied text to paste. Default: "prefix+=".
+    pub paste_buffers: BindingConfig,
     /// Move the focused pane to a new tab. Default: unset.
     pub break_pane: BindingConfig,
     /// Send keyboard input to every pane of the tab. Default: unset.
@@ -742,6 +744,7 @@ impl Default for KeysConfig {
             swap_pane_next: BindingConfig::one("prefix+}"),
             last_pane: BindingConfig::empty(),
             break_pane: BindingConfig::empty(),
+            paste_buffers: BindingConfig::one("prefix+="),
             synchronize_panes: BindingConfig::empty(),
             split_vertical: BindingConfig::Many(vec!["prefix+percent".into(), "prefix+v".into()]),
             split_horizontal: BindingConfig::Many(vec![

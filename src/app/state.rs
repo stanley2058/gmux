@@ -622,6 +622,7 @@ pub enum Mode {
     GlobalMenu,
     KeybindHelp,
     Navigator,
+    PasteBuffers,
     UpdateConfirm,
     UpdateMessage,
 }
@@ -981,6 +982,7 @@ impl ContextMenuState {
                 "Split horizontal",
                 "Zoom",
                 "Move to new tab",
+                "Paste buffer",
                 "Close pane",
             ],
             ContextMenuKind::Pane {
@@ -992,6 +994,7 @@ impl ContextMenuState {
                 "Split horizontal",
                 "Zoom",
                 "Move to new tab",
+                "Paste buffer",
                 "Close pane",
             ],
         }
@@ -1156,6 +1159,8 @@ pub struct AppState {
     pub redraw_on_focus_gained: bool,
     pub copy_search_smart_case: bool,
     pub window_size: crate::config::WindowSizeConfig,
+    pub(crate) paste_buffers: super::paste_buffers::PasteBuffers,
+    pub(crate) paste_buffer_picker: super::input::PasteBufferPicker,
     pub mouse_scroll_lines: usize,
     pub confirm_close: bool,
     pub prompt_new_tab_name: bool,
@@ -1506,6 +1511,8 @@ impl AppState {
             redraw_on_focus_gained: true,
             copy_search_smart_case: false,
             window_size: crate::config::WindowSizeConfig::Latest,
+            paste_buffers: Default::default(),
+            paste_buffer_picker: Default::default(),
             mouse_scroll_lines: crate::config::DEFAULT_MOUSE_SCROLL_LINES,
             confirm_close: true,
             prompt_new_tab_name: true,

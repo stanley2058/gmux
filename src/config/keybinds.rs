@@ -287,6 +287,7 @@ pub struct Keybinds {
     pub swap_pane_next: ActionKeybinds,
     pub last_pane: ActionKeybinds,
     pub break_pane: ActionKeybinds,
+    pub paste_buffers: ActionKeybinds,
     pub synchronize_panes: ActionKeybinds,
     pub split_vertical: ActionKeybinds,
     pub split_horizontal: ActionKeybinds,
@@ -461,6 +462,7 @@ impl Config {
             focus_pane_right: action!("keys.focus_pane_right", &self.keys.focus_pane_right),
             last_pane: action!("keys.last_pane", &self.keys.last_pane),
             break_pane: action!("keys.break_pane", &self.keys.break_pane),
+            paste_buffers: action!("keys.paste_buffers", &self.keys.paste_buffers),
             synchronize_panes: action!("keys.synchronize_panes", &self.keys.synchronize_panes),
             cycle_pane_next: action!("keys.cycle_pane_next", &self.keys.cycle_pane_next),
             cycle_pane_previous: action!(

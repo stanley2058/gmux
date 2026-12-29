@@ -1621,6 +1621,7 @@ impl HeadlessServer {
     fn handle_internal_event_with_forwarding(&mut self, ev: AppEvent) -> bool {
         match ev {
             AppEvent::ClipboardWrite { content } => {
+                self.app.state.paste_buffers.record_copy(&content);
                 // Clipboard writes are client-local side effects. Forward them only to
                 // the foreground client instead of broadcasting to every attached client.
                 let data = base64::engine::general_purpose::STANDARD.encode(content.as_slice());
@@ -9007,6 +9008,8 @@ next_tab = ""
                 .is_err(),
             "background client should not receive clipboard writes"
         );
+        let copied = server.app.state.paste_buffers.get(None).expect("buffer");
+        assert_eq!(copied.text, "test");
     }
 
     #[test]

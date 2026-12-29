@@ -186,7 +186,10 @@ impl App {
 
     /// Tab and pane of a public id, or the focused ones. Gives back the id if
     /// there is no such pane.
-    fn pane_or_focused(&mut self, public_id: Option<&str>) -> Result<(usize, PaneId), String> {
+    pub(super) fn pane_or_focused(
+        &mut self,
+        public_id: Option<&str>,
+    ) -> Result<(usize, PaneId), String> {
         if let Some(public_id) = public_id {
             return self
                 .canonicalize_pane_target(public_id)

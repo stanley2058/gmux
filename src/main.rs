@@ -158,6 +158,7 @@ const DEFAULT_CONFIG: &str = r##"# gmux configuration
 # last_pane = ""          # optional, unset by default; bind e.g. "prefix+tab" for global back-and-forth
 # break_pane = ""         # optional, bind e.g. "prefix+!" to move the pane to a new tab
 # synchronize_panes = ""  # optional; type into every pane of the tab at once
+# paste_buffers = "prefix+="  # pick recently copied text to paste
 # split_vertical = ["prefix+percent", "prefix+v"]
 # split_horizontal = ["prefix+double_quote", "prefix+minus"]
 # close_pane = "prefix+x"

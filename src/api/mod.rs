@@ -41,6 +41,8 @@ pub(crate) fn request_changes_ui(request: &Request) -> bool {
             | Method::PaneSwap(_)
             | Method::PaneJoin(_)
             | Method::PaneBreak(_)
+            | Method::BufferSet(_)
+            | Method::BufferDelete(_)
     )
 }
 

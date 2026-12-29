@@ -73,6 +73,11 @@ impl App {
             return true;
         }
 
+        if self.state.mode == Mode::PasteBuffers {
+            self.handle_paste_buffer_mouse(mouse);
+            return true;
+        }
+
         if self.state.mode == Mode::KeybindHelp {
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left)

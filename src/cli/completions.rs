@@ -1,5 +1,5 @@
 use crate::api::client::{ApiClient, ConnectionTarget};
-use crate::api::schema::{Method, PaneListParams, Request, TabListParams};
+use crate::api::schema::{EmptyParams, Method, PaneListParams, Request, TabListParams};
 
 use super::spec::{self, OptionSpec, PublicCommandSpec, ValueKind};
 
@@ -470,6 +470,7 @@ fn value_kind_candidates(kind: ValueKind, context: &CompletionContext) -> Vec<Co
         ]),
         ValueKind::RemoteKeybindings => remote_keybinding_candidates(),
         ValueKind::Terminal => terminal_candidates(context),
+        ValueKind::Buffer => buffer_candidates(context),
         ValueKind::Shell => command_spec_candidates(spec::SHELL_COMMANDS),
         ValueKind::Key => key_candidates(),
         ValueKind::Layout => crate::layout::PresetLayout::NAMES
@@ -592,6 +593,28 @@ fn terminal_candidates(context: &CompletionContext) -> Vec<CompletionCandidate> 
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn buffer_candidates(context: &CompletionContext) -> Vec<CompletionCandidate> {
+    let response = super::send_request_to_client(
+        context.api_client(),
+        &Request {
+            id: "cli:completion:buffer:list".into(),
+            method: Method::BufferList(EmptyParams::default()),
+        },
+    );
+    response
+        .ok()
+        .and_then(|response| response["result"]["buffers"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|buffer| {
+            Some(CompletionCandidate::new(
+                buffer["name"].as_str()?,
+                buffer["preview"].as_str().unwrap_or_default(),
+            ))
+        })
+        .collect()
 }
 
 fn pane_list_response(context: &CompletionContext) -> Option<serde_json::Value> {

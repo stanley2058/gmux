@@ -29,12 +29,14 @@ mod modal;
 mod mouse;
 mod navigate;
 mod overlays;
+mod paste_buffers;
 mod selection;
 mod settings;
 mod sidebar;
 mod terminal;
 
 use self::modal::{modal_action_from_key, ModalAction, ONBOARDING_WELCOME_ACTIONS};
+pub(crate) use self::paste_buffers::PasteBufferPicker;
 pub(crate) use self::{
     modal::{
         handle_confirm_close_key, handle_context_menu_key, handle_global_menu_key,
@@ -78,6 +80,7 @@ impl App {
                     Mode::Settings => self.handle_settings_key(key_event),
                     Mode::GlobalMenu => handle_global_menu_key(&mut self.state, key_event),
                     Mode::KeybindHelp => handle_keybind_help_key(&mut self.state, key_event),
+                    Mode::PasteBuffers => self.handle_paste_buffer_key(key_event),
                     Mode::Navigator => {
                         handle_navigator_key(&mut self.state, &self.terminal_runtimes, key_event)
                     }

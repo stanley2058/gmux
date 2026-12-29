@@ -2,6 +2,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 mod arrange;
+mod buffers;
 mod panes;
 mod responses;
 mod tabs;
@@ -22,10 +23,9 @@ enum RuntimeExitAction {
 impl App {
     pub(crate) fn handle_internal_event(&mut self, ev: AppEvent) {
         if let AppEvent::ClipboardWrite { content } = ev {
+            self.state.paste_buffers.record_copy(&content);
             #[cfg(not(test))]
             crate::selection::write_osc52_bytes(&content);
-            #[cfg(test)]
-            let _ = content;
             self.show_clipboard_feedback();
             return;
         }
@@ -326,6 +326,11 @@ impl App {
             Method::TabSynchronize(params) => {
                 return self.handle_tab_synchronize(request.id, params)
             }
+            Method::BufferList(_) => return self.handle_buffer_list(request.id),
+            Method::BufferShow(params) => return self.handle_buffer_show(request.id, params),
+            Method::BufferSet(params) => return self.handle_buffer_set(request.id, params),
+            Method::BufferDelete(params) => return self.handle_buffer_delete(request.id, params),
+            Method::BufferPaste(params) => return self.handle_buffer_paste(request.id, params),
             Method::PaneFocusLast(_) => return self.handle_pane_focus_last(request.id),
             Method::PaneZoom(params) => return self.handle_pane_zoom(request.id, params),
             Method::PaneSwap(params) => return self.handle_pane_swap(request.id, params),

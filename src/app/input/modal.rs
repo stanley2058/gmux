@@ -762,6 +762,10 @@ pub(super) fn apply_context_menu_action(
             state.break_focused_pane();
             state.mode = Mode::Terminal;
         }
+        (ContextMenuKind::Pane { pane_id, .. }, Some("Paste buffer")) => {
+            state.focus_session_pane(pane_id);
+            state.open_paste_buffer_picker();
+        }
         (ContextMenuKind::Pane { pane_id, .. }, Some("Close pane")) => {
             state.focus_session_pane(pane_id);
             if !state.close_pane() {

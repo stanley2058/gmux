@@ -9,6 +9,7 @@ pub(crate) enum ValueKind {
     PaneDirection,
     RemoteKeybindings,
     Terminal,
+    Buffer,
     Shell,
     Key,
     Layout,
@@ -23,6 +24,7 @@ impl ValueKind {
             Self::Pane => "<pane>",
             Self::Tab => "<tab>",
             Self::Terminal => "<terminal>",
+            Self::Buffer => "<buffer>",
             _ => "<value>",
         }
     }
@@ -118,6 +120,12 @@ pub(crate) const TOP_LEVEL_COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("move-tab", "Move a tab to another position"),
     CommandSpec::new("select-layout", "Arrange a tab's panes"),
     CommandSpec::new("synchronize-panes", "Type into all panes of a tab"),
+    CommandSpec::new("buffer", "Manage paste buffers"),
+    CommandSpec::new("list-buffers", "List paste buffers"),
+    CommandSpec::new("show-buffer", "Print a paste buffer"),
+    CommandSpec::new("set-buffer", "Store text in a paste buffer"),
+    CommandSpec::new("delete-buffer", "Delete a paste buffer"),
+    CommandSpec::new("paste-buffer", "Paste a buffer into a pane"),
     CommandSpec::new("completions", "Generate shell completions"),
     CommandSpec::new("completion", "Generate shell completions"),
 ];
@@ -183,6 +191,12 @@ pub(crate) const PUBLIC_COMMANDS: &[PublicCommandSpec] = &[
     PublicCommandSpec::new(&["pane", "swap"], "gmux pane swap [-s pane] [-t pane] [-U|-D]").options(SWAP_PANE_OPTIONS),
     PublicCommandSpec::new(&["pane", "join"], "gmux pane join -s pane [-t pane] [-h|-v] [-d]").options(JOIN_PANE_OPTIONS),
     PublicCommandSpec::new(&["pane", "break"], "gmux pane break [-s pane] [-n name] [-d]").options(BREAK_PANE_OPTIONS),
+    PublicCommandSpec::new(&["buffer"], "gmux buffer <subcommand>").notes(&["set takes the text from stdin when it is -"]),
+    PublicCommandSpec::new(&["buffer", "list"], "gmux buffer list"),
+    PublicCommandSpec::new(&["buffer", "show"], "gmux buffer show [-b buffer]").options(BUFFER_OPTIONS),
+    PublicCommandSpec::new(&["buffer", "set"], "gmux buffer set [-b buffer] <text>|-").options(BUFFER_OPTIONS).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["buffer", "delete"], "gmux buffer delete [-b buffer]").options(BUFFER_OPTIONS),
+    PublicCommandSpec::new(&["buffer", "paste"], "gmux buffer paste [-b buffer] [-t pane]").options(PASTE_BUFFER_OPTIONS),
     PublicCommandSpec::new(&["terminal"], "gmux terminal <subcommand>").notes(&["detach from direct attach with ctrl+b d; send literal ctrl+b with ctrl+b ctrl+b"]),
     PublicCommandSpec::new(&["terminal", "attach"], "gmux terminal attach <terminal_id> [--takeover]").options(TERMINAL_ATTACH_OPTIONS).args(&[ValueKind::Terminal]),
     PublicCommandSpec::new(&["wait"], "gmux wait <subcommand>"),
@@ -221,6 +235,11 @@ pub(crate) const PUBLIC_COMMANDS: &[PublicCommandSpec] = &[
     PublicCommandSpec::new(&["move-tab"], "gmux move-tab [-s tab] -t number").options(MOVE_TAB_OPTIONS),
     PublicCommandSpec::new(&["select-layout"], "gmux select-layout [-t tab] <even-horizontal|even-vertical|main-vertical|tiled>").options(TAB_TARGET_OPTIONS).args(&[ValueKind::Layout]),
     PublicCommandSpec::new(&["synchronize-panes"], "gmux synchronize-panes [-t tab] [on|off]").options(TAB_TARGET_OPTIONS).args(&[ValueKind::OnOff]),
+    PublicCommandSpec::new(&["list-buffers"], "gmux list-buffers"),
+    PublicCommandSpec::new(&["show-buffer"], "gmux show-buffer [-b buffer]").options(BUFFER_OPTIONS),
+    PublicCommandSpec::new(&["set-buffer"], "gmux set-buffer [-b buffer] <text>|-").options(BUFFER_OPTIONS).rest(ValueKind::Opaque),
+    PublicCommandSpec::new(&["delete-buffer"], "gmux delete-buffer [-b buffer]").options(BUFFER_OPTIONS),
+    PublicCommandSpec::new(&["paste-buffer"], "gmux paste-buffer [-b buffer] [-t pane]").options(PASTE_BUFFER_OPTIONS),
     PublicCommandSpec::new(&["completions"], "gmux completions <bash|zsh|fish>").args(&[ValueKind::Shell]),
     PublicCommandSpec::new(&["completion"], "gmux completion <bash|zsh|fish>").args(&[ValueKind::Shell]),
 ];
@@ -287,6 +306,15 @@ pub(crate) const TERMINAL_COMMANDS: &[CommandSpec] = &[
 pub(crate) const CONFIG_COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("reset-keys", "Remove custom keybindings"),
     CommandSpec::new("help", "Show config help"),
+];
+
+pub(crate) const BUFFER_COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("list", "List paste buffers"),
+    CommandSpec::new("show", "Print a paste buffer"),
+    CommandSpec::new("set", "Store text in a paste buffer"),
+    CommandSpec::new("delete", "Delete a paste buffer"),
+    CommandSpec::new("paste", "Paste a buffer into a pane"),
+    CommandSpec::new("help", "Show buffer help"),
 ];
 
 pub(crate) const STATUS_COMMANDS: &[CommandSpec] = &[
@@ -449,6 +477,19 @@ pub(crate) const SPLIT_PANE_OPTIONS: &[OptionSpec] = &[
     OptionSpec::flag(&["--no-focus"], "Leave focus unchanged"),
 ];
 
+const BUFFER_OPTION: OptionSpec = OptionSpec::value(
+    &["-b", "--buffer"],
+    "Buffer name; the newest if missing",
+    ValueKind::Buffer,
+);
+
+pub(crate) const BUFFER_OPTIONS: &[OptionSpec] = &[BUFFER_OPTION];
+
+pub(crate) const PASTE_BUFFER_OPTIONS: &[OptionSpec] = &[
+    BUFFER_OPTION,
+    OptionSpec::value(&["-t", "--target"], "Target pane", ValueKind::Pane),
+];
+
 pub(crate) const ZOOM_PANE_OPTIONS: &[OptionSpec] = &[
     OptionSpec::value(&["-t", "--target"], "Target pane", ValueKind::Pane),
     OptionSpec::flag(&["--on"], "Zoom even if already zoomed"),
@@ -581,6 +622,7 @@ pub(crate) fn subcommand_list(group: &PublicCommandSpec) -> &'static [CommandSpe
         ["status"] => STATUS_COMMANDS,
         ["tab"] => TAB_COMMANDS,
         ["pane"] => PANE_COMMANDS,
+        ["buffer"] => BUFFER_COMMANDS,
         ["wait"] => WAIT_COMMANDS,
         ["terminal"] => TERMINAL_COMMANDS,
         ["config"] => CONFIG_COMMANDS,

@@ -757,6 +757,53 @@ fn arrange_commands_work() {
 }
 
 #[test]
+fn paste_buffer_commands_work() {
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let socket_path = runtime_dir.join("gmux.sock");
+    let gmux = spawn_gmux(&config_home, &runtime_dir, &socket_path);
+    wait_for_socket(&socket_path, Duration::from_secs(5));
+    let stdout = |args: &[&str]| {
+        let output = run_cli(&socket_path, args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    assert_eq!(
+        run_cli(&socket_path, &["show-buffer"]).status.code(),
+        Some(1)
+    );
+    stdout(&["set-buffer", "-b", "cmd", "echo", "$((40+2))-pasted"]);
+    stdout(&["buffer", "set", "a\nb"]);
+    assert_eq!(stdout(&["show-buffer"]), "a\nb");
+    assert_eq!(
+        stdout(&["buffer", "show", "--buffer=cmd"]),
+        "echo $((40+2))-pasted"
+    );
+    stdout(&["delete-buffer"]);
+    let listed: serde_json::Value = serde_json::from_str(&stdout(&["list-buffers"])).unwrap();
+    let listed = listed["result"]["buffers"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["name"], "cmd");
+
+    create_tab_api(&socket_path, Some(&base), None, true);
+    stdout(&["paste-buffer", "-t", "p_1"]);
+    stdout(&["send-keys", "Enter"]);
+    stdout(&[
+        "wait",
+        "output",
+        "p_1",
+        "--match",
+        "42-pasted",
+        "--timeout",
+        "5000",
+    ]);
+
+    cleanup_spawned_gmux(gmux, base);
+}
+
+#[test]
 fn root_help_hides_explicit_client_command() {
     let output = Command::new(env!("CARGO_BIN_EXE_gmux"))
         .arg("--help")

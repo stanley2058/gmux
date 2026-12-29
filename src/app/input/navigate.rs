@@ -489,6 +489,7 @@ pub(crate) enum NavigateAction {
     SwapPaneNext,
     LastPane,
     BreakPane,
+    PasteBuffers,
     SynchronizePanes,
     Help,
     Settings,
@@ -601,6 +602,7 @@ fn action_for_key(
         (&kb.focus_pane_right, NavigateAction::FocusPaneRight),
         (&kb.last_pane, NavigateAction::LastPane),
         (&kb.break_pane, NavigateAction::BreakPane),
+        (&kb.paste_buffers, NavigateAction::PasteBuffers),
         (&kb.synchronize_panes, NavigateAction::SynchronizePanes),
         (&kb.cycle_pane_next, NavigateAction::CyclePaneNext),
         (&kb.cycle_pane_previous, NavigateAction::CyclePanePrevious),
@@ -768,6 +770,7 @@ pub(super) fn execute_navigate_action_in_context(
             state.last_pane();
             leave_navigate_mode(state);
         }
+        NavigateAction::PasteBuffers => state.open_paste_buffer_picker(),
         NavigateAction::BreakPane => {
             state.break_focused_pane();
             leave_navigate_mode(state);

@@ -1,5 +1,3 @@
-use std::io::Write;
-
 use crate::api::schema::{
     Method, PaneListParams, PanePopupParams, PaneReadParams, PaneRenameParams, PaneSendInputParams,
     PaneSendKeysParams, PaneSendTextParams, PaneSplitParams, PaneTarget, ReadFormat, ReadSource,
@@ -159,15 +157,11 @@ fn pane_read(args: &[String]) -> std::io::Result<i32> {
         return Ok(1);
     }
 
-    if let Some(text) = response["result"]["read"]["text"].as_str() {
-        // `gmux capture-pane | head` closes the pipe early.
-        if let Err(err) = std::io::stdout().lock().write_all(text.as_bytes()) {
-            if err.kind() != std::io::ErrorKind::BrokenPipe {
-                return Err(err);
-            }
-        }
-    }
-    Ok(0)
+    super::print_text(
+        response["result"]["read"]["text"]
+            .as_str()
+            .unwrap_or_default(),
+    )
 }
 
 fn pane_split(args: &[String]) -> std::io::Result<i32> {

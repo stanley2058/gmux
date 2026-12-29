@@ -379,6 +379,7 @@ fn every_overlay_renders_at_every_tiny_size() {
         Mode::GlobalMenu,
         Mode::KeybindHelp,
         Mode::Navigator,
+        Mode::PasteBuffers,
         Mode::UpdateConfirm,
         Mode::UpdateMessage,
     ];
