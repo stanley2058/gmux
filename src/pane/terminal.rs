@@ -14,6 +14,7 @@ use crate::layout::PaneId;
 use crate::protocol::{self, CellData};
 
 use super::{
+    compression::{CompressionSlice, IdleCompression},
     input::{
         ghostty_key_event_from_terminal_key, ghostty_mouse_encoder_for_terminal,
         ghostty_mouse_event_from_button_kind, ghostty_mouse_event_from_motion_kind,
@@ -124,11 +125,24 @@ pub(crate) struct GhosttyPaneCore {
 
 pub(crate) struct PaneTerminal {
     pub(crate) ghostty: GhosttyPaneTerminal,
+    compression: IdleCompression,
 }
 
 impl PaneTerminal {
     pub(crate) fn new(ghostty: GhosttyPaneTerminal) -> Self {
-        Self { ghostty }
+        Self {
+            ghostty,
+            compression: IdleCompression::default(),
+        }
+    }
+
+    /// Compress scrollback in the background whenever the pane is quiet.
+    pub fn start_idle_compression(self: &Arc<Self>) {
+        self.compression.start(self);
+    }
+
+    pub(super) fn compress_slice(&self, activity: &mut Option<u64>) -> CompressionSlice {
+        self.ghostty.compress_slice(activity)
     }
 
     pub fn process_pty_bytes(
@@ -138,6 +152,7 @@ impl PaneTerminal {
         bytes: &[u8],
         response_writer: &mpsc::Sender<Bytes>,
     ) -> ProcessBytesResult {
+        self.compression.touch();
         self.ghostty
             .process_pty_bytes(pane_id, shell_pid, bytes, response_writer)
     }
@@ -149,23 +164,28 @@ impl PaneTerminal {
         cell_width_px: u32,
         cell_height_px: u32,
     ) -> Vec<Bytes> {
+        self.compression.touch();
         self.ghostty
             .resize(rows, cols, cell_width_px, cell_height_px)
     }
 
     pub fn scroll_up(&self, lines: usize) {
+        self.compression.touch();
         self.ghostty.scroll_up(lines);
     }
 
     pub fn scroll_down(&self, lines: usize) {
+        self.compression.touch();
         self.ghostty.scroll_down(lines);
     }
 
     pub fn scroll_reset(&self) {
+        self.compression.touch();
         self.ghostty.scroll_reset();
     }
 
     pub fn set_scroll_offset_from_bottom(&self, lines: usize) {
+        self.compression.touch();
         self.ghostty.set_scroll_offset_from_bottom(lines);
     }
 
@@ -194,22 +214,27 @@ impl PaneTerminal {
     }
 
     pub fn recent_text(&self, lines: usize) -> String {
+        self.compression.touch();
         self.ghostty.recent_text(lines)
     }
 
     pub fn recent_ansi(&self, lines: usize) -> String {
+        self.compression.touch();
         self.ghostty.recent_ansi(lines)
     }
 
     pub fn recent_unwrapped_text(&self, lines: usize) -> String {
+        self.compression.touch();
         self.ghostty.recent_unwrapped_text(lines)
     }
 
     pub fn recent_unwrapped_ansi(&self, lines: usize) -> String {
+        self.compression.touch();
         self.ghostty.recent_unwrapped_ansi(lines)
     }
 
     pub fn extract_selection(&self, selection: &crate::selection::Selection) -> Option<String> {
+        self.compression.touch();
         self.ghostty.extract_selection(selection)
     }
 
@@ -715,6 +740,28 @@ impl GhosttyPaneTerminal {
             terminal_responses
         } else {
             Vec::new()
+        }
+    }
+
+    /// Do one bounded slice of compression unless the terminal is in use or
+    /// changed since the slice that recorded `activity`.
+    fn compress_slice(&self, activity: &mut Option<u64>) -> CompressionSlice {
+        let Ok(mut core) = self.core.try_lock() else {
+            return CompressionSlice::Busy;
+        };
+        let Ok(current) = core.terminal.compression_activity() else {
+            return CompressionSlice::Done;
+        };
+        if *activity != Some(current) {
+            *activity = Some(current);
+            return CompressionSlice::Busy;
+        }
+        let started = crate::render_prof::timer();
+        let progress = core.terminal.compress_step();
+        crate::render_prof::duration_since("pty.compress_slice", started);
+        match progress {
+            Ok(crate::ghostty::CompressionProgress::Pending) => CompressionSlice::Pending,
+            _ => CompressionSlice::Done,
         }
     }
 
@@ -4001,5 +4048,84 @@ mod tests {
         let mut rows = vec!["hello".to_string(), "".to_string(), "   ".to_string()];
         trim_trailing_blank_rows(&mut rows);
         assert_eq!(rows, vec!["hello".to_string()]);
+    }
+
+    async fn wait_for_idle_compression(
+        pane: &PaneTerminal,
+        reached: impl Fn(&crate::ghostty::MemoryUsage) -> bool,
+    ) -> crate::ghostty::MemoryUsage {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let usage = {
+                let core = pane.ghostty.core.lock().unwrap();
+                core.terminal.memory_usage().unwrap()
+            };
+            if reached(&usage) {
+                return usage;
+            }
+            assert!(Instant::now() < deadline, "not compressed: {usage:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn quiet_pane_compresses_scrollback_again_after_new_output() {
+        let (tx, _rx) = mpsc::channel(4);
+        let terminal = crate::ghostty::Terminal::new(80, 24, 4_000_000).unwrap();
+        let pane = Arc::new(PaneTerminal::new(
+            GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap(),
+        ));
+        pane.start_idle_compression();
+        let output = format!("{}\r\n", "text ".repeat(12)).repeat(4_000);
+
+        pane.process_pty_bytes(PaneId::from_raw(1), 0, output.as_bytes(), &tx);
+        let filled = {
+            let core = pane.ghostty.core.lock().unwrap();
+            core.terminal.memory_usage().unwrap()
+        };
+        assert_eq!(filled.compressed_pages, 0);
+        let first = wait_for_idle_compression(&pane, |usage| {
+            usage.compressed_pages > 0
+                && usage.resident_bytes + usage.compressed_bytes < filled.resident_bytes / 2
+        })
+        .await;
+
+        pane.process_pty_bytes(PaneId::from_raw(1), 0, output.as_bytes(), &tx);
+        wait_for_idle_compression(&pane, |usage| {
+            usage.compressed_pages > first.compressed_pages
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn idle_compression_does_not_keep_a_closed_pane_alive() {
+        let (tx, _rx) = mpsc::channel(4);
+        let terminal = crate::ghostty::Terminal::new(80, 24, 4_000_000).unwrap();
+        let pane = Arc::new(PaneTerminal::new(
+            GhosttyPaneTerminal::new(terminal, tx).unwrap(),
+        ));
+        pane.start_idle_compression();
+        let weak = Arc::downgrade(&pane);
+        drop(pane);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn compression_waits_while_the_terminal_is_in_use_or_changing() {
+        let (tx, _rx) = mpsc::channel(4);
+        let terminal = crate::ghostty::Terminal::new(80, 24, 4_000_000).unwrap();
+        let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
+        let output = "text\r\n".repeat(4_000);
+        let mut activity = None;
+
+        pane.process_pty_bytes(PaneId::from_raw(1), 0, output.as_bytes(), &tx);
+        assert_eq!(pane.compress_slice(&mut activity), CompressionSlice::Busy);
+        {
+            let _core = pane.core.lock().unwrap();
+            assert_eq!(pane.compress_slice(&mut activity), CompressionSlice::Busy);
+        }
+        assert_ne!(pane.compress_slice(&mut activity), CompressionSlice::Busy);
+        pane.process_pty_bytes(PaneId::from_raw(1), 0, output.as_bytes(), &tx);
+        assert_eq!(pane.compress_slice(&mut activity), CompressionSlice::Busy);
     }
 }

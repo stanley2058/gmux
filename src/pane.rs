@@ -24,6 +24,7 @@ use crate::pty::actor::{
     PtyReadResult,
 };
 
+mod compression;
 mod input;
 mod kitty_keyboard;
 mod osc;
@@ -1008,6 +1009,7 @@ impl PaneRuntime {
             pane_terminal.seed_handoff_alternate_screen_ansi(ansi);
         }
         let terminal = Arc::new(PaneTerminal::new(pane_terminal));
+        terminal.start_idle_compression();
         let child_pid = Arc::new(AtomicU32::new(child_pid));
         let foreground_process_name = ForegroundProcessNameCache::spawn(child_pid.clone());
         let kitty_keyboard_flags = Arc::new(AtomicU16::new(keyboard_protocol_flags));
@@ -1115,6 +1117,7 @@ impl PaneRuntime {
             pane_terminal.seed_history_ansi(ansi);
         }
         let terminal = Arc::new(PaneTerminal::new(pane_terminal));
+        terminal.start_idle_compression();
         let kitty_keyboard_flags = Arc::new(AtomicU16::new(0));
         let pty_debug_timings = Arc::new(Mutex::new(PtyDebugTimings::default()));
 
