@@ -30,11 +30,18 @@ Run `just check` before committing unless a narrower validation is explicitly ac
 
 Unit tests live next to the code (`#[cfg(test)] mod tests`). New `AppState` or `Workspace` behavior should be testable with `AppState::test_new()` and `Workspace::test_new()` without PTYs.
 
-The vendored `libghostty-vt` build requires Zig 0.15.2. If `vendor/zig-0.15.2/zig` is absent, run `just bootstrap-zig` before `just check`. The downloaded Zig tree is intentionally gitignored; `build.rs` uses it automatically when `ZIG` is unset.
+The vendored `libghostty-vt` build requires the exact Zig version in `vendor/zig-version`. If `vendor/zig-<version>/zig` is absent and `zig` on `PATH` is another version, run `just bootstrap-zig` before `just check`. The downloaded Zig tree is intentionally gitignored; `build.rs` uses it automatically when `ZIG` is unset. To change the version, update `vendor/zig-version` and the hashes in `vendor/zig-checksums.txt`; nothing else names it.
 
 ## Vendored libghostty-vt
 
-`vendor/libghostty-vt.vendor.json` records the upstream source commit currently vendored.
+`vendor/libghostty-vt` is an unpacked upstream release and `vendor/libghostty-vt-deps` holds the Zig packages it needs, so builds work offline. `vendor/libghostty-vt.vendor.json` records the release, its commit and the archive hashes. Do not edit either tree by hand.
+
+To update to a release, for example 1.1.0:
+
+1. Run `python3 scripts/vendor_libghostty_vt.py 1.1.0`. It downloads, verifies and unpacks both archives, then applies the local patches.
+2. Update `vendor/zig-version` if the release needs another Zig.
+3. Run `scripts/generate_ghostty_bindings.sh` and adapt `src/ghostty/`. Option values are `void*`, so the compiler cannot see a changed value type: read the header diff for every option gmux sets or reads.
+4. Run `just check`. `src/ghostty/abi_tests.rs` compares the bindings with the linked library's own type metadata.
 
 Local patches on top of the vendored source must be tracked in `vendor/libghostty-vt.patches.md` and stored as patch files under `vendor/patches/libghostty-vt/`. Each entry should say why the patch exists, the touched files, verification, and the exact removal condition.
 

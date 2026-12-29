@@ -10,7 +10,6 @@ const Page = pagepkg.Page;
 const RefCountedSet = @import("ref_counted_set.zig").RefCountedSet;
 const Wyhash = std.hash.Wyhash;
 const autoHash = std.hash.autoHash;
-const autoHashStrat = std.hash.autoHashStrat;
 
 /// The unique identifier for a hyperlink. This is at most the number of cells
 /// that can fit in a single terminal page, since each cell can only contain
@@ -20,7 +19,7 @@ pub const Id = size.HyperlinkCountInt;
 // The mapping of cell to hyperlink. We use an offset hash map to save space
 // since its very unlikely a cell is a hyperlink, so its a waste to store
 // the hyperlink ID in the cell itself.
-pub const Map = AutoOffsetHashMap(Offset(Cell), Id);
+pub const Map = AutoOffsetHashMap(Offset(Cell), Id, 80);
 
 /// A fully decoded hyperlink that may or may not have its
 /// memory within a page. The memory location of this is dependent
@@ -145,18 +144,15 @@ pub const PageEntry = struct {
         autoHash(&hasher, std.meta.activeTag(self.id));
         switch (self.id) {
             .implicit => |v| autoHash(&hasher, v),
-            .explicit => |slice| autoHashStrat(
-                &hasher,
-                slice.slice(base),
-                .Deep,
-            ),
+            .explicit => |slice| hashBytes(&hasher, slice.slice(base)),
         }
-        autoHashStrat(
-            &hasher,
-            self.uri.slice(base),
-            .Deep,
-        );
+        hashBytes(&hasher, self.uri.slice(base));
         return hasher.final();
+    }
+
+    fn hashBytes(hasher: *Wyhash, bytes: []const u8) void {
+        hasher.update(bytes);
+        autoHash(hasher, bytes.len);
     }
 
     pub fn eql(
@@ -194,12 +190,12 @@ pub const PageEntry = struct {
         const alloc = &page.string_alloc;
         switch (self.id) {
             .implicit => {},
-            .explicit => |v| alloc.free(
+            .explicit => |v| if (v.len > 0) alloc.free(
                 page.memory,
                 v.slice(page.memory),
             ),
         }
-        alloc.free(
+        if (self.uri.len > 0) alloc.free(
             page.memory,
             self.uri.slice(page.memory),
         );

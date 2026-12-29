@@ -1,7 +1,7 @@
 /target
 /vendor/libghostty-vt/zig-pkg/
 /vendor/.zig-downloads/
-/vendor/zig-0.15.2/
+/vendor/zig-[0-9]*/
 __pycache__/
 *.pyc
 *.swp

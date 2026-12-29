@@ -23,14 +23,14 @@ use super::{
     osc::{
         contains_scrollback_clear_sequence, current_transient_default_color_owner,
         maybe_filter_primary_screen_scrollback_clear, restore_host_terminal_theme_if_needed,
-        write_host_terminal_theme, DefaultColorEvent, DefaultColorEventTracker,
-        DefaultColorOscTracker, DefaultColorQuery, DefaultColorTrackedEvent, Osc52Forwarder,
+        write_host_terminal_theme, DefaultColorOscTracker,
     },
-    xtgettcap::{XtgettcapQueryTracker, XtgettcapResponse},
 };
 
 const DEFAULT_DETECTION_ROWS: usize = 24;
 const KITTY_GRAPHICS_REDRAW_SETTLE: Duration = Duration::from_millis(20);
+/// Enough for real source-file copies while bounding what a program can queue.
+const CLIPBOARD_WRITE_MAX_BYTES: usize = 192 * 1024;
 const MODE_MOUSE_X10: u16 = 9;
 const MODE_MOUSE_PRESS_RELEASE: u16 = 1000;
 const MODE_MOUSE_BUTTON_MOTION: u16 = 1002;
@@ -108,6 +108,7 @@ pub(crate) struct GhosttyPaneTerminal {
     pub core: Mutex<GhosttyPaneCore>,
     key_encoder: Mutex<crate::ghostty::KeyEncoder>,
     pending_pty_responses: Arc<Mutex<Vec<Bytes>>>,
+    pending_clipboard_writes: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 pub(crate) struct GhosttyPaneCore {
@@ -119,11 +120,6 @@ pub(crate) struct GhosttyPaneCore {
     pub host_terminal_theme: crate::terminal_theme::TerminalTheme,
     pub transient_default_color_owner_pgid: Option<u32>,
     pub default_color_tracker: DefaultColorOscTracker,
-    pub default_color_event_tracker: DefaultColorEventTracker,
-    pub child_default_foreground_changed: bool,
-    pub child_default_background_changed: bool,
-    pub osc52_forwarder: Osc52Forwarder,
-    pub xtgettcap_query_tracker: XtgettcapQueryTracker,
 }
 
 pub(crate) struct PaneTerminal {
@@ -342,6 +338,19 @@ impl GhosttyPaneTerminal {
                 }
             })
             .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let pending_clipboard_writes = Arc::new(Mutex::new(Vec::new()));
+        let callback_clipboard_writes = pending_clipboard_writes.clone();
+        terminal
+            .set_clipboard_write_callback(move |text| {
+                if text.len() > CLIPBOARD_WRITE_MAX_BYTES {
+                    return false;
+                }
+                callback_clipboard_writes
+                    .lock()
+                    .map(|mut writes| writes.push(text.to_vec()))
+                    .is_ok()
+            })
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
 
         let mut render_state =
             crate::ghostty::RenderState::new().map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -364,14 +373,10 @@ impl GhosttyPaneTerminal {
                 host_terminal_theme: crate::terminal_theme::TerminalTheme::default(),
                 transient_default_color_owner_pgid: None,
                 default_color_tracker: DefaultColorOscTracker::default(),
-                default_color_event_tracker: DefaultColorEventTracker::default(),
-                child_default_foreground_changed: false,
-                child_default_background_changed: false,
-                osc52_forwarder: Osc52Forwarder::default(),
-                xtgettcap_query_tracker: XtgettcapQueryTracker::default(),
             }),
             key_encoder: Mutex::new(key_encoder),
             pending_pty_responses,
+            pending_clipboard_writes,
         })
     }
 
@@ -379,8 +384,6 @@ impl GhosttyPaneTerminal {
         if let Ok(mut core) = self.core.lock() {
             core.host_terminal_theme = theme;
             core.transient_default_color_owner_pgid = None;
-            core.child_default_foreground_changed = false;
-            core.child_default_background_changed = false;
             write_host_terminal_theme(&mut core.terminal, theme);
         }
     }
@@ -450,9 +453,6 @@ impl GhosttyPaneTerminal {
             }
         }
 
-        core.osc52_forwarder.observe(bytes);
-        let clipboard_writes = core.osc52_forwarder.drain_pending();
-
         let alternate_screen = core
             .terminal
             .active_screen()
@@ -478,21 +478,10 @@ impl GhosttyPaneTerminal {
         }
 
         core.kitty_keyboard.observe(filtered_bytes.as_ref());
-        let mut terminal_responses = Vec::new();
-        core.default_color_event_tracker
-            .observe(filtered_bytes.as_ref());
-        core.xtgettcap_query_tracker
-            .observe(filtered_bytes.as_ref());
-        let default_color_events = core.default_color_event_tracker.drain_pending();
-        let xtgettcap_responses = core.xtgettcap_query_tracker.drain_pending();
         let write_started = crate::render_prof::timer();
-        self.write_pty_bytes_with_ordered_responses(
-            &mut core,
-            filtered_bytes.as_ref(),
-            default_color_events,
-            xtgettcap_responses,
-            &mut terminal_responses,
-        );
+        core.terminal.write(filtered_bytes.as_ref());
+        let terminal_responses = self.drain_pending_pty_responses();
+        let clipboard_writes = self.drain_pending_clipboard_writes();
         crate::render_prof::duration_since("pty.ghostty_write", write_started);
 
         let has_kitty_graphics_sequence = crate::kitty_graphics::is_enabled()
@@ -527,55 +516,17 @@ impl GhosttyPaneTerminal {
         }
     }
 
-    fn write_pty_bytes_with_ordered_responses(
-        &self,
-        core: &mut GhosttyPaneCore,
-        bytes: &[u8],
-        default_color_events: Vec<DefaultColorTrackedEvent>,
-        xtgettcap_responses: Vec<XtgettcapResponse>,
-        terminal_responses: &mut Vec<Bytes>,
-    ) {
-        let mut events = Vec::with_capacity(default_color_events.len() + xtgettcap_responses.len());
-        events.extend(
-            default_color_events
-                .into_iter()
-                .map(OrderedPtyResponseEvent::DefaultColor),
-        );
-        events.extend(
-            xtgettcap_responses
-                .into_iter()
-                .map(OrderedPtyResponseEvent::Xtgettcap),
-        );
-        events.sort_by_key(OrderedPtyResponseEvent::end_offset);
-
-        let mut written = 0;
-        for event in events {
-            let end_offset = event.end_offset().min(bytes.len());
-            if end_offset > written {
-                core.terminal.write(&bytes[written..end_offset]);
-                terminal_responses.extend(self.drain_pending_pty_responses());
-                written = end_offset;
-            }
-            match event {
-                OrderedPtyResponseEvent::DefaultColor(event) => {
-                    respond_to_default_color_event(core, terminal_responses, event.event);
-                }
-                OrderedPtyResponseEvent::Xtgettcap(response) => {
-                    terminal_responses.push(response.bytes);
-                }
-            }
-        }
-
-        if written < bytes.len() {
-            core.terminal.write(&bytes[written..]);
-            terminal_responses.extend(self.drain_pending_pty_responses());
-        }
-    }
-
     fn drain_pending_pty_responses(&self) -> Vec<Bytes> {
         self.pending_pty_responses
             .lock()
             .map(|mut responses| std::mem::take(&mut *responses))
+            .unwrap_or_default()
+    }
+
+    fn drain_pending_clipboard_writes(&self) -> Vec<Vec<u8>> {
+        self.pending_clipboard_writes
+            .lock()
+            .map(|mut writes| std::mem::take(&mut *writes))
             .unwrap_or_default()
     }
 
@@ -878,11 +829,7 @@ impl GhosttyPaneTerminal {
             mouse_protocol_mode,
             mouse_protocol_encoding,
             mouse_alternate_scroll,
-            modify_other_keys: core
-                .terminal
-                .keyboard_state_ansi()
-                .ok()
-                .is_some_and(|ansi| !ansi.is_empty()),
+            modify_other_keys: core.terminal.modify_other_keys().ok()?,
         })
     }
 
@@ -1894,95 +1841,6 @@ fn ghostty_cell_style(
     }
 }
 
-#[derive(Debug)]
-enum OrderedPtyResponseEvent {
-    DefaultColor(DefaultColorTrackedEvent),
-    Xtgettcap(XtgettcapResponse),
-}
-
-impl OrderedPtyResponseEvent {
-    fn end_offset(&self) -> usize {
-        match self {
-            Self::DefaultColor(event) => event.end_offset,
-            Self::Xtgettcap(response) => response.end_offset,
-        }
-    }
-}
-
-fn respond_to_default_color_event(
-    core: &mut GhosttyPaneCore,
-    terminal_responses: &mut Vec<Bytes>,
-    event: DefaultColorEvent,
-) {
-    match event {
-        DefaultColorEvent::Query(query) => {
-            if let Some(response) = default_color_query_response(query, core) {
-                terminal_responses.push(response);
-            }
-        }
-        DefaultColorEvent::PaletteQuery(index) => {
-            if let Some(response) = palette_color_query_response(index, core) {
-                terminal_responses.push(response);
-            }
-        }
-        DefaultColorEvent::Set(query) => mark_child_default_color_changed(core, query, true),
-        DefaultColorEvent::Reset(query) => mark_child_default_color_changed(core, query, false),
-    }
-}
-
-fn default_color_query_response(query: DefaultColorQuery, core: &GhosttyPaneCore) -> Option<Bytes> {
-    let color = match query {
-        DefaultColorQuery::Foreground if !core.child_default_foreground_changed => {
-            core.host_terminal_theme.foreground
-        }
-        DefaultColorQuery::Background if !core.child_default_background_changed => {
-            core.host_terminal_theme.background
-        }
-        _ => None,
-    }?;
-    Some(osc_rgb_response(
-        &query.osc_number().to_string(),
-        color.r,
-        color.g,
-        color.b,
-    ))
-}
-
-fn palette_color_query_response(index: u8, core: &mut GhosttyPaneCore) -> Option<Bytes> {
-    let GhosttyPaneCore {
-        terminal,
-        render_state,
-        ..
-    } = core;
-    render_state.update(terminal).ok()?;
-    let colors = render_state.colors().ok()?;
-    let color = colors.palette[usize::from(index)];
-    Some(osc_rgb_response(
-        &format!("4;{index}"),
-        color.r,
-        color.g,
-        color.b,
-    ))
-}
-
-fn osc_rgb_response(command: &str, r: u8, g: u8, b: u8) -> Bytes {
-    let r = u16::from(r) * 257;
-    let g = u16::from(g) * 257;
-    let b = u16::from(b) * 257;
-    Bytes::from(format!("\x1b]{command};rgb:{r:04x}/{g:04x}/{b:04x}\x1b\\"))
-}
-
-fn mark_child_default_color_changed(
-    core: &mut GhosttyPaneCore,
-    query: DefaultColorQuery,
-    changed: bool,
-) {
-    match query {
-        DefaultColorQuery::Foreground => core.child_default_foreground_changed = changed,
-        DefaultColorQuery::Background => core.child_default_background_changed = changed,
-    }
-}
-
 fn ghostty_default_fg(
     color: crate::ghostty::RgbColor,
     host_theme: crate::terminal_theme::TerminalTheme,
@@ -2135,11 +1993,15 @@ mod tests {
         render_state.colors().unwrap().palette[usize::from(index)]
     }
 
-    fn expected_osc_rgb_response(command: &str, color: crate::ghostty::RgbColor) -> Bytes {
-        let r = u16::from(color.r) * 257;
-        let g = u16::from(color.g) * 257;
-        let b = u16::from(color.b) * 257;
-        Bytes::from(format!("\x1b]{command};rgb:{r:04x}/{g:04x}/{b:04x}\x1b\\"))
+    fn expected_osc_rgb_response(
+        command: &str,
+        color: crate::ghostty::RgbColor,
+        terminator: &str,
+    ) -> Bytes {
+        let [r, g, b] = [color.r, color.g, color.b].map(|value| u16::from(value) * 257);
+        Bytes::from(format!(
+            "\x1b]{command};rgb:{r:04x}/{g:04x}/{b:04x}{terminator}"
+        ))
     }
 
     fn expected_xtgettcap_response(cap_hex: &str, value: Option<&[u8]>) -> Bytes {
@@ -2969,7 +2831,6 @@ mod tests {
     #[test]
     fn grapheme_cluster_mode_renders_flag_emoji_in_single_wide_cell() {
         let mut terminal = crate::ghostty::Terminal::new(40, 1, 0).unwrap();
-        terminal.enable_grapheme_cluster_mode().unwrap();
         terminal.write("🇧🇷".as_bytes());
 
         let cells = render_cells_to_symbols(&mut terminal);
@@ -2985,7 +2846,6 @@ mod tests {
     #[test]
     fn grapheme_cluster_mode_renders_zwj_family_in_single_wide_cell() {
         let mut terminal = crate::ghostty::Terminal::new(40, 1, 0).unwrap();
-        terminal.enable_grapheme_cluster_mode().unwrap();
         terminal.write("👨\u{200d}👩\u{200d}👧".as_bytes());
 
         let cells = render_cells_to_symbols(&mut terminal);
@@ -3451,10 +3311,6 @@ mod tests {
         assert!(result.terminal_responses.is_empty());
         assert!(rx.try_recv().is_err());
         let result = pane.process_pty_bytes(pane_id, 0, b"D73\x1b", &tx);
-        assert!(result.terminal_responses.is_empty());
-        assert!(rx.try_recv().is_err());
-        let result = pane.process_pty_bytes(pane_id, 0, b"\\", &tx);
-
         assert_eq!(
             result.terminal_responses,
             vec![expected_xtgettcap_response(
@@ -3462,6 +3318,10 @@ mod tests {
                 Some(b"\\E]52;%p1%s;%p2%s\\007")
             )]
         );
+        assert!(rx.try_recv().is_err());
+        let result = pane.process_pty_bytes(pane_id, 0, b"\\", &tx);
+
+        assert!(result.terminal_responses.is_empty());
         assert!(rx.try_recv().is_err());
     }
 
@@ -3522,7 +3382,7 @@ mod tests {
             result.terminal_responses,
             vec![
                 expected_xtgettcap_response("5463", None),
-                Bytes::from_static(b"\x1b]11;rgb:0000/2b2b/3636\x1b\\"),
+                Bytes::from_static(b"\x1b]11;rgb:0000/2b2b/3636\x07"),
             ]
         );
         assert!(rx.try_recv().is_err());
@@ -3719,7 +3579,7 @@ mod tests {
         assert_eq!(result.terminal_responses.len(), 2);
         assert_eq!(
             result.terminal_responses[0],
-            Bytes::from_static(b"\x1b]11;rgb:0000/2b2b/3636\x1b\\")
+            Bytes::from_static(b"\x1b]11;rgb:0000/2b2b/3636\x07")
         );
         assert!(String::from_utf8_lossy(&result.terminal_responses[1]).contains('c'));
         assert!(rx.try_recv().is_err());
@@ -3737,7 +3597,7 @@ mod tests {
 
         assert_eq!(
             result.terminal_responses,
-            vec![expected_osc_rgb_response("4;0", color)]
+            vec![expected_osc_rgb_response("4;0", color, "\x07")]
         );
         assert!(rx.try_recv().is_err());
     }
@@ -3754,14 +3614,14 @@ mod tests {
         assert!(result.terminal_responses.is_empty());
         assert!(rx.try_recv().is_err());
         let result = pane.process_pty_bytes(pane_id, 0, b"5;?\x1b", &tx);
-        assert!(result.terminal_responses.is_empty());
+        assert_eq!(
+            result.terminal_responses,
+            vec![expected_osc_rgb_response("4;255", color, "\x1b\\")]
+        );
         assert!(rx.try_recv().is_err());
         let result = pane.process_pty_bytes(pane_id, 0, b"\\", &tx);
 
-        assert_eq!(
-            result.terminal_responses,
-            vec![expected_osc_rgb_response("4;255", color)]
-        );
+        assert!(result.terminal_responses.is_empty());
         assert!(rx.try_recv().is_err());
     }
 
@@ -3775,12 +3635,67 @@ mod tests {
         let result = pane.process_pty_bytes(
             pane_id,
             0,
-            b"\x1b]4;;?\x07\x1b]4;-1;?\x07\x1b]4;256;?\x07\x1b]4;0;?;1;?\x07\x1b]4;0;rgb:1111/2222/3333\x07",
+            b"\x1b]4;;?\x07\x1b]4;-1;?\x07\x1b]4;256;?\x07\x1b]4;0;rgb:1111/2222/3333\x07",
             &tx,
         );
 
         assert!(result.terminal_responses.is_empty());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn process_pty_bytes_answers_every_color_in_one_palette_query() {
+        let (tx, _rx) = mpsc::channel(4);
+        let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
+        let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
+        let expected = [0, 1]
+            .map(|index| {
+                let color = current_palette_color(&pane, index);
+                expected_osc_rgb_response(&format!("4;{index}"), color, "\x07")
+            })
+            .concat();
+
+        let result = pane.process_pty_bytes(PaneId::from_raw(1), 0, b"\x1b]4;0;?;1;?\x07", &tx);
+
+        assert_eq!(result.terminal_responses.concat(), expected);
+    }
+
+    #[test]
+    fn process_pty_bytes_forwards_clipboard_writes_up_to_the_limit() {
+        use base64::Engine;
+
+        let (tx, _rx) = mpsc::channel(4);
+        let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
+        let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
+        let largest = vec![b'a'; CLIPBOARD_WRITE_MAX_BYTES];
+        let too_large = vec![b'b'; CLIPBOARD_WRITE_MAX_BYTES + 1];
+        let input = [&too_large, &largest]
+            .map(|text| {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+                format!("\x1b]52;c;{encoded}\x07")
+            })
+            .concat();
+
+        let result = pane.process_pty_bytes(PaneId::from_raw(1), 0, input.as_bytes(), &tx);
+
+        assert_eq!(result.clipboard_writes, vec![largest]);
+        let result = pane.process_pty_bytes(PaneId::from_raw(1), 0, b"next", &tx);
+        assert!(result.clipboard_writes.is_empty());
+    }
+
+    #[test]
+    fn input_state_reports_modify_other_keys_only_when_enabled() {
+        let (tx, _rx) = mpsc::channel(4);
+        let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
+        let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
+        let modify_other_keys_after = |bytes: &[u8]| {
+            pane.process_pty_bytes(PaneId::from_raw(1), 0, bytes, &tx);
+            pane.input_state().unwrap().modify_other_keys
+        };
+
+        assert!(!modify_other_keys_after(b"text on screen"));
+        assert!(modify_other_keys_after(b"\x1b[>4;2m"));
+        assert!(!modify_other_keys_after(b"\x1b[>4;0m"));
     }
 
     #[test]
@@ -3804,11 +3719,11 @@ mod tests {
         assert_eq!(result.terminal_responses.len(), 3);
         assert_eq!(
             result.terminal_responses[0],
-            expected_osc_rgb_response("4;0", color)
+            expected_osc_rgb_response("4;0", color, "\x07")
         );
         assert_eq!(
             result.terminal_responses[1],
-            Bytes::from_static(b"\x1b]11;rgb:0000/2b2b/3636\x1b\\")
+            Bytes::from_static(b"\x1b]11;rgb:0000/2b2b/3636\x07")
         );
         assert!(String::from_utf8_lossy(&result.terminal_responses[2]).contains('c'));
         assert!(rx.try_recv().is_err());
@@ -3833,7 +3748,7 @@ mod tests {
 
         assert_eq!(
             result.terminal_responses,
-            vec![Bytes::from_static(b"\x1b]11;rgb:0000/2b2b/3636\x1b\\")]
+            vec![Bytes::from_static(b"\x1b]11;rgb:0000/2b2b/3636\x07")]
         );
         assert!(rx.try_recv().is_err());
     }
@@ -3862,8 +3777,8 @@ mod tests {
         assert_eq!(
             result.terminal_responses,
             vec![
-                Bytes::from_static(b"\x1b]10;rgb:6565/7b7b/8383\x1b\\"),
-                Bytes::from_static(b"\x1b]11;rgb:fdfd/f6f6/e3e3\x1b\\"),
+                Bytes::from_static(b"\x1b]10;rgb:6565/7b7b/8383\x07"),
+                Bytes::from_static(b"\x1b]11;rgb:fdfd/f6f6/e3e3\x07"),
             ]
         );
         assert!(rx.try_recv().is_err());
@@ -3888,14 +3803,14 @@ mod tests {
         assert!(result.terminal_responses.is_empty());
         assert!(rx.try_recv().is_err());
         let result = pane.process_pty_bytes(pane_id, 0, b";?\x1b", &tx);
-        assert!(result.terminal_responses.is_empty());
-        assert!(rx.try_recv().is_err());
-        let result = pane.process_pty_bytes(pane_id, 0, b"\\", &tx);
-
         assert_eq!(
             result.terminal_responses,
             vec![Bytes::from_static(b"\x1b]11;rgb:fdfd/f6f6/e3e3\x1b\\")]
         );
+        assert!(rx.try_recv().is_err());
+        let result = pane.process_pty_bytes(pane_id, 0, b"\\", &tx);
+
+        assert!(result.terminal_responses.is_empty());
         assert!(rx.try_recv().is_err());
     }
 
@@ -3916,13 +3831,16 @@ mod tests {
 
         let result =
             pane.process_pty_bytes(pane_id, 0, b"\x1b]11;rgb:11/22/33\x07\x1b]11;?\x07", &tx);
-        assert!(result.terminal_responses.is_empty());
+        assert_eq!(
+            result.terminal_responses,
+            vec![Bytes::from_static(b"\x1b]11;rgb:1111/2222/3333\x07")]
+        );
         assert!(rx.try_recv().is_err());
 
         let result = pane.process_pty_bytes(pane_id, 0, b"\x1b]111\x07\x1b]11;?\x07", &tx);
         assert_eq!(
             result.terminal_responses,
-            vec![Bytes::from_static(b"\x1b]11;rgb:fdfd/f6f6/e3e3\x1b\\")]
+            vec![Bytes::from_static(b"\x1b]11;rgb:fdfd/f6f6/e3e3\x07")]
         );
         assert!(rx.try_recv().is_err());
     }

@@ -27,6 +27,7 @@ pub const Target = action.Target;
 pub const ContentScale = structs.ContentScale;
 pub const Clipboard = structs.Clipboard;
 pub const ClipboardContent = structs.ClipboardContent;
+pub const ClipboardReadResult = structs.ClipboardReadResult;
 pub const ClipboardRequest = structs.ClipboardRequest;
 pub const ClipboardRequestType = structs.ClipboardRequestType;
 pub const ColorScheme = structs.ColorScheme;
@@ -54,6 +55,7 @@ pub const Surface = runtime.Surface;
 test {
     _ = Runtime;
     _ = runtime;
+    _ = embedded;
     _ = action;
     _ = structs;
 }
