@@ -21,7 +21,24 @@ pub(crate) struct PrimaryScreenLayout {
     /// replay, and without them the screen would start too far up.
     pub total_rows: usize,
     /// Puts the cursor back after the rows are in place.
+    #[serde(alias = "cursor", deserialize_with = "cursor_ansi_or_position")]
     pub cursor_ansi: String,
+}
+
+/// Development builds before 0.1.6 sent the zero-based column and row.
+fn cursor_ansi_or_position<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Cursor {
+        Ansi(String),
+        Position(u32, u32),
+    }
+    Ok(match Cursor::deserialize(deserializer)? {
+        Cursor::Ansi(ansi) => ansi,
+        Cursor::Position(column, row) => format!("\x1b[{};{}H", row + 1, column + 1),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,6 +258,18 @@ mod tests {
     fn writer(panes: usize, max_bytes: usize) -> ScreensWriter {
         let file = crate::platform::anonymous_file("gmux-test").unwrap();
         ScreensWriter::with_limit(file, panes, max_bytes)
+    }
+
+    #[test]
+    fn a_cursor_position_from_a_development_build_is_understood() {
+        for (cursor, ansi) in [
+            (r#""cursor":[3,4]"#, "\u{1b}[5;4H"),
+            (r#""cursor_ansi":"x""#, "x"),
+        ] {
+            let layout: PrimaryScreenLayout =
+                serde_json::from_str(&format!(r#"{{"total_rows":40,{cursor}}}"#)).unwrap();
+            assert_eq!(layout.cursor_ansi, ansi);
+        }
     }
 
     #[test]
