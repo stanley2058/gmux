@@ -430,6 +430,7 @@ pub(crate) const CONFIG_FIELD_SPECS: &[ConfigFieldSpec] = &[
     text_field!("ui"."mouse_scroll_lines", Mouse, "mouse scroll lines", "live"),
     bool_field!("remote"."manage_ssh_config", Remote, "manage ssh config", "remote only", "remote ssh config setting"),
     text_field!("advanced"."scrollback_limit_bytes", Advanced, "scrollback limit bytes", "new panes"),
+    bool_field!("advanced"."systemd_scopes", Advanced, "separate systemd scopes (Linux)", "next server start", "systemd scopes setting"),
     hidden_field!("advanced"."scrollback_lines", "legacy alias for advanced.scrollback_limit_bytes"),
     bool_field!("experimental"."allow_nested", Experiments, "allow nested gmux", "next launch", "nested gmux setting"),
     bool_field!("experimental"."kitty_graphics", Experiments, "kitty graphics", "live", "kitty graphics setting"),
@@ -613,6 +614,10 @@ pub struct AdvancedConfig {
     /// Maximum scrollback buffer size in bytes retained per pane terminal. Default: 10000000.
     #[serde(alias = "scrollback_lines")]
     pub scrollback_limit_bytes: usize,
+    /// Run the server and each pane in their own systemd user scope, so that
+    /// one of them running out of memory does not end the others. Linux only,
+    /// ignored without a systemd user manager. Default: true.
+    pub systemd_scopes: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -783,6 +788,7 @@ impl Default for AdvancedConfig {
     fn default() -> Self {
         Self {
             scrollback_limit_bytes: DEFAULT_SCROLLBACK_LIMIT_BYTES,
+            systemd_scopes: true,
         }
     }
 }

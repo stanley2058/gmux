@@ -3615,6 +3615,9 @@ pub fn run_server() -> io::Result<()> {
         .map_err(io::Error::other)?;
 
     let result = rt.block_on(async {
+        // Before the panes are restored, so that they are included.
+        start_scope_isolation(&loaded_config.config);
+
         // Create the App (with AppState, event channels, etc.).
         let mut app = app::App::new(
             &loaded_config.config,
@@ -3660,6 +3663,12 @@ pub fn run_server() -> io::Result<()> {
     crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     crate::logging::shutdown("server");
     result
+}
+
+fn start_scope_isolation(config: &config::Config) {
+    if config.advanced.systemd_scopes {
+        crate::platform::start_scope_isolation(&api::socket_path().to_string_lossy());
+    }
 }
 
 #[cfg(unix)]
@@ -3715,6 +3724,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         )?;
         crate::server::handoff::report_ready(&mut received.stream)?;
         crate::server::handoff::wait_committed(&mut received.stream)?;
+        start_scope_isolation(&loaded_config.config);
         server.app.assume_handoff_ownership();
         server.app.unpause_handoff_readers();
         server.handoff_restored = true;

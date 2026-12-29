@@ -33,6 +33,12 @@ struct Server {
 
 impl Server {
     fn start(config: &str) -> Self {
+        let base = Self::prepare(config);
+        let child = Self::spawn(&base);
+        Self { base, child }
+    }
+
+    fn prepare(config: &str) -> PathBuf {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let base = PathBuf::from(format!(
             "/tmp/glc-{}-{}",
@@ -47,8 +53,7 @@ impl Server {
         )
         .unwrap();
         register_runtime_dir(&base.join("runtime"));
-        let child = Self::spawn(&base);
-        Self { base, child }
+        base
     }
 
     fn command(base: &Path, args: &[&str]) -> Command {
@@ -203,7 +208,7 @@ struct Client {
 }
 
 impl Client {
-    fn attach(server: &Server) -> Self {
+    fn attach(base: &Path) -> Self {
         let pty = native_pty_system()
             .openpty(PtySize {
                 rows: 30,
@@ -212,7 +217,7 @@ impl Client {
                 pixel_height: 0,
             })
             .unwrap();
-        let template = Server::command(&server.base, &[]);
+        let template = Server::command(base, &[]);
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_gmux"));
         for (name, value) in template.get_envs() {
             match value {
@@ -404,7 +409,7 @@ fn client_restores_its_terminal_after_termination_signals() {
     for signal in [libc::SIGTERM, libc::SIGHUP] {
         let mut server = Server::start("");
         server.create_panes(1);
-        let mut client = Client::attach(&server);
+        let mut client = Client::attach(&server.base);
         client.read_until(ENTER_ALTERNATE_SCREEN);
 
         kill(client.pid(), signal);
@@ -419,7 +424,7 @@ fn client_restores_its_terminal_after_termination_signals() {
 fn client_detaches_when_its_terminal_disappears_and_panes_keep_their_size() {
     let server = Server::start("");
     let panes = server.create_panes(1);
-    let mut client = Client::attach(&server);
+    let mut client = Client::attach(&server.base);
     client.read_until(ENTER_ALTERNATE_SCREEN);
     let columns = || server.run_and_read_pid(&panes[0], "stty size | cut -d' ' -f2 > PIDFILE");
     assert!(wait_until(TIMEOUT, POLL, || columns() > 80));
@@ -440,7 +445,7 @@ fn client_detaches_when_its_terminal_disappears_and_panes_keep_their_size() {
 fn client_exits_on_a_signal_while_its_terminal_reads_nothing() {
     let server = Server::start("");
     let panes = server.create_panes(1);
-    let mut client = Client::attach(&server);
+    let mut client = Client::attach(&server.base);
     client.read_until(ENTER_ALTERNATE_SCREEN);
     server.request(
         "pane.send_input",
@@ -468,4 +473,21 @@ fn client_exits_on_a_signal_while_its_terminal_reads_nothing() {
     kill(client.pid(), libc::SIGTERM);
 
     client.exit_status();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn server_started_by_a_client_leads_its_own_session() {
+    let base = Server::prepare("");
+    let client = Client::attach(&base);
+    client.read_until(ENTER_ALTERNATE_SCREEN);
+
+    let servers = support::gmux_server_pids_for_runtime_dir(&base.join("runtime")).unwrap();
+    assert_eq!(servers.len(), 1);
+    let server = servers[0] as i32;
+    let session = unsafe { libc::getsid(server) };
+
+    drop(client);
+    cleanup_test_base(&base);
+    assert_eq!(session, server);
 }

@@ -1,4 +1,19 @@
+use std::os::unix::process::CommandExt;
 use std::process::Command;
+
+/// Makes the program the leader of a new session without a terminal.
+pub fn start_new_session(command: &mut Command) {
+    // SAFETY: setsid is async-signal-safe, and a forked child is never the
+    // process group leader that it refuses.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
 
 const REAPER_STACK_BYTES: usize = 128 * 1024;
 

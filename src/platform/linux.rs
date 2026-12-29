@@ -52,6 +52,10 @@ fn parse_proc_stat(stat: &str) -> Option<ProcStat> {
     })
 }
 
+pub(super) fn process_start_time(pid: u32) -> Option<u64> {
+    read_proc_stat(pid).map(|stat| stat.start_time)
+}
+
 impl ProcStat {
     fn foreground_group(&self) -> Option<u32> {
         (self.tpgid > 0).then_some(self.tpgid as u32)
@@ -144,7 +148,7 @@ pub fn foreground_leader_identity(child_pid: u32) -> Option<ForegroundLeaderIden
 
 /// `root` followed by its descendants, bounded so that a runaway process tree
 /// cannot turn this into an expensive scan.
-fn process_tree(root: u32) -> Vec<u32> {
+pub(super) fn process_tree(root: u32) -> Vec<u32> {
     let mut pids = vec![root];
     let mut next = 0;
     while next < pids.len() && pids.len() < MAX_TREE_PROCESSES {

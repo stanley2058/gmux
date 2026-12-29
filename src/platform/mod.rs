@@ -91,8 +91,8 @@ pub(crate) fn read_limited_reader(
     }
 }
 
-mod reap;
-pub use reap::spawn_and_reap;
+mod spawn;
+pub use spawn::{spawn_and_reap, start_new_session};
 mod signals;
 pub use signals::{
     hangup_received_within, record_window_changes, survive_hangup, take_window_change,
@@ -102,6 +102,17 @@ pub use signals::{
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;
+
+#[cfg(target_os = "linux")]
+mod scope;
+#[cfg(target_os = "linux")]
+pub use scope::{isolate_pane, start_scope_isolation};
+
+#[cfg(not(target_os = "linux"))]
+pub fn start_scope_isolation(_server_key: &str) {}
+
+#[cfg(not(target_os = "linux"))]
+pub fn isolate_pane(_shell_pid: u32) {}
 
 #[cfg(target_os = "macos")]
 mod macos;

@@ -555,6 +555,7 @@ impl App {
             accent: crate::config::parse_color(&config.ui.accent),
             toast_config: config.ui.toast.clone(),
             remote_manage_ssh_config: config.remote.manage_ssh_config,
+            systemd_scopes: config.advanced.systemd_scopes,
             keybinds: config.keybinds(),
             spinner_tick: 0,
             palette: resolve_palette(config),
@@ -1165,6 +1166,7 @@ impl App {
 
         if !invalid_section("advanced") {
             self.state.pane_scrollback_limit_bytes = config.advanced.scrollback_limit_bytes;
+            self.state.systemd_scopes = config.advanced.systemd_scopes;
         }
 
         if !invalid_section("terminal") {

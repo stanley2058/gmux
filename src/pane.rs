@@ -554,6 +554,9 @@ impl PaneRuntime {
     #[cfg(unix)]
     pub fn assume_handoff_ownership(&mut self) {
         self.preserve_processes_on_drop = false;
+        if let Some(pid) = self.child_pid() {
+            crate::platform::isolate_pane(pid);
+        }
     }
 
     #[cfg(unix)]
@@ -995,6 +998,7 @@ impl PaneRuntime {
             if let Some(pid) = child.process_id() {
                 child_pid.store(pid, Ordering::Release);
                 crate::logging::pane_spawned(pane_id.raw(), pid);
+                crate::platform::isolate_pane(pid);
             }
             let watch = move || {
                 let interrupted = match child.wait() {
