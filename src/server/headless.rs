@@ -16,9 +16,8 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,14 +33,12 @@ use crate::api;
 use crate::app;
 use crate::config;
 use crate::events::AppEvent;
-use crate::ipc::{remove_socket_file_if_owned, socket_file_identity, SocketFileIdentity};
+use crate::ipc::{remove_socket_file_if_owned, SocketFileIdentity};
 use crate::protocol::{
     self, AttachScrollDirection, AttachScrollSource, FrameData, FrameDebugTiming, ServerMessage,
     MAX_FRAME_SIZE, MAX_GRAPHICS_FRAME_SIZE,
 };
-use crate::server::client_accept::{
-    accept_pending_client_connections, reject_pending_client_connections,
-};
+use crate::server::client_accept::{ClientAcceptContext, ClientAcceptor};
 use crate::server::client_transport::ServerEvent;
 use crate::server::clients::{
     events_include_interaction, latest_app_client, render_targets, terminal_attach_client_ids,
@@ -51,11 +48,11 @@ use crate::server::keybindings::{app_keybindings, apply_keybindings};
 use crate::server::notifications::{should_forward_toast_to_clients, toast_notify_kind};
 use crate::server::render_actor::{ClientRenderDebugContext, ClientRenderPublish};
 use crate::server::render_snapshot::{AppFrameSnapshot, ServerRenderDebug};
-use crate::server::socket_paths::{
-    client_socket_path, prepare_socket_path, restrict_socket_permissions,
-};
+use crate::server::socket_paths::{bind_client_socket, client_socket_path};
 use crate::server::terminal_attach::paste_payload_for_runtime;
 
+#[cfg(test)]
+use crate::ipc::socket_file_identity;
 #[cfg(test)]
 use crate::protocol::RenderEncoding;
 #[cfg(test)]
@@ -64,6 +61,8 @@ use crate::server::client_transport::{
 };
 #[cfg(test)]
 use std::fs;
+#[cfg(test)]
+use std::os::unix::net::UnixListener;
 
 // ---------------------------------------------------------------------------
 // Loop event enum for the headless server event loop
@@ -166,14 +165,9 @@ const MIN_ROWS: u16 = 24;
 #[allow(dead_code)]
 const SHUTDOWN_API_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How often the idle headless loop wakes to poll the std UnixListener for new
-/// client connections.
-///
-/// The listener is non-blocking and not integrated into `tokio::select!`, so
-/// a low-frequency wake is required to notice new thin-client attaches while
-/// otherwise idle. Keep this much slower than the old resize-poll cadence to
-/// avoid reintroducing the idle CPU spin.
-const CLIENT_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Longest the idle loop sleeps. Every event source wakes it directly; this
+/// only bounds the delay if a wakeup is ever missed.
+const IDLE_WAKE_INTERVAL: Duration = Duration::from_secs(1);
 const FOCUSED_INPUT_LATENCY_WINDOW: Duration = Duration::from_millis(50);
 const LATENCY_BACKGROUND_RENDER_INTERVAL: Duration = Duration::from_millis(100);
 const LATENCY_OPPORTUNISTIC_PATCH_BUDGET: Duration = Duration::from_millis(2);
@@ -189,11 +183,11 @@ pub struct HeadlessServer {
     app: app::App,
     api_tx: Option<api::ApiRequestSender>,
     api_server: Option<api::ServerHandle>,
-    client_listener: UnixListener,
+    client_acceptor: ClientAcceptor,
     client_socket_path: PathBuf,
     client_socket_identity: SocketFileIdentity,
     clients: HashMap<u64, ClientConnection>,
-    next_client_id: u64,
+    next_client_id: Arc<AtomicU64>,
     /// The client currently driving the shared pane runtime size, theme, and input keybindings.
     foreground_client_id: Option<u64>,
     /// Server-owned keybindings, restored when foreground clients use server mode.
@@ -331,21 +325,24 @@ impl HeadlessServer {
         api_server: Option<api::ServerHandle>,
     ) -> io::Result<Self> {
         let client_path = client_socket_path();
-        prepare_socket_path(&client_path)?;
-
-        let listener = UnixListener::bind(&client_path)?;
-        restrict_socket_permissions(&client_path)?;
-        let client_socket_identity = socket_file_identity(&client_path)?;
+        let (listener, client_socket_identity) = bind_client_socket(&client_path)?;
         info!(path = %client_path.display(), "client protocol socket listening");
-
-        // Set non-blocking on the listener so we can poll it from the event loop.
-        listener.set_nonblocking(true)?;
 
         let should_quit = Arc::new(AtomicBool::new(false));
 
         // Channel for server events from client threads.
         let (server_event_tx, server_event_rx) = mpsc::channel(64);
         let (server_input_tx, server_input_rx) = mpsc::unbounded_channel();
+        let next_client_id = Arc::new(AtomicU64::new(1));
+        let client_acceptor = ClientAcceptor::start(
+            listener,
+            ClientAcceptContext {
+                next_client_id: next_client_id.clone(),
+                should_quit: should_quit.clone(),
+                server_event_tx: server_event_tx.clone(),
+                server_input_tx: server_input_tx.clone(),
+            },
+        )?;
         let server_keybindings = app_keybindings(&app);
         let (server_config_diagnostic, server_config_diagnostic_without_keybindings) =
             server_config_diagnostic_summaries(config_diagnostics);
@@ -354,11 +351,11 @@ impl HeadlessServer {
             app,
             api_tx,
             api_server,
-            client_listener: listener,
+            client_acceptor,
             client_socket_path: client_path,
             client_socket_identity,
             clients: HashMap::new(),
-            next_client_id: 1,
+            next_client_id,
             foreground_client_id: None,
             server_keybindings,
             server_config_diagnostic,
@@ -460,17 +457,14 @@ impl HeadlessServer {
             self.app.sync_focus_events();
             self.app.sync_session_save_schedule();
 
-            // 5. Accept new client connections.
-            self.accept_client_connections()?;
-
-            // 6. Drain server events from client threads.
+            // 5. Drain server events from client threads.
             if self.drain_server_events() {
                 needs_render = true;
                 needs_full_render = true;
                 crate::render_prof::event("full_render_cause.server_events");
             }
 
-            // 7. Handle scheduled tasks.
+            // 6. Handle scheduled tasks.
             let now = Instant::now();
             if self.handle_scheduled_tasks_headless(now, needs_render) {
                 needs_render = true;
@@ -542,7 +536,7 @@ impl HeadlessServer {
 
             self.app.sync_headless_animation_timer(now);
 
-            // 8. Render virtually and stream frames.
+            // 7. Render virtually and stream frames.
             let input_bypass = self.app.input_render_bypass_pending
                 && self.app.render_dirty.load(Ordering::Acquire);
             if needs_render && (self.app.can_render_now(now) || input_bypass) {
@@ -584,15 +578,15 @@ impl HeadlessServer {
                 continue;
             }
 
-            // 9. Wait for next event.
+            // 8. Wait for next event.
             let next_deadline = self
                 .app
                 .next_headless_loop_deadline(now, needs_render)
                 .into_iter()
                 .chain(self.next_focused_latency_deadline(now))
                 .min()
-                .map(|deadline| deadline.min(now + CLIENT_ACCEPT_POLL_INTERVAL))
-                .or(Some(now + CLIENT_ACCEPT_POLL_INTERVAL));
+                .map(|deadline| deadline.min(now + IDLE_WAKE_INTERVAL))
+                .or(Some(now + IDLE_WAKE_INTERVAL));
             let event = {
                 tokio::select! {
                     biased;
@@ -890,7 +884,7 @@ impl HeadlessServer {
 
         self.handoff_in_progress = true;
         self.disconnect_all_clients_for_handoff();
-        let _ = reject_pending_client_connections(&self.client_listener);
+        self.client_acceptor.set_rejecting(true);
 
         let mut paused_terminal_ids = Vec::new();
         for terminal_id in pane_by_terminal.keys() {
@@ -1076,14 +1070,11 @@ impl HeadlessServer {
         let api_server = api::start_server(api_tx, self.app.event_hub.clone())?;
 
         let client_path = client_socket_path();
-        prepare_socket_path(&client_path)?;
-        let listener = UnixListener::bind(&client_path)?;
-        restrict_socket_permissions(&client_path)?;
-        let client_socket_identity = socket_file_identity(&client_path)?;
-        listener.set_nonblocking(true)?;
+        let (listener, client_socket_identity) = bind_client_socket(&client_path)?;
+        let client_acceptor = ClientAcceptor::start(listener, self.client_accept_context())?;
 
         self.api_server = Some(api_server);
-        self.client_listener = listener;
+        self.client_acceptor = client_acceptor;
         self.client_socket_path = client_path;
         self.client_socket_identity = client_socket_identity;
         Ok(())
@@ -1108,6 +1099,7 @@ impl HeadlessServer {
             }
         }
         self.handoff_in_progress = false;
+        self.client_acceptor.set_rejecting(false);
         let _ = std::fs::remove_file(socket_path);
     }
 
@@ -1282,18 +1274,13 @@ impl HeadlessServer {
         }
     }
 
-    /// Accepts pending client connections from the non-blocking listener.
-    fn accept_client_connections(&mut self) -> io::Result<()> {
-        if self.handoff_in_progress {
-            return reject_pending_client_connections(&self.client_listener);
+    fn client_accept_context(&self) -> ClientAcceptContext {
+        ClientAcceptContext {
+            next_client_id: self.next_client_id.clone(),
+            should_quit: self.should_quit.clone(),
+            server_event_tx: self.server_event_tx.clone(),
+            server_input_tx: self.server_input_tx.clone(),
         }
-        accept_pending_client_connections(
-            &self.client_listener,
-            &mut self.next_client_id,
-            &self.should_quit,
-            &self.server_event_tx,
-            &self.server_input_tx,
-        )
     }
 
     /// Drains high-priority client input before normal server work.
@@ -3770,7 +3757,6 @@ mod tests {
 
     use crate::app::AppState;
     use crate::protocol::CursorState;
-    use std::sync::atomic::AtomicU64;
 
     static TEST_SERVER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -3795,22 +3781,31 @@ mod tests {
         let listener = UnixListener::bind(&socket_path).expect("bind test listener");
         let client_socket_identity =
             socket_file_identity(&socket_path).expect("test listener socket identity");
-        listener
-            .set_nonblocking(true)
-            .expect("set listener nonblocking");
         let (server_event_tx, server_event_rx) = mpsc::channel(64);
         let (server_input_tx, server_input_rx) = mpsc::unbounded_channel();
         let server_keybindings = app_keybindings(&app);
+        let next_client_id = Arc::new(AtomicU64::new(1));
+        let should_quit = Arc::new(AtomicBool::new(false));
+        let client_acceptor = ClientAcceptor::start(
+            listener,
+            ClientAcceptContext {
+                next_client_id: next_client_id.clone(),
+                should_quit: should_quit.clone(),
+                server_event_tx: server_event_tx.clone(),
+                server_input_tx: server_input_tx.clone(),
+            },
+        )
+        .expect("start test acceptor");
 
         HeadlessServer {
             app,
             api_tx: None,
             api_server: None,
-            client_listener: listener,
+            client_acceptor,
             client_socket_path: socket_path,
             client_socket_identity,
             clients: HashMap::new(),
-            next_client_id: 1,
+            next_client_id,
             foreground_client_id: None,
             server_keybindings,
             server_config_diagnostic: None,
@@ -3825,7 +3820,7 @@ mod tests {
             handoff_in_progress: false,
             handoff_restored: false,
             pending_handoff_repaint_nudge: false,
-            should_quit: Arc::new(AtomicBool::new(false)),
+            should_quit,
             server_event_rx,
             server_event_tx,
             server_input_rx,

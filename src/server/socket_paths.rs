@@ -1,5 +1,8 @@
 use std::io;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+
+use crate::ipc::SocketFileIdentity;
 
 /// Legacy environment variable for overriding the client socket path.
 ///
@@ -65,11 +68,10 @@ pub(crate) fn derive_client_socket_from_api_socket(api_socket_path: &Path) -> Pa
     parent.join(format!("{stem}-client.sock"))
 }
 
-/// Prepares a socket path for binding: creates parent directories,
-/// removes stale socket files where no server is listening, and rejects live
-/// sockets that are already in use.
-pub(crate) fn prepare_socket_path(path: &Path) -> io::Result<()> {
-    crate::ipc::prepare_socket_path(path, |path| {
+/// Binds the client protocol socket, replacing a stale socket file and
+/// rejecting a live one.
+pub(crate) fn bind_client_socket(path: &Path) -> io::Result<(UnixListener, SocketFileIdentity)> {
+    crate::ipc::bind_socket(path, SOCKET_PERMISSION_MODE, |path| {
         format!(
             "gmux server is already running (socket busy at {})",
             path.display()
@@ -77,17 +79,9 @@ pub(crate) fn prepare_socket_path(path: &Path) -> io::Result<()> {
     })
 }
 
-/// Restricts socket file permissions to owner-only (0o600).
-pub(crate) fn restrict_socket_permissions(path: &Path) -> io::Result<()> {
-    crate::ipc::restrict_socket_permissions(path, SOCKET_PERMISSION_MODE)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::os::unix::net::UnixListener;
-    use std::time::Duration;
 
     #[test]
     fn client_socket_path_derived_from_api_socket_override() {
@@ -123,59 +117,5 @@ mod tests {
     fn derive_client_socket_from_api_socket_without_sock_extension() {
         let derived = derive_client_socket_from_api_socket(Path::new("/tmp/custom-api"));
         assert_eq!(derived, PathBuf::from("/tmp/custom-api-client.sock"));
-    }
-
-    #[test]
-    fn prepare_socket_path_removes_stale_socket() {
-        let dir = PathBuf::from(format!(
-            "/tmp/hs-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = fs::create_dir_all(&dir);
-        let socket_path = dir.join("stale.sock");
-
-        {
-            let _listener = UnixListener::bind(&socket_path).expect("bind stale socket");
-        }
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        while std::time::Instant::now() < deadline {
-            if std::os::unix::net::UnixStream::connect(&socket_path).is_err() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        let result = prepare_socket_path(&socket_path);
-        assert!(result.is_ok(), "should remove stale socket: {result:?}");
-        assert!(!socket_path.exists());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn prepare_socket_path_rejects_live_socket() {
-        let dir = PathBuf::from(format!(
-            "/tmp/hl-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = fs::create_dir_all(&dir);
-        let socket_path = dir.join("live.sock");
-
-        let _listener = UnixListener::bind(&socket_path).expect("bind");
-
-        let result = prepare_socket_path(&socket_path);
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AddrInUse);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }
