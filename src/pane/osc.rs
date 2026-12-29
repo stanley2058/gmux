@@ -6,14 +6,19 @@ use crate::layout::PaneId;
 
 use super::terminal::GhosttyPaneCore;
 
+/// OSCs that matter here are shorter. Kitty notifications come in pieces of at
+/// most 4096 encoded bytes.
+const MAX_OSC_BYTES: usize = 6144;
+
+/// Finds the operating system commands gmux handles besides the library.
 #[derive(Debug, Default)]
-pub(super) struct DefaultColorOscTracker {
-    state: DefaultColorOscTrackerState,
+pub(super) struct OscTracker {
+    state: OscTrackerState,
     body: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum DefaultColorOscTrackerState {
+enum OscTrackerState {
     #[default]
     Ground,
     Escape,
@@ -29,90 +34,87 @@ fn is_ignored_string_intro(byte: u8) -> bool {
     matches!(byte, b'P' | b'_' | b'^' | b'X')
 }
 
-impl DefaultColorOscTracker {
-    pub(super) fn observe(&mut self, bytes: &[u8]) -> bool {
-        let mut saw_default_color_set = false;
-
+impl OscTracker {
+    /// Calls `on_osc` with the body of every OSC that ends in `bytes`.
+    pub(super) fn observe(&mut self, bytes: &[u8], mut on_osc: impl FnMut(&[u8])) {
         for &byte in bytes {
             match self.state {
-                DefaultColorOscTrackerState::Ground => {
+                OscTrackerState::Ground => {
                     if byte == 0x1b {
-                        self.state = DefaultColorOscTrackerState::Escape;
+                        self.state = OscTrackerState::Escape;
                     }
                 }
-                DefaultColorOscTrackerState::Escape => {
+                OscTrackerState::Escape => {
                     if byte == b']' {
                         self.body.clear();
-                        self.state = DefaultColorOscTrackerState::OscBody;
+                        self.state = OscTrackerState::OscBody;
                     } else if is_ignored_string_intro(byte) {
                         self.body.clear();
-                        self.state = DefaultColorOscTrackerState::IgnoreString;
+                        self.state = OscTrackerState::IgnoreString;
                     } else if byte == 0x1b {
-                        self.state = DefaultColorOscTrackerState::Escape;
+                        self.state = OscTrackerState::Escape;
                     } else {
-                        self.state = DefaultColorOscTrackerState::Ground;
+                        self.state = OscTrackerState::Ground;
                     }
                 }
-                DefaultColorOscTrackerState::OscBody => match byte {
+                OscTrackerState::OscBody => match byte {
                     0x07 => {
-                        saw_default_color_set |= is_default_color_set_osc(&self.body);
+                        on_osc(&self.body);
                         self.body.clear();
-                        self.state = DefaultColorOscTrackerState::Ground;
+                        self.state = OscTrackerState::Ground;
                     }
-                    0x1b => self.state = DefaultColorOscTrackerState::OscEscape,
+                    0x1b => self.state = OscTrackerState::OscEscape,
                     _ => self.body.push(byte),
                 },
-                DefaultColorOscTrackerState::OscEscape => {
+                OscTrackerState::OscEscape => {
                     if byte == b'\\' {
-                        saw_default_color_set |= is_default_color_set_osc(&self.body);
+                        on_osc(&self.body);
                         self.body.clear();
-                        self.state = DefaultColorOscTrackerState::Ground;
+                        self.state = OscTrackerState::Ground;
                     } else {
                         self.body.push(0x1b);
                         self.body.push(byte);
-                        self.state = DefaultColorOscTrackerState::OscBody;
+                        self.state = OscTrackerState::OscBody;
                     }
                 }
-                DefaultColorOscTrackerState::IgnoreString => {
+                OscTrackerState::IgnoreString => {
                     if byte == 0x1b {
-                        self.state = DefaultColorOscTrackerState::IgnoreStringEscape;
+                        self.state = OscTrackerState::IgnoreStringEscape;
                     }
                 }
-                DefaultColorOscTrackerState::IgnoreStringEscape => {
+                OscTrackerState::IgnoreStringEscape => {
                     if byte == b'\\' {
-                        self.state = DefaultColorOscTrackerState::Ground;
+                        self.state = OscTrackerState::Ground;
                     } else if byte != 0x1b {
-                        self.state = DefaultColorOscTrackerState::IgnoreString;
+                        self.state = OscTrackerState::IgnoreString;
                     }
                 }
-                DefaultColorOscTrackerState::OversizedOsc => {
+                OscTrackerState::OversizedOsc => {
                     if byte == 0x1b {
-                        self.state = DefaultColorOscTrackerState::OversizedOscEscape;
+                        self.state = OscTrackerState::OversizedOscEscape;
                     } else if byte == 0x07 {
-                        self.state = DefaultColorOscTrackerState::Ground;
+                        self.state = OscTrackerState::Ground;
                     }
                 }
-                DefaultColorOscTrackerState::OversizedOscEscape => {
+                OscTrackerState::OversizedOscEscape => {
                     if byte == b'\\' {
-                        self.state = DefaultColorOscTrackerState::Ground;
+                        self.state = OscTrackerState::Ground;
                     } else if byte != 0x1b {
-                        self.state = DefaultColorOscTrackerState::OversizedOsc;
+                        self.state = OscTrackerState::OversizedOsc;
                     }
                 }
             }
 
-            if self.body.len() > 1024 {
+            if self.body.len() > MAX_OSC_BYTES {
                 self.body.clear();
-                self.state = DefaultColorOscTrackerState::OversizedOsc;
+                self.state = OscTrackerState::OversizedOsc;
             }
         }
-
-        saw_default_color_set
     }
 }
 
 /// Whether an OSC body sets the default foreground (10) or background (11).
-fn is_default_color_set_osc(body: &[u8]) -> bool {
+pub(super) fn is_default_color_set_osc(body: &[u8]) -> bool {
     body.strip_prefix(b"10;")
         .or_else(|| body.strip_prefix(b"11;"))
         .is_some_and(|value| !value.is_empty() && value != b"?")
@@ -331,20 +333,26 @@ mod tests {
         }
     }
 
+    fn sets_default_color(tracker: &mut OscTracker, bytes: &[u8]) -> bool {
+        let mut found = false;
+        tracker.observe(bytes, |osc| found |= is_default_color_set_osc(osc));
+        found
+    }
+
     #[test]
     fn default_color_tracker_detects_split_osc_11_sequences() {
-        let mut tracker = DefaultColorOscTracker::default();
+        let mut tracker = OscTracker::default();
 
-        assert!(!tracker.observe(b"\x1b]11;rgb:11/22"));
-        assert!(tracker.observe(b"/33\x1b\\"));
+        assert!(!sets_default_color(&mut tracker, b"\x1b]11;rgb:11/22"));
+        assert!(sets_default_color(&mut tracker, b"/33\x1b\\"));
     }
 
     #[test]
     fn default_color_tracker_ignores_osc_queries() {
-        let mut tracker = DefaultColorOscTracker::default();
+        let mut tracker = OscTracker::default();
 
-        assert!(!tracker.observe(b"\x1b]10;?\x1b\\"));
-        assert!(!tracker.observe(b"\x1b]11;?\x07"));
+        assert!(!sets_default_color(&mut tracker, b"\x1b]10;?\x1b\\"));
+        assert!(!sets_default_color(&mut tracker, b"\x1b]11;?\x07"));
     }
 
     #[test]

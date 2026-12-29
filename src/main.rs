@@ -28,6 +28,7 @@ mod config;
 mod events;
 mod ghostty;
 mod handoff_runtime;
+mod host_state;
 mod input;
 mod ipc;
 mod kitty_graphics;
@@ -222,7 +223,14 @@ const DEFAULT_CONFIG: &str = r##"# gmux configuration
 # Accepts: hex (#89b4fa), named colors (cyan, blue, magenta), or rgb(r,g,b)
 # accent = "cyan"
 
-# Background notification popup delivery
+# Bells and notifications from programs in panes
+[ui.bell]
+# Mark a tab that rang or notified while you were not looking at it.
+# visual = true
+# Ring the outer terminal when a program in a pane rings.
+# host = true
+
+# Background notification popup delivery. Programs in panes notify the same way.
 [ui.toast]
 # off = disable pop-up notifications
 # gmux = show top-right in-app toasts
@@ -564,6 +572,7 @@ fn main() -> io::Result<()> {
         if crate::kitty_graphics::is_enabled() {
             let _ = crate::kitty_graphics::clear_all_host_graphics();
         }
+        let _ = crate::host_state::write_reset(&mut io::stdout());
         let _ = execute!(
             io::stdout(),
             PopKeyboardEnhancementFlags,
@@ -627,6 +636,7 @@ fn main() -> io::Result<()> {
         if crate::kitty_graphics::is_enabled() {
             crate::kitty_graphics::clear_all_host_graphics()?;
         }
+        crate::host_state::write_reset(&mut io::stdout())?;
         execute!(
             io::stdout(),
             PopKeyboardEnhancementFlags,

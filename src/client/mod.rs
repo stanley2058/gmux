@@ -376,6 +376,7 @@ fn write_terminal_restore_postlude(writer: &mut impl io::Write) -> io::Result<()
 
 fn restore_terminal_state(reset_modify_other_keys: bool) {
     let _ = clear_received_kitty_graphics(&mut io::stdout());
+    let _ = crate::host_state::write_reset(&mut io::stdout());
 
     // Reset modifyOtherKeys if we enabled it.
     if reset_modify_other_keys {

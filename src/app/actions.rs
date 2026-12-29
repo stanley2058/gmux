@@ -3,15 +3,17 @@
 
 use tracing::{info, warn};
 
+use crate::config::ToastDelivery;
 use crate::events::AppEvent;
 use crate::layout::{find_in_direction_with_bias, NavDirection, PaneId, PaneInfo};
+use crate::pane::PaneAlert;
 use crate::selection::Selection;
 use crate::workspace::SessionUiState;
 use unicode_width::UnicodeWidthChar;
 
 use super::state::{
     text_matches_query, AppState, Mode, NavigatorRow, NavigatorTarget, PaneFocusTarget,
-    PaneNavigationAxis, ViewLayout,
+    PaneNavigationAxis, ToastKind, ToastNotification, ToastTarget, ViewLayout,
 };
 // ---------------------------------------------------------------------------
 // Navigator operations
@@ -1666,6 +1668,74 @@ fn is_trailing_token_wrapper(ch: char) -> bool {
 // ---------------------------------------------------------------------------
 
 impl AppState {
+    fn handle_pane_alert(&mut self, pane_id: PaneId, alert: PaneAlert) {
+        let outer_focus = self.outer_terminal_focus;
+        let mark = self.bell_config.visual;
+        let notification = self.toast_text_for_alert(pane_id, &alert);
+        let Some(session) = self.session_mut() else {
+            return;
+        };
+        let session_id = session.id.clone();
+        let active_tab = session.active_tab;
+        let Some((tab_idx, pane)) = session
+            .tabs
+            .iter_mut()
+            .enumerate()
+            .find_map(|(idx, tab)| tab.panes.get_mut(&pane_id).map(|pane| (idx, pane)))
+        else {
+            return;
+        };
+        if mark && (tab_idx != active_tab || outer_focus == Some(false)) {
+            pane.seen = false;
+        }
+        if self.toast_delivery() != ToastDelivery::Gmux {
+            return;
+        }
+        if let Some((title, context)) = notification {
+            self.toast = Some(ToastNotification {
+                kind: ToastKind::NeedsAttention,
+                title,
+                context,
+                target: Some(ToastTarget {
+                    session_id,
+                    pane_id,
+                }),
+            });
+        }
+    }
+
+    /// The title and text of a program's notification, unless the user is
+    /// already looking at the pane it came from.
+    pub(crate) fn toast_text_for_alert(
+        &self,
+        pane_id: PaneId,
+        alert: &PaneAlert,
+    ) -> Option<(String, String)> {
+        let PaneAlert::Notification { title, body } = alert else {
+            return None;
+        };
+        let session = self.session()?;
+        let watching = self.outer_terminal_focus == Some(true)
+            && self.mode == Mode::Terminal
+            && session.focused_pane_id() == Some(pane_id);
+        if watching {
+            return None;
+        }
+        let tab = session
+            .tabs
+            .iter()
+            .find(|tab| tab.panes.contains_key(&pane_id))?;
+        Some(if title.is_empty() {
+            let tab_name = match &tab.custom_name {
+                Some(name) => format!("tab {}: {name}", tab.number),
+                None => format!("tab {}", tab.number),
+            };
+            (body.clone(), tab_name)
+        } else {
+            (title.clone(), body.clone())
+        })
+    }
+
     pub fn handle_app_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::PaneDied { pane_id, .. } => {
@@ -1675,6 +1745,7 @@ impl AppState {
             // dispatch; never touches AppState.
             AppEvent::ClipboardWrite { .. } => {}
             AppEvent::ForegroundProgramChanged => {}
+            AppEvent::PaneAlert { pane_id, alert } => self.handle_pane_alert(pane_id, alert),
             AppEvent::UpdateCheckFinished(result) => {
                 self.update.checking = false;
                 if result.release.is_some() {
@@ -1872,6 +1943,79 @@ mod tests {
             None,
             "row={row:?}, click={click:?}"
         );
+    }
+
+    fn alert_state() -> (AppState, PaneId, PaneId) {
+        let mut workspace = Workspace::test_new("test");
+        let shown = workspace.tabs[0].root_pane;
+        let tab = workspace.test_add_tab(Some("build"));
+        let background = workspace.tabs[tab].root_pane;
+        workspace.active_tab = 0;
+        let mut state = AppState::test_new();
+        state.sessions = vec![workspace];
+        state.active_session = Some(0);
+        state.mode = Mode::Terminal;
+        state.outer_terminal_focus = Some(true);
+        (state, shown, background)
+    }
+
+    fn alert(state: &mut AppState, pane_id: PaneId, alert: PaneAlert) {
+        state.handle_app_event(AppEvent::PaneAlert { pane_id, alert });
+    }
+
+    #[test]
+    fn a_bell_marks_a_tab_that_is_not_being_looked_at() {
+        let (mut state, shown, background) = alert_state();
+        let seen = |state: &AppState, pane: PaneId| {
+            let tabs = &state.sessions[0].tabs;
+            tabs.iter()
+                .find_map(|tab| tab.panes.get(&pane))
+                .unwrap()
+                .seen
+        };
+        alert(&mut state, shown, PaneAlert::Bell);
+        alert(&mut state, background, PaneAlert::Bell);
+        assert!(seen(&state, shown));
+        assert!(!seen(&state, background));
+
+        state.switch_tab(1);
+        assert!(seen(&state, background));
+
+        state.outer_terminal_focus = Some(false);
+        alert(&mut state, background, PaneAlert::Bell);
+        assert!(!seen(&state, background));
+        state.bell_config.visual = false;
+        alert(&mut state, shown, PaneAlert::Bell);
+        assert!(seen(&state, shown));
+    }
+
+    #[test]
+    fn program_notifications_follow_the_popup_setting_and_focus() {
+        let (mut state, shown, background) = alert_state();
+        let notification = |title: &str| PaneAlert::Notification {
+            title: title.into(),
+            body: "finished".into(),
+        };
+        alert(&mut state, background, notification("make"));
+        assert_eq!(state.toast, None);
+
+        state.toast_config.delivery = ToastDelivery::Gmux;
+        alert(&mut state, shown, notification("make"));
+        assert_eq!(state.toast, None);
+        alert(&mut state, background, notification("make"));
+        let toast = state.toast.take().unwrap();
+        assert_eq!((&*toast.title, &*toast.context), ("make", "finished"));
+        assert_eq!(toast.target.unwrap().pane_id, background);
+        alert(&mut state, background, notification(""));
+        let toast = state.toast.take().unwrap();
+        assert_eq!(
+            (&*toast.title, &*toast.context),
+            ("finished", "tab 2: build")
+        );
+
+        state.outer_terminal_focus = Some(false);
+        alert(&mut state, shown, notification("make"));
+        assert!(state.toast.is_some());
     }
 
     #[test]

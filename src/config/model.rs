@@ -93,6 +93,24 @@ pub struct ToastConfig {
     pub delivery: ToastDelivery,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct BellConfig {
+    /// Mark the tab until it is seen.
+    pub visual: bool,
+    /// Pass the bell on to the outer terminal.
+    pub host: bool,
+}
+
+impl Default for BellConfig {
+    fn default() -> Self {
+        Self {
+            visual: true,
+            host: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum NewTerminalCwdConfig {
     #[default]
@@ -404,6 +422,8 @@ pub(crate) const CONFIG_FIELD_SPECS: &[ConfigFieldSpec] = &[
     readonly_field!("theme.custom"."teal", ThemeCustom, "teal", "readonly", "edit config.toml", "structured color override"),
     readonly_field!("theme.custom"."peach", ThemeCustom, "peach", "readonly", "edit config.toml", "structured color override"),
     subpage_field!("ui.toast"."delivery", Notifications, "notification popups", "live", ToastDelivery),
+    bool_field!("ui.bell"."visual", Notifications, "mark tabs that ring", "live", "tab bell mark setting"),
+    bool_field!("ui.bell"."host", Notifications, "ring the outer terminal", "live", "outer terminal bell setting"),
     hidden_field!("ui.toast"."enabled", "legacy toast setting normalized to ui.toast.delivery"),
     text_field!("terminal"."term", Terminal, "pane TERM", "new panes"),
     text_field!("terminal"."editor", Terminal, "editor", "scrollback"),
@@ -575,6 +595,8 @@ pub struct UiConfig {
     pub accent: String,
     /// Optional visual toast notifications for background session events.
     pub toast: ToastConfig,
+    /// What a bell or notification from a program in a pane does.
+    pub bell: BellConfig,
 }
 
 /// Cursor shape (DECSCUSR) used for the forced IME anchor.
@@ -734,6 +756,7 @@ impl Default for UiConfig {
             pane_panel_scope: PanePanelScopeConfig::All,
             accent: "cyan".into(),
             toast: ToastConfig::default(),
+            bell: BellConfig::default(),
         }
     }
 }

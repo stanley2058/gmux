@@ -28,6 +28,11 @@ impl App {
             return;
         }
 
+        #[cfg(not(test))]
+        if let (true, AppEvent::PaneAlert { pane_id, alert }) = (self.no_session, &ev) {
+            self.show_alert_on_outer_terminal(*pane_id, alert);
+        }
+
         if let AppEvent::PaneDied {
             pane_id,
             interrupted,
@@ -83,6 +88,38 @@ impl App {
 
         self.sync_toast_deadline(previous_toast);
         self.shutdown_detached_terminal_runtimes();
+    }
+
+    /// Without a server there are no clients to do this.
+    #[cfg(not(test))]
+    fn show_alert_on_outer_terminal(
+        &self,
+        pane_id: crate::layout::PaneId,
+        alert: &crate::pane::PaneAlert,
+    ) {
+        use crate::config::ToastDelivery;
+
+        let sequence = match alert {
+            crate::pane::PaneAlert::Bell => self.state.bell_config.host.then(|| b"\x07".to_vec()),
+            crate::pane::PaneAlert::Notification { .. } => self
+                .state
+                .toast_text_for_alert(pane_id, alert)
+                .and_then(|(title, text)| match self.state.toast_delivery() {
+                    ToastDelivery::Terminal => {
+                        crate::terminal_notify::notification_sequence(&title, Some(&text))
+                    }
+                    ToastDelivery::System => {
+                        std::thread::spawn(move || {
+                            crate::platform::show_desktop_notification(&title, Some(&text))
+                        });
+                        None
+                    }
+                    ToastDelivery::Off | ToastDelivery::Gmux => None,
+                }),
+        };
+        if let Err(err) = super::write_to_outer_terminal(&sequence.unwrap_or_default()) {
+            tracing::warn!(%err, "failed to pass an alert on to the outer terminal");
+        }
     }
 
     pub(crate) fn show_clipboard_feedback(&mut self) {

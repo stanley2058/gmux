@@ -319,8 +319,8 @@ impl TerminalRuntime {
         self.0.encode_terminal_key(key)
     }
 
-    pub fn key_reporting(&self) -> crate::ghostty::KeyReporting {
-        self.0.key_reporting()
+    pub fn host_state(&self) -> crate::host_state::HostState {
+        self.0.host_state()
     }
 
     pub async fn send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::SendError<Bytes>> {
@@ -340,6 +340,10 @@ impl TerminalRuntime {
 
     pub async fn send_paste(&self, text: String) -> Result<(), mpsc::error::SendError<Bytes>> {
         self.0.send_paste(text).await
+    }
+
+    pub fn paste_payload(&self, text: String) -> Bytes {
+        self.0.paste_payload(text)
     }
 
     pub fn try_send_focus_event(&self, event: crate::ghostty::FocusEvent) -> bool {

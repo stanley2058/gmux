@@ -18,6 +18,11 @@ pub enum AppEvent {
     /// A pane child emitted a valid OSC 52 clipboard write. The main loop
     /// re-emits it through gmux's own clipboard writer.
     ClipboardWrite { content: Vec<u8> },
+    /// A program in the pane wants the user's attention.
+    PaneAlert {
+        pane_id: PaneId,
+        alert: crate::pane::PaneAlert,
+    },
     /// Background GitHub release check completed.
     UpdateCheckFinished(crate::update::UpdateCheckResult),
     /// Background self-update installer completed.

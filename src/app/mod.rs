@@ -51,6 +51,7 @@ use tracing::info;
 
 use crate::config::Config;
 use crate::events::AppEvent;
+use crate::host_state::HostState;
 use crate::render_signal::RenderSignal;
 
 pub use state::{AppState, Mode, ToastKind, ViewState};
@@ -268,6 +269,15 @@ pub struct App {
 
 pub(crate) const APP_EVENT_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const APP_EVENT_DRAIN_LIMIT: usize = 64;
+
+fn write_to_outer_terminal(bytes: &[u8]) -> io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let mut stdout = io::stdout().lock();
+    io::Write::write_all(&mut stdout, bytes)?;
+    io::Write::flush(&mut stdout)
+}
 
 pub(crate) enum LoopEvent {
     Timer,
@@ -557,6 +567,7 @@ impl App {
             pane_scrollback_limit_bytes: config.advanced.scrollback_limit_bytes,
             accent: crate::config::parse_color(&config.ui.accent),
             toast_config: config.ui.toast.clone(),
+            bell_config: config.ui.bell,
             remote_manage_ssh_config: config.remote.manage_ssh_config,
             systemd_scopes: config.advanced.systemd_scopes,
             keybinds: config.keybinds(),
@@ -818,6 +829,7 @@ impl App {
 
         let mut needs_render = true;
         let mut host_mouse_capture_active = self.state.mouse_capture;
+        let mut host_state = HostState::default();
 
         while !self.state.should_quit {
             if self.render_dirty.is_pending() {
@@ -881,6 +893,7 @@ impl App {
             let now = Instant::now();
             self.sync_animation_timer(now);
             self.sync_host_mouse_capture(&mut host_mouse_capture_active)?;
+            self.sync_host_state(&mut host_state)?;
 
             if needs_render && (self.can_render_now(now) || self.input_render_bypass_due()) {
                 let _ = self.take_render_request();
@@ -980,6 +993,41 @@ impl App {
         self.finish_session_persistence();
 
         Ok(())
+    }
+
+    /// What the focused pane wants from the outer terminal.
+    pub(crate) fn focused_host_state(&self) -> HostState {
+        let runtime = self.state.session_index().and_then(|index| {
+            self.state
+                .focused_runtime_in_session_at(&self.terminal_runtimes, index)
+        });
+        let mut state = runtime.map_or_else(HostState::default, |runtime| runtime.host_state());
+        // Input methods don't work while every key is reported, and gmux itself
+        // needs only the keys it always asks for.
+        state.all_keys &= self.state.mode == Mode::Terminal;
+        state
+    }
+
+    /// The same for a client that shows only one terminal. It passes keys on as
+    /// the outer terminal sends them.
+    pub(crate) fn attached_host_state(&self, terminal_id: &str) -> HostState {
+        let runtime = self
+            .terminal_runtimes
+            .iter()
+            .find(|(id, _)| id.to_string() == terminal_id)
+            .map(|(_, runtime)| runtime.host_state());
+        HostState {
+            all_keys: false,
+            ..runtime.unwrap_or_default()
+        }
+    }
+
+    fn sync_host_state(&self, active: &mut HostState) -> io::Result<()> {
+        let desired = self.focused_host_state();
+        let mut bytes = Vec::new();
+        desired.write_change(active, &mut bytes);
+        *active = desired;
+        write_to_outer_terminal(&bytes)
     }
 
     fn sync_host_mouse_capture(&self, active: &mut bool) -> io::Result<()> {
@@ -1139,6 +1187,7 @@ impl App {
                 self.state.pane_panel_scroll = 0;
                 self.state.accent = crate::config::parse_color(&config.ui.accent);
                 self.state.toast_config = config.ui.toast.clone();
+                self.state.bell_config = config.ui.bell;
             }
         }
 
@@ -1342,17 +1391,7 @@ impl App {
                             .state
                             .focused_runtime_in_session(&self.terminal_runtimes)
                         {
-                            let sent = runtime.try_send_bytes(bytes::Bytes::from(
-                                if runtime
-                                    .input_state()
-                                    .map(|s| s.bracketed_paste)
-                                    .unwrap_or(false)
-                                {
-                                    format!("\x1b[200~{text}\x1b[201~")
-                                } else {
-                                    text
-                                },
-                            ));
+                            let sent = runtime.try_send_bytes(runtime.paste_payload(text));
                             match sent {
                                 Ok(()) => {
                                     if let Some(terminal_id) = self.focused_terminal_id_string() {

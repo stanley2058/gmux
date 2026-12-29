@@ -208,9 +208,16 @@ unsafe extern "C" fn clipboard_write_trampoline(
     }
 }
 
-/// The plain text a write puts on the standard clipboard, empty to clear it.
+/// The plain text a write puts on the clipboard, empty to clear it.
+///
+/// Programs such as tmux and vim write to the primary selection as well as, or
+/// instead of, the clipboard. gmux has only the clipboard to offer.
 fn clipboard_text(write: &ffi::GhosttyClipboardWrite) -> Option<&[u8]> {
-    if write.location != ffi::GhosttyClipboardLocation_GHOSTTY_CLIPBOARD_LOCATION_STANDARD {
+    if !matches!(
+        write.location,
+        ffi::GhosttyClipboardLocation_GHOSTTY_CLIPBOARD_LOCATION_STANDARD
+            | ffi::GhosttyClipboardLocation_GHOSTTY_CLIPBOARD_LOCATION_PRIMARY
+    ) {
         return None;
     }
     if write.contents.is_null() || write.contents_len == 0 {
@@ -442,6 +449,14 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_write_accepts_the_primary_selection() {
+        assert_eq!(
+            clipboard_writes(&[b"\x1b]52;p;aGVsbG8=\x07"]),
+            vec![b"hello".to_vec()]
+        );
+    }
+
+    #[test]
     fn clipboard_write_handles_every_split_point() {
         let sequence = b"\x1b]52;c;aGVsbG8=\x1b\\";
         for split in 1..sequence.len() {
@@ -455,7 +470,7 @@ mod tests {
         assert_eq!(
             clipboard_writes(&[
                 b"\x1b]52;c;?\x07\x1b]52;;?\x07",
-                b"\x1b]52;p;aGVsbG8=\x07\x1b]52;s;aGVsbG8=\x07",
+                b"\x1b]52;p;?\x07\x1b]52;s;aGVsbG8=\x07",
                 b"\x1b]52;c;***not-base64***\x07",
                 b"\x1b]0;title\x07",
             ]),

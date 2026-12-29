@@ -1164,6 +1164,7 @@ pub struct AppState {
     #[allow(dead_code)] // kept for backward compat; palette.accent is the source of truth
     pub accent: Color,
     pub toast_config: ToastConfig,
+    pub bell_config: crate::config::BellConfig,
     pub remote_manage_ssh_config: bool,
     pub systemd_scopes: bool,
     pub keybinds: Keybinds,
@@ -1502,6 +1503,7 @@ impl AppState {
             pane_scrollback_limit_bytes: crate::config::DEFAULT_SCROLLBACK_LIMIT_BYTES,
             accent: Color::Cyan,
             toast_config: ToastConfig::default(),
+            bell_config: crate::config::BellConfig::default(),
             remote_manage_ssh_config: true,
             systemd_scopes: true,
             keybinds: Keybinds::default(),

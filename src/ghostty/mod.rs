@@ -188,6 +188,8 @@ const APC_MAX_BYTES_KITTY: usize = 16 * 1024 * 1024;
 // cryptographic identity. Sampling keeps redraws cheap for multi-megabyte
 // images while still distinguishing normal screenshots/photos/diagrams.
 const KITTY_FINGERPRINT_SAMPLE_BYTES: usize = 4096;
+pub(crate) const KITTY_REPORT_ALL_KEYS: u8 = ffi::GHOSTTY_KITTY_KEY_REPORT_ALL as u8;
+pub(crate) const KITTY_REPORT_TEXT: u8 = ffi::GHOSTTY_KITTY_KEY_REPORT_ASSOCIATED as u8;
 pub(crate) const KITTY_UNICODE_PLACEHOLDER: u32 = 0x10EEEE;
 
 static INSTALL_PNG_DECODER: Once = Once::new();
@@ -295,6 +297,15 @@ impl CursorVisualStyle {
             ffi::GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_UNDERLINE => Self::Underline,
             ffi::GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => Self::BlockHollow,
             _ => Self::Bar,
+        }
+    }
+
+    fn to_raw(self) -> ffi::GhosttyCursorStyle {
+        match self {
+            Self::Bar => ffi::GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_BAR,
+            Self::Block => ffi::GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_BLOCK,
+            Self::Underline => ffi::GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_UNDERLINE,
+            Self::BlockHollow => ffi::GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW,
         }
     }
 }
@@ -718,6 +729,14 @@ impl Terminal {
         )
     }
 
+    /// The cursor style until a program picks one, and after it resets to it.
+    pub fn set_default_cursor_style(&mut self, style: CursorVisualStyle) -> Result<(), Error> {
+        self.set_option(
+            ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE,
+            &style.to_raw(),
+        )
+    }
+
     /// Set the default foreground, dropping any color the program set over it.
     pub fn reset_foreground(&mut self, color: RgbColor) -> Result<(), Error> {
         self.reset_dynamic_color(
@@ -769,6 +788,14 @@ impl Terminal {
     /// The default background in effect, including one set with OSC 11.
     pub fn background(&self) -> Result<Option<RgbColor>, Error> {
         self.color(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND)
+    }
+
+    /// The cursor color a program set over the default.
+    pub fn cursor_color_override(&self) -> Option<RgbColor> {
+        let color = |data| self.color(data).ok().flatten();
+        let effective = color(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_COLOR_CURSOR);
+        let default = color(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_COLOR_CURSOR_DEFAULT);
+        effective.filter(|_| effective != default)
     }
 
     fn color(&self, data: ffi::GhosttyTerminalData) -> Result<Option<RgbColor>, Error> {
@@ -2162,7 +2189,7 @@ impl KeyReporting {
     }
 
     pub fn reports_all_keys(self) -> bool {
-        self.kitty_flags & ffi::GHOSTTY_KITTY_KEY_REPORT_ALL as u8 != 0
+        self.kitty_flags & KITTY_REPORT_ALL_KEYS != 0
     }
 }
 

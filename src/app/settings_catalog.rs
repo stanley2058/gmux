@@ -185,6 +185,14 @@ fn bool_setting_value(state: &AppState, path: ConfigFieldPath) -> Option<bool> {
             key: "confirm_close",
         } => Some(state.confirm_close),
         ConfigFieldPath::Section {
+            section: "ui.bell",
+            key: "visual",
+        } => Some(state.bell_config.visual),
+        ConfigFieldPath::Section {
+            section: "ui.bell",
+            key: "host",
+        } => Some(state.bell_config.host),
+        ConfigFieldPath::Section {
             section: "ui",
             key: "prompt_new_tab_name",
         } => Some(state.prompt_new_tab_name),
@@ -756,7 +764,14 @@ mod tests {
         let mut state = AppState::test_new();
         let expected = [
             (SettingsPage::Theme, &["theme", "custom colors"] as &[&str]),
-            (SettingsPage::Notifications, &["notification popups"]),
+            (
+                SettingsPage::Notifications,
+                &[
+                    "notification popups",
+                    "mark tabs that ring",
+                    "ring the outer terminal",
+                ],
+            ),
             (
                 SettingsPage::Terminal,
                 &[

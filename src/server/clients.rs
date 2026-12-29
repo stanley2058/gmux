@@ -50,6 +50,8 @@ pub(crate) struct ClientConnection {
     pub(crate) debug_timing: Option<ClientDebugTiming>,
     /// Last host mouse capture mode sent to this client.
     pub(crate) host_mouse_capture_active: Option<bool>,
+    /// Last state of the outer terminal this client was told to apply.
+    pub(crate) host_state: crate::host_state::HostState,
     /// Temporary files staged from this client's local clipboard image pastes.
     pub(crate) staged_clipboard_files: Vec<PathBuf>,
     /// Channels for sending framed ServerMessage data to the client writer thread.
@@ -108,6 +110,7 @@ impl ClientConnection {
             graphics_surface_reset_pending: false,
             debug_timing: None,
             host_mouse_capture_active: None,
+            host_state: crate::host_state::HostState::default(),
             staged_clipboard_files: Vec::new(),
             writer,
         }

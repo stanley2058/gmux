@@ -26,16 +26,19 @@ use crate::pty::actor::{
 use crate::render_signal::RenderSignal;
 
 mod compression;
+mod effects;
 mod environment;
 mod foreground;
 mod input;
 mod kitty_keyboard;
+mod kitty_notification;
 mod osc;
 mod render_hold;
 mod shutdown;
 mod state;
 mod terminal;
 
+pub(crate) use self::effects::PaneAlert;
 pub(crate) use self::environment::resolve_pane_term;
 use self::environment::{apply_pane_terminal_env, normalized_pane_term};
 use self::render_hold::HoldWatch;
@@ -99,6 +102,11 @@ fn pty_read_handler(
                     }
                 }
             });
+        }
+        for alert in result.alerts {
+            if let Err(err) = events.try_send(AppEvent::PaneAlert { pane_id, alert }) {
+                debug!(pane = pane_id.raw(), %err, "dropped an alert");
+            }
         }
         for content in result.clipboard_writes {
             if let Err(err) = events.try_send(AppEvent::ClipboardWrite { content }) {
@@ -1224,8 +1232,8 @@ impl PaneRuntime {
             .encode_terminal_key(key, self.keyboard_protocol())
     }
 
-    pub fn key_reporting(&self) -> crate::ghostty::KeyReporting {
-        self.terminal.key_reporting()
+    pub fn host_state(&self) -> crate::host_state::HostState {
+        self.terminal.host_state()
     }
 
     pub async fn send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::SendError<Bytes>> {
@@ -1245,16 +1253,21 @@ impl PaneRuntime {
     }
 
     pub async fn send_paste(&self, text: String) -> Result<(), mpsc::error::SendError<Bytes>> {
+        self.send_bytes(self.paste_payload(text)).await
+    }
+
+    /// What a terminal sends when `text` is pasted into this pane.
+    pub fn paste_payload(&self, text: String) -> Bytes {
         let bracketed = self
             .input_state()
-            .map(|state| state.bracketed_paste)
-            .unwrap_or(false);
-        let payload = if bracketed {
+            .is_some_and(|state| state.bracketed_paste);
+        Bytes::from(if bracketed {
             format!("\x1b[200~{text}\x1b[201~")
         } else {
-            text
-        };
-        self.send_bytes(Bytes::from(payload)).await
+            // Enter sends a carriage return. Programs that read keys instead of
+            // lines take a line feed for Ctrl+J.
+            text.replace("\r\n", "\r").replace('\n', "\r")
+        })
     }
 
     pub fn try_send_focus_event(&self, event: crate::ghostty::FocusEvent) -> bool {
@@ -2035,6 +2048,15 @@ mod tests {
                 modify_other_keys: true,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn unbracketed_paste_sends_carriage_returns() {
+        let (runtime, _rx) = PaneRuntime::test_with_channel(20, 5);
+        let paste = || runtime.paste_payload("one\r\ntwo\nthree\r".to_string());
+        assert_eq!(&paste()[..], b"one\rtwo\rthree\r");
+        runtime.test_process_pty_bytes(b"\x1b[?2004h");
+        assert_eq!(&paste()[..], b"\x1b[200~one\r\ntwo\nthree\r\x1b[201~");
     }
 
     #[tokio::test]

@@ -491,6 +491,12 @@ pub enum ServerMessage {
         /// Session display name, or "default" for the default session.
         name: String,
     },
+
+    /// Ring the bell of the outer terminal.
+    Bell,
+
+    /// What the outer terminal should show for the focused pane.
+    HostState(crate::host_state::HostState),
 }
 
 // ---------------------------------------------------------------------------

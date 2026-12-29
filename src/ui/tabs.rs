@@ -56,10 +56,15 @@ fn truncate_label(text: &str, max_width: u16) -> String {
     format!("{prefix}…")
 }
 
+fn tab_wants_attention(tab: &Tab) -> bool {
+    tab.panes.values().any(|pane| !pane.seen)
+}
+
 fn tab_bar_label(tab: &Tab) -> String {
+    let mark = if tab_wants_attention(tab) { "• " } else { "" };
     match &tab.custom_name {
-        Some(name) => format!("{}: {}", tab.number, name),
-        None => tab.number.to_string(),
+        Some(name) => format!("{mark}{}: {}", tab.number, name),
+        None => format!("{mark}{}", tab.number),
     }
 }
 
@@ -516,6 +521,8 @@ pub(super) fn render_tab_bar(
             } else {
                 base.add_modifier(Modifier::BOLD)
             }
+        } else if tab_wants_attention(tab) {
+            Style::default().fg(p.peach).bg(p.surface0)
         } else if tab.is_auto_named() {
             Style::default()
                 .fg(p.overlay0)
@@ -603,6 +610,16 @@ mod tests {
         let ws = crate::workspace::Workspace::test_new("test");
 
         assert_eq!(tab_width(&ws.tabs[0]), 3);
+    }
+
+    #[test]
+    fn a_tab_that_wants_attention_is_marked() {
+        let mut ws = crate::workspace::Workspace::test_new("test");
+        let root = ws.tabs[0].root_pane;
+        ws.tabs[0].panes.get_mut(&root).unwrap().seen = false;
+
+        assert_eq!(tab_bar_label(&ws.tabs[0]), "• 1");
+        assert_eq!(tab_width(&ws.tabs[0]), 5);
     }
 
     #[test]
