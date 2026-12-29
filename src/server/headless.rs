@@ -173,6 +173,10 @@ const LATENCY_BACKGROUND_RENDER_INTERVAL: Duration = Duration::from_millis(100);
 const LATENCY_OPPORTUNISTIC_PATCH_BUDGET: Duration = Duration::from_millis(2);
 /// Keep continuous input bursts from monopolizing the loop and starving render.
 const PRIORITY_INPUT_DRAIN_LIMIT: usize = 64;
+/// API and client producers can refill their queues while they are drained, so
+/// yield to input and rendering between batches. Leftovers wake the loop again.
+const EXTERNAL_EVENT_DRAIN_LIMIT: usize = 64;
+const EXTERNAL_EVENT_DRAIN_BUDGET: Duration = Duration::from_millis(4);
 
 // ---------------------------------------------------------------------------
 // Headless server
@@ -1402,15 +1406,26 @@ impl HeadlessServer {
         )
     }
 
-    /// Drains server events from the dedicated channel.
+    /// Drains a bounded batch of server events from the dedicated channel.
     ///
     /// Returns true if any input was processed (requiring a re-render).
     fn drain_server_events(&mut self) -> bool {
+        let started = Instant::now();
         let mut changed = false;
-        while let Ok(ev) = self.server_event_rx.try_recv() {
+        for _ in 0..EXTERNAL_EVENT_DRAIN_LIMIT {
+            let Ok(ev) = self.server_event_rx.try_recv() else {
+                break;
+            };
             changed |= self.handle_server_event(ev);
+            if self.should_yield_external_drain(started) {
+                break;
+            }
         }
         changed
+    }
+
+    fn should_yield_external_drain(&self, started: Instant) -> bool {
+        !self.server_input_rx.is_empty() || started.elapsed() >= EXTERNAL_EVENT_DRAIN_BUDGET
     }
 
     fn terminal_id_by_string(&self, terminal_id: &str) -> Option<crate::terminal::TerminalId> {
@@ -1597,17 +1612,11 @@ impl HeadlessServer {
             .1
     }
 
+    /// Handles every event queued so far. Events that arrive meanwhile wait for
+    /// the next batch, so a busy producer cannot hold the loop here.
     fn drain_all_internal_events_with_forwarding(&mut self) -> bool {
-        let mut changed = false;
-        loop {
-            let (had_event, batch_changed) =
-                self.drain_internal_events_with_forwarding_up_to(crate::app::APP_EVENT_DRAIN_LIMIT);
-            changed |= batch_changed;
-            if !had_event {
-                break;
-            }
-        }
-        changed
+        self.drain_internal_events_with_forwarding_up_to(self.app.event_rx.len())
+            .1
     }
 
     fn drain_internal_events_with_forwarding_up_to(&mut self, limit: usize) -> (bool, bool) {
@@ -2210,10 +2219,28 @@ impl HeadlessServer {
     /// Drains API requests with shutdown awareness.
     ///
     /// During shutdown, remaining requests get a `server_unavailable` error.
+    /// Otherwise this handles one bounded batch.
     fn drain_api_requests_with_shutdown_check(&mut self) -> bool {
+        if self.shutting_down {
+            while let Ok(msg) = self.app.api_rx.try_recv() {
+                self.handle_api_request_with_shutdown_check(msg);
+            }
+            return false;
+        }
+
+        let started = Instant::now();
         let mut changed = false;
-        while let Ok(msg) = self.app.api_rx.try_recv() {
+        for _ in 0..EXTERNAL_EVENT_DRAIN_LIMIT {
+            let Ok(msg) = self.app.api_rx.try_recv() else {
+                break;
+            };
             changed |= self.handle_api_request_with_shutdown_check(msg);
+            if self.shutting_down
+                || self.app.state.should_quit
+                || self.should_yield_external_drain(started)
+            {
+                break;
+            }
         }
         changed
     }
@@ -3943,6 +3970,85 @@ mod tests {
             ServerMessage::ServerShutdown { reason } => reason,
             other => panic!("expected shutdown, got {other:?}"),
         }
+    }
+
+    fn queue_ping_requests(server: &mut HeadlessServer, count: usize) {
+        let (api_tx, api_rx) = mpsc::unbounded_channel();
+        for i in 0..count {
+            let (respond_to, _) = std::sync::mpsc::channel();
+            api_tx
+                .send(api::ApiRequestMessage {
+                    request: api::schema::Request {
+                        id: format!("flood_{i}"),
+                        method: api::schema::Method::Ping(api::schema::PingParams::default()),
+                    },
+                    respond_to,
+                })
+                .unwrap();
+        }
+        server.app.api_rx = api_rx;
+    }
+
+    fn queue_priority_input(server: &HeadlessServer) {
+        server
+            .server_input_tx
+            .send(ServerEvent::ClientInput {
+                client_id: 1,
+                data: b"x".to_vec(),
+                received_at: Instant::now(),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn api_drain_leaves_a_flood_for_later_ticks() {
+        let mut server = test_headless_server();
+        let queued = EXTERNAL_EVENT_DRAIN_LIMIT * 3;
+        queue_ping_requests(&mut server, queued);
+
+        server.drain_api_requests_with_shutdown_check();
+
+        assert!(server.app.api_rx.len() >= queued - EXTERNAL_EVENT_DRAIN_LIMIT);
+        assert!(server.app.api_rx.len() < queued);
+    }
+
+    #[test]
+    fn api_drain_yields_to_waiting_input_after_one_request() {
+        let mut server = test_headless_server();
+        queue_ping_requests(&mut server, 10);
+        queue_priority_input(&server);
+
+        server.drain_api_requests_with_shutdown_check();
+
+        assert_eq!(server.app.api_rx.len(), 9);
+    }
+
+    #[test]
+    fn api_drain_answers_everything_during_shutdown() {
+        let mut server = test_headless_server();
+        queue_ping_requests(&mut server, EXTERNAL_EVENT_DRAIN_LIMIT * 3);
+        queue_priority_input(&server);
+        server.shutting_down = true;
+
+        server.drain_api_requests_with_shutdown_check();
+
+        assert!(server.app.api_rx.is_empty());
+    }
+
+    #[test]
+    fn server_event_drain_yields_to_waiting_input_after_one_event() {
+        let mut server = test_headless_server();
+        for client_id in 100..110 {
+            server
+                .server_event_tx
+                .try_send(ServerEvent::ClientDisconnected { client_id })
+                .unwrap();
+        }
+        queue_priority_input(&server);
+
+        server.drain_server_events();
+
+        assert_eq!(server.server_event_rx.len(), 9);
     }
 
     #[test]
