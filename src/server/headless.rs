@@ -1873,9 +1873,9 @@ impl HeadlessServer {
     fn detach_other_clients(&mut self, client_id: u64) {
         let others = self
             .clients
-            .iter()
-            .filter(|(id, client)| **id != client_id && client.is_attached())
-            .map(|(id, _)| *id)
+            .keys()
+            .copied()
+            .filter(|other| *other != client_id)
             .collect::<Vec<_>>();
         for other in others {
             info!(client_id = other, by = client_id, "detaching client");
@@ -1936,6 +1936,9 @@ impl HeadlessServer {
         terminal_id: String,
         takeover: bool,
     ) -> bool {
+        if !self.clients.contains_key(&client_id) {
+            return false;
+        }
         if self.is_read_only(client_id) {
             warn!(client_id, "ignored terminal attach from a read-only client");
             return false;
@@ -2270,7 +2273,12 @@ impl HeadlessServer {
                     extension = %extension,
                     "client clipboard image received"
                 );
-                if self.is_read_only(client_id) {
+                // The rest of an image can arrive after its sender was detached.
+                let accepts_input = self
+                    .clients
+                    .get(&client_id)
+                    .is_some_and(|client| !client.read_only && !client.pending_terminal_attach);
+                if !accepts_input {
                     return false;
                 }
                 match self.write_client_clipboard_image(client_id, &extension, &data) {

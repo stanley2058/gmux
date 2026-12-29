@@ -3427,6 +3427,55 @@ fn attaching_can_detach_a_client_of_a_single_terminal() {
 }
 
 #[test]
+fn a_detached_client_can_neither_attach_nor_paste() {
+    let mut server = test_headless_server();
+    let terminal_id = crate::terminal::TerminalId::alloc();
+    server.app.state.terminals.insert(
+        terminal_id.clone(),
+        crate::terminal::TerminalState::new(terminal_id.clone(), "/tmp".into()),
+    );
+    show_terminal_in_a_session(&mut server, &terminal_id);
+    let (writer, control, _render) = test_client_writer();
+    server.handle_server_event(ServerEvent::ClientConnected {
+        client_id: 1,
+        cols: 80,
+        rows: 24,
+        cell_width_px: 0,
+        cell_height_px: 0,
+        render_encoding: RenderEncoding::SemanticFrame,
+        keybindings: None,
+        direct_attach_requested: true,
+        options: Default::default(),
+        writer,
+    });
+    let pending = ConnectedClient {
+        id: 1,
+        control,
+        _render,
+    };
+    let options = crate::protocol::AttachOptions {
+        read_only: false,
+        detach_others: true,
+    };
+    let _last = connect_client(&mut server, 2, (100, 30), options);
+    assert!(pending.was_told_to_detach());
+
+    server.handle_server_event(ServerEvent::ClientAttachTerminal {
+        client_id: pending.id,
+        terminal_id: terminal_id.to_string(),
+        takeover: true,
+    });
+    assert!(server.terminal_attach_owners.is_empty());
+    assert!(
+        !server.handle_server_event(ServerEvent::ClientClipboardImage {
+            client_id: pending.id,
+            extension: "png".into(),
+            data: b"image".to_vec(),
+        })
+    );
+}
+
+#[test]
 fn a_client_of_a_single_terminal_hears_its_bell() {
     let mut server = test_headless_server();
     let app = connect_client(&mut server, 1, (100, 30), Default::default());
