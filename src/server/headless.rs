@@ -3146,7 +3146,7 @@ impl HeadlessServer {
 
         let encode_graphics =
             allow_graphics && self.app.state.kitty_graphics_enabled && cell_size.is_known();
-        let mut graphics = Vec::new();
+        let mut graphics = crate::kitty_graphics::GraphicsCommands::default();
         let mut graphics_base = None;
         let mut graphics_us = None;
         if encode_graphics
@@ -3156,15 +3156,16 @@ impl HeadlessServer {
             let graphics_started = Instant::now();
             let mut next_cache = client.graphics_cache.clone();
             if client.graphics_surface_reset_pending || !encode_graphics {
-                graphics = next_cache.clear_bytes();
+                graphics = next_cache.clear_bytes().into();
             }
             if encode_graphics {
-                graphics.extend(crate::kitty_graphics::encode_local_pane_graphics(
+                crate::kitty_graphics::local_pane_graphics(
                     &self.app.state,
                     &self.app.terminal_runtimes,
                     cell_size,
                     &mut next_cache,
-                ));
+                    &mut graphics,
+                );
                 graphics_us = Some(debug_duration_us(graphics_started.elapsed()));
                 crate::render_prof::duration(
                     "client_frame.graphics_encode",
@@ -3922,7 +3923,7 @@ mod tests {
                 80,
                 24,
             )),
-            graphics: Vec::new(),
+            graphics: Default::default(),
             images_shown: false,
             graphics_base: None,
             target_size: (80, 24),
@@ -4080,7 +4081,33 @@ mod tests {
 
     #[test]
     fn giving_up_without_a_session_keeps_the_saved_one() {
-        let (result, saved) = run_until_it_gives_up(Vec::new(), "old");
+        let gave_up = run_until_it_gives_up(Vec::new(), "old", |server| {
+            server.injected_panics.events = u32::MAX;
+        });
+
+        assert!(gave_up.result.is_err());
+        assert_eq!(gave_up.session_file, "old");
+    }
+
+    #[test]
+    fn a_client_watching_failing_frames_does_not_replace_the_saved_session() {
+        let gave_up = run_until_it_gives_up(Vec::new(), "old", |server| {
+            server.injected_panics.events = 1;
+            server.injected_panics.renders = u32::MAX;
+            let (writer, _control, _render) = test_client_writer();
+            server.clients.insert(
+                1,
+                ClientConnection::new(
+                    (80, 24),
+                    crate::kitty_graphics::HostCellSize::default(),
+                    crate::terminal_theme::TerminalTheme::default(),
+                    None,
+                    1,
+                    RenderEncoding::SemanticFrame,
+                    Some(writer),
+                ),
+            );
+        });
 
         assert!(result.is_err());
         assert_eq!(saved, "old");

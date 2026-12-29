@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 #[cfg(not(test))]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine;
 use ratatui::layout::Rect;
@@ -123,6 +123,56 @@ struct ClippedPlacement {
     y_offset: u32,
 }
 
+/// Kitty graphics commands for the outer terminal. Uploads keep the raw pixels,
+/// so that encoding megabytes is left to whoever writes the commands.
+#[derive(Debug, Default)]
+pub(crate) struct GraphicsCommands {
+    uploads: Vec<Upload>,
+    /// Encoded commands after the last upload.
+    encoded: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct Upload {
+    /// Encoded commands between the previous upload and this one.
+    encoded_before: Vec<u8>,
+    control: String,
+    pixels: Arc<Vec<u8>>,
+}
+
+impl GraphicsCommands {
+    fn upload(&mut self, control: String, pixels: Arc<Vec<u8>>) {
+        self.uploads.push(Upload {
+            encoded_before: std::mem::take(&mut self.encoded),
+            control,
+            pixels,
+        });
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for upload in &self.uploads {
+            bytes.extend_from_slice(&upload.encoded_before);
+            encode_kitty_data(&mut bytes, &upload.control, &upload.pixels);
+        }
+        bytes.extend_from_slice(&self.encoded);
+        bytes
+    }
+}
+
+impl From<Vec<u8>> for GraphicsCommands {
+    fn from(encoded: Vec<u8>) -> Self {
+        Self {
+            uploads: Vec::new(),
+            encoded,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub(crate) struct HostGraphicsCache {
     images: HashMap<u32, ImageSignature>,
@@ -166,7 +216,9 @@ pub(crate) fn paint_local_pane_graphics(
     let cache = LOCAL_HOST_GRAPHICS.get_or_init(|| Mutex::new(HostGraphicsCache::default()));
     let mut bytes = Vec::new();
     if let Ok(mut cache) = cache.lock() {
-        bytes = encode_local_pane_graphics(app, terminal_runtimes, cell_size, &mut cache);
+        let mut commands = GraphicsCommands::default();
+        local_pane_graphics(app, terminal_runtimes, cell_size, &mut cache, &mut commands);
+        bytes = commands.encode();
     }
     if bytes.is_empty() {
         return Ok(());
@@ -182,12 +234,13 @@ pub(crate) fn paint_local_pane_graphics(
     stdout.flush()
 }
 
-pub(crate) fn encode_local_pane_graphics(
+pub(crate) fn local_pane_graphics(
     app: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
     cell_size: HostCellSize,
     cache: &mut HostGraphicsCache,
-) -> Vec<u8> {
+    commands: &mut GraphicsCommands,
+) {
     let mode_ok = app.mode == Mode::Terminal;
     let cell_ok = cell_size.is_known();
     tracing::debug!(
@@ -208,7 +261,8 @@ pub(crate) fn encode_local_pane_graphics(
             },
             "paint_local_pane_graphics early return"
         );
-        return cache.clear_bytes();
+        commands.encoded.extend(cache.clear_bytes());
+        return;
     }
 
     let view_key = active_view_key(app);
@@ -220,10 +274,9 @@ pub(crate) fn encode_local_pane_graphics(
         "collect_visible_placements result"
     );
 
-    let mut bytes = Vec::new();
     let view_changed = cache.update_view(view_key);
-    encode_graphics_update(
-        &mut bytes,
+    update_graphics(
+        commands,
         &placements,
         view_changed,
         &mut cache.images,
@@ -231,12 +284,10 @@ pub(crate) fn encode_local_pane_graphics(
     );
     tracing::debug!(
         placements = placements.len(),
-        bytes = bytes.len(),
         cell_width_px = cell_size.width_px,
         cell_height_px = cell_size.height_px,
         "painting kitty graphics placements"
     );
-    bytes
 }
 
 pub(crate) fn has_visible_pane_graphics(
@@ -285,8 +336,8 @@ pub(crate) fn has_visible_pane_graphics(
     false
 }
 
-fn encode_graphics_update(
-    bytes: &mut Vec<u8>,
+fn update_graphics(
+    commands: &mut GraphicsCommands,
     placements: &[HostPlacement],
     view_changed: bool,
     host_images: &mut HashMap<u32, ImageSignature>,
@@ -320,7 +371,7 @@ fn encode_graphics_update(
         match host_images.get(&host_id).copied() {
             Some(existing) if existing == image_signature => {}
             Some(_) => {
-                encode_delete_image(bytes, host_id);
+                encode_delete_image(&mut commands.encoded, host_id);
                 host_placements.retain(|(image_id, placement_id), _| {
                     if *image_id == host_id {
                         current_placements.remove(&(*image_id, *placement_id));
@@ -329,13 +380,13 @@ fn encode_graphics_update(
                         true
                     }
                 });
-                if !encode_upload_image(bytes, placement, format_code, host_id) {
+                if !upload_image(commands, placement, format_code, host_id) {
                     continue;
                 }
                 host_images.insert(host_id, image_signature);
             }
             None => {
-                if !encode_upload_image(bytes, placement, format_code, host_id) {
+                if !upload_image(commands, placement, format_code, host_id) {
                     continue;
                 }
                 host_images.insert(host_id, image_signature);
@@ -349,7 +400,7 @@ fn encode_graphics_update(
             Some(existing) if !view_changed && *existing == placement_signature => {}
             Some(existing) => {
                 encode_display_placement(
-                    bytes,
+                    &mut commands.encoded,
                     clipped,
                     host_id,
                     host_placement_id,
@@ -359,7 +410,7 @@ fn encode_graphics_update(
             }
             None => {
                 encode_display_placement(
-                    bytes,
+                    &mut commands.encoded,
                     clipped,
                     host_id,
                     host_placement_id,
@@ -378,10 +429,10 @@ fn encode_graphics_update(
         stale_placements.push(*key);
     }
     for (host_id, host_placement_id) in stale_placements {
-        encode_delete_placement(bytes, host_id, host_placement_id);
+        encode_delete_placement(&mut commands.encoded, host_id, host_placement_id);
         host_placements.remove(&(host_id, host_placement_id));
     }
-    delete_excess_idle_images(bytes, host_images, host_placements);
+    delete_excess_idle_images(&mut commands.encoded, host_images, host_placements);
 }
 
 fn delete_excess_idle_images(
@@ -572,8 +623,8 @@ fn encode_delete_placement(out: &mut Vec<u8>, host_id: u32, host_placement_id: u
     );
 }
 
-fn encode_upload_image(
-    out: &mut Vec<u8>,
+fn upload_image(
+    commands: &mut GraphicsCommands,
     placement: &HostPlacement,
     format_code: u32,
     host_id: u32,
@@ -586,7 +637,7 @@ fn encode_upload_image(
         "a=t,t=d,f={format_code},s={},v={},i={host_id},q=2",
         placement.placement.image_width, placement.placement.image_height,
     );
-    encode_kitty_data(out, &control, &placement.placement.data);
+    commands.upload(control, placement.placement.data.clone());
     true
 }
 
@@ -842,10 +893,26 @@ fn encode_kitty_data(out: &mut Vec<u8>, control: &str, data: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use crate::ghostty::KittyPlacementRenderInfo;
+
+    fn encode_graphics_update(
+        bytes: &mut Vec<u8>,
+        placements: &[HostPlacement],
+        view_changed: bool,
+        host_images: &mut HashMap<u32, ImageSignature>,
+        host_placements: &mut HashMap<(u32, u32), PlacementSignature>,
+    ) {
+        let mut commands = GraphicsCommands::default();
+        update_graphics(
+            &mut commands,
+            placements,
+            view_changed,
+            host_images,
+            host_placements,
+        );
+        bytes.extend(commands.encode());
+    }
 
     fn test_placement(viewport_col: i32, viewport_row: i32) -> HostPlacement {
         HostPlacement {

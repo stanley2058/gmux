@@ -4,14 +4,22 @@ use std::cell::RefCell;
 use std::collections::hash_map::{DefaultHasher, Entry};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use super::{ffi, Error, GhosttyResultExt, KittyImageFormat};
 
-/// Fingerprints of the images on screen by image ID, each with the generation
-/// it was computed for. Hashing megabytes on every render would be too slow.
+/// What is known about the images on screen, by image ID. Hashing megabytes on
+/// every render would be too slow.
 #[derive(Debug, Default)]
-pub(super) struct KittyFingerprints(RefCell<HashMap<u32, (u64, u64)>>);
+pub(super) struct KittyFingerprints(RefCell<HashMap<u32, KnownImage>>);
+
+#[derive(Debug)]
+struct KnownImage {
+    generation: u64,
+    fingerprint: u64,
+    /// The last copy, for as long as a client still has to receive it.
+    copy: Weak<Vec<u8>>,
+}
 
 /// The pixels of the images in one listing. An image drawn as Unicode
 /// placeholders has a placement for each row, and they all share one copy.
@@ -46,10 +54,16 @@ impl KittyPixels<'_> {
         let generation = generation(image)?;
         let mut known = self.fingerprints.0.borrow_mut();
         let fingerprint = match known.entry(image_id) {
-            Entry::Occupied(entry) if entry.get().0 == generation => entry.get().1,
+            Entry::Occupied(entry) if entry.get().generation == generation => {
+                entry.get().fingerprint
+            }
             entry => {
                 let fingerprint = fingerprint(pixels, size, format);
-                entry.insert_entry((generation, fingerprint));
+                entry.insert_entry(KnownImage {
+                    generation,
+                    fingerprint,
+                    copy: Weak::new(),
+                });
                 fingerprint
             }
         };
@@ -60,7 +74,18 @@ impl KittyPixels<'_> {
     pub(super) fn copy(&mut self, image_id: u32, pixels: &[u8]) -> Arc<Vec<u8>> {
         self.copies
             .entry(image_id)
-            .or_insert_with(|| Arc::new(pixels.to_vec()))
+            .or_insert_with(|| {
+                let mut known = self.fingerprints.0.borrow_mut();
+                let known = known.get_mut(&image_id);
+                if let Some(copy) = known.as_ref().and_then(|known| known.copy.upgrade()) {
+                    return copy;
+                }
+                let copy = Arc::new(pixels.to_vec());
+                if let Some(known) = known {
+                    known.copy = Arc::downgrade(&copy);
+                }
+                copy
+            })
             .clone()
     }
 
@@ -121,6 +146,21 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_is_reused_only_while_it_is_held_and_current() {
+        let mut terminal = terminal();
+        let mut pixels = vec![1u8; 100 * 100 * 4];
+        send(&mut terminal, "a=T,i=7,p=1,q=2", &pixels);
+        let held = terminal.kitty_image_placements().unwrap().remove(0).data;
+        let again = terminal.kitty_image_placements().unwrap().remove(0).data;
+        assert!(std::sync::Arc::ptr_eq(&held, &again));
+
+        pixels[0] = 9;
+        send(&mut terminal, "a=T,i=7,p=1,q=2", &pixels);
+        let changed = terminal.kitty_image_placements().unwrap().remove(0).data;
+        assert_eq!(*changed, pixels);
+    }
+
+    #[test]
     fn a_single_changed_pixel_changes_the_fingerprint() {
         let mut terminal = terminal();
         let mut pixels = vec![1u8; 100 * 100 * 4];
@@ -165,7 +205,7 @@ mod tests {
         let pixels = [1u8, 2, 3, 255];
         // SAFETY: the name is a valid C string and the buffer covers its length.
         unsafe {
-            let mode = libc::S_IRUSR | libc::S_IWUSR;
+            let mode: libc::c_uint = 0o600;
             let fd = libc::shm_open(name.as_ptr(), libc::O_CREAT | libc::O_RDWR, mode);
             assert!(fd >= 0);
             assert_eq!(libc::ftruncate(fd, pixels.len() as libc::off_t), 0);

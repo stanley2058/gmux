@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tracing::error;
 
-use crate::kitty_graphics::HostGraphicsCache;
+use crate::kitty_graphics::{GraphicsCommands, HostGraphicsCache};
 use crate::protocol::{
     self, FrameData, FrameDebugTiming, RenderEncoding, ServerMessage, MAX_FRAME_SIZE,
     MAX_GRAPHICS_FRAME_SIZE,
@@ -52,8 +52,8 @@ pub(crate) struct ControlSendError;
 #[derive(Debug)]
 pub(crate) struct RenderJob {
     pub(crate) frame: Arc<FrameData>,
-    /// Kitty graphics protocol bytes to apply with the frame.
-    pub(crate) graphics: Vec<u8>,
+    /// Kitty graphics to apply with the frame.
+    pub(crate) graphics: GraphicsCommands,
     /// Whether the client shows Kitty images once `graphics` is applied.
     pub(crate) images_shown: bool,
     /// Set when `graphics` assumes the client has received everything before it.
@@ -452,7 +452,7 @@ mod tests {
     fn job(frame: &Arc<FrameData>) -> RenderJob {
         RenderJob {
             frame: frame.clone(),
-            graphics: Vec::new(),
+            graphics: GraphicsCommands::default(),
             images_shown: false,
             graphics_base: None,
             target_size: (frame.width, frame.height),
@@ -493,7 +493,7 @@ mod tests {
 
             receiver.render_state.inject_panics(1);
             let mut changed = job(&frame(&["ab", "xd"]));
-            changed.graphics = b"image".to_vec();
+            changed.graphics = b"image".to_vec().into();
             writer.render.publish(changed).unwrap();
             match decode(receiver.recv().unwrap()) {
                 ServerMessage::Frame(update) => {
@@ -617,7 +617,7 @@ mod tests {
         let (writer, mut receiver) = ClientWriter::channel(RenderEncoding::SemanticFrame);
         let screen = frame(&["a"]);
         let mut first = job(&screen);
-        first.graphics = b"upload".to_vec();
+        first.graphics = b"upload".to_vec().into();
         first.graphics_base = Some(GraphicsBase {
             cache: HostGraphicsCache::default(),
             surface_reset_pending: true,
@@ -627,7 +627,7 @@ mod tests {
         let base = writer.render.revoke_unsent_graphics().unwrap();
         assert!(base.surface_reset_pending);
         let mut second = job(&screen);
-        second.graphics = b"upload and place".to_vec();
+        second.graphics = b"upload and place".to_vec().into();
         second.graphics_base = Some(base);
         writer.render.publish(second).unwrap();
 
@@ -647,7 +647,7 @@ mod tests {
                 .into_bytes();
             let (writer, mut receiver) = ClientWriter::channel(encoding);
             let mut large = job(&frame(&["text"]));
-            large.graphics = graphics.clone();
+            large.graphics = graphics.clone().into();
             writer.render.publish(large).unwrap();
 
             let sent = receiver.recv().unwrap();
@@ -684,7 +684,7 @@ mod tests {
             writer.render.publish(job(&screen)).unwrap();
             receiver.recv().unwrap();
             let mut graphics = job(&screen);
-            graphics.graphics = b"graphics".to_vec();
+            graphics.graphics = b"graphics".to_vec().into();
             writer.render.publish(graphics).unwrap();
             let sent = match decode(receiver.recv().unwrap()) {
                 ServerMessage::Frame(update) => update.graphics,

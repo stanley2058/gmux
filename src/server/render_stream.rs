@@ -75,8 +75,9 @@ impl ClientRenderState {
         let seq = self.seq + 1;
         let allow_scroll =
             !std::mem::replace(&mut self.images_shown, images_shown) && !images_shown;
+        let graphics = graphics.encode();
         crate::render_prof::counter("prepare_frame.graphics.bytes", graphics.len() as u64);
-        let (graphics, mut more_graphics) = split_graphics(graphics);
+        let (graphics, mut more_graphics) = split_graphics(&graphics);
 
         let mut set_prepare_time = || {
             if let Some(timing) = &mut debug_timing {
