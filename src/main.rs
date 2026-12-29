@@ -152,6 +152,8 @@ const DEFAULT_CONFIG: &str = r##"# gmux configuration
 # swap_pane_previous = "prefix+{" # tmux-style swap-pane -U
 # swap_pane_next = "prefix+}"     # tmux-style swap-pane -D
 # last_pane = ""          # optional, unset by default; bind e.g. "prefix+tab" for global back-and-forth
+# break_pane = ""         # optional, bind e.g. "prefix+!" to move the pane to a new tab
+# synchronize_panes = ""  # optional; type into every pane of the tab at once
 # split_vertical = ["prefix+percent", "prefix+v"]
 # split_horizontal = ["prefix+double_quote", "prefix+minus"]
 # close_pane = "prefix+x"
@@ -366,34 +368,11 @@ fn main() -> io::Result<()> {
         println!("       gmux attach [-t name]");
         println!("       gmux --session <name> [options]");
         println!("       gmux --remote <ssh-target> [--session <name>]");
-        println!("       gmux ls [--json]");
-        println!("       gmux kill-session [-t name] [--json]");
-        println!("       gmux status [server|client] [--json]");
-        println!("       gmux session rename <old> <new> [--json]");
-        println!("       gmux detach");
-        println!("       gmux list-tabs");
-        println!("       gmux new-tab [-n name] [-c cwd] [--label TEXT]");
-        println!("       gmux select-tab [-t tab]");
-        println!("       gmux rename-tab [-t tab] <name>");
-        println!("       gmux kill-tab [-t tab]");
-        println!("       gmux capture-pane [-t pane] [-S lines|-] [-e|--ansi] [--raw]");
-        println!("       gmux select-pane [-L|-R|-U|-D|-t pane]");
-        println!("       gmux resize-pane [-L|-R|-U|-D [N]]");
-        println!("       gmux send-text [-t pane] <text>");
-        println!("       gmux send-keys [-t pane] <key> [key ...]");
-        println!("       gmux split-pane [-t pane] [-h|-v] [command ...]");
-        println!("       gmux pane popup <pane_id> [options] [command ...]");
-        println!("       gmux kill-pane [-t pane]");
-        println!("       gmux server stop");
-        println!("       gmux server live-handoff [options]");
-        println!("       gmux server reload-config");
-        println!("       gmux terminal attach <terminal_id> [--takeover]");
-        println!("       gmux wait output <pane_id> --match <text> [options]");
-        println!("       gmux completions <bash|zsh|fish>");
-        println!("       gmux config <subcommand> ...");
-        println!("       gmux tab <subcommand> ...");
-        println!("       gmux pane <subcommand> ...");
-        println!("       gmux session <subcommand> ...");
+        for command in cli::spec::PUBLIC_COMMANDS {
+            if command.path.len() == 1 && !matches!(command.path[0], "new" | "attach") {
+                println!("       {}", command.usage);
+            }
+        }
         println!();
         println!("Common commands:");
         for (command, description) in [
@@ -414,6 +393,11 @@ fn main() -> io::Result<()> {
             ("gmux send-keys", "Send key names to a pane"),
             ("gmux split-pane", "Split the focused or targeted pane"),
             ("gmux kill-pane", "Close the focused or targeted pane"),
+            ("gmux swap-pane", "Swap two panes"),
+            ("gmux join-pane -s pane", "Move a pane next to another"),
+            ("gmux break-pane", "Move a pane to a new tab"),
+            ("gmux select-layout", "Arrange a tab's panes"),
+            ("gmux synchronize-panes", "Type into all panes of a tab"),
             (
                 "gmux status [server|client]",
                 "Show local client and running server status",
@@ -502,7 +486,7 @@ fn main() -> io::Result<()> {
         if arg.starts_with('-') && !known_flags.contains(&arg_name) {
             eprintln!("unknown option: {arg}");
             eprintln!("run 'gmux --help' for usage");
-            std::process::exit(1);
+            std::process::exit(2);
         }
         if !arg.starts_with('-')
             && !matches!(arg.as_str(), "client" | "remote-client-bridge")
@@ -510,7 +494,7 @@ fn main() -> io::Result<()> {
         {
             eprintln!("unknown command: {arg}");
             eprintln!("run 'gmux --help' for usage");
-            std::process::exit(1);
+            std::process::exit(2);
         }
     }
 

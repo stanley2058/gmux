@@ -667,6 +667,10 @@ fn help_commands_exit_successfully() {
         &["split-pane", "--help"],
         &["kill-pane", "-h"],
         &["detach", "-h"],
+        &["pane", "read", "--help"],
+        &["pane", "swap", "help"],
+        &["join-pane", "--help"],
+        &["wait", "output", "p_1", "--help"],
     ];
 
     for args in help_cases {
@@ -682,7 +686,74 @@ fn help_commands_exit_successfully() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        assert!(!output.stdout.is_empty(), "gmux {}", args.join(" "));
+        assert!(output.stderr.is_empty(), "gmux {}", args.join(" "));
     }
+}
+
+#[test]
+fn typing_mistakes_exit_with_two_and_report_on_stderr() {
+    for args in [
+        &["pane", "read", "p_1", "--nope"][..],
+        &["pane", "read", "p_1", "--source", "nope"],
+        &["capture-pane", "-t", "p_1", "-S", "many"],
+        &["kill-pane", "--nope"],
+        &["list-tabs", "extra"],
+        &["select-layout", "nope"],
+        &["swap-pane"],
+        &["pane", "nope"],
+        &["nope"],
+        &["--nope"],
+    ] {
+        let output = run_cli(Path::new("/nonexistent/gmux.sock"), args);
+        let line = args.join(" ");
+        assert_eq!(output.status.code(), Some(2), "gmux {line}");
+        assert!(output.stdout.is_empty(), "gmux {line}");
+        assert!(!output.stderr.is_empty(), "gmux {line}");
+    }
+}
+
+#[test]
+fn arrange_commands_work() {
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let socket_path = runtime_dir.join("gmux.sock");
+    let gmux = spawn_gmux(&config_home, &runtime_dir, &socket_path);
+    wait_for_socket(&socket_path, Duration::from_secs(5));
+    let cli = |line: &str| run_cli_json(&socket_path, &line.split(' ').collect::<Vec<_>>());
+    let tabs = || {
+        cli("tab list")["result"]["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tab| tab["label"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    create_tab_api(&socket_path, Some(&base), Some("work"), true);
+    cli("split-pane -t p_1 -h");
+    assert_eq!(cli("last-pane")["result"]["pane"]["pane_id"], "p_1");
+    assert_eq!(cli("resize-pane -Z")["result"]["tab"]["zoomed"], true);
+    assert_eq!(cli("pane zoom --off")["result"]["tab"]["zoomed"], false);
+    cli("swap-pane -t p_2");
+    cli("select-layout tiled");
+    assert_eq!(
+        cli("synchronize-panes on")["result"]["tab"]["synchronized"],
+        true
+    );
+
+    let broken = cli("break-pane -s p_2 -n logs");
+    assert_eq!(broken["result"]["tab"]["label"], "logs");
+    assert_eq!(tabs(), ["work", "logs"]);
+    assert_eq!(cli("last-tab")["result"]["tab"]["tab_id"], "t_1");
+    cli("move-tab -s t_2 -t 1");
+    assert_eq!(tabs(), ["logs", "work"]);
+    let joined = cli("join-pane -s p_2 -t p_1 -h -d");
+    assert_eq!(joined["result"]["tab"]["pane_count"], 2);
+    assert_eq!(tabs(), ["work"]);
+
+    cleanup_spawned_gmux(gmux, base);
 }
 
 #[test]
@@ -807,7 +878,7 @@ fn removed_show_changelog_flag_fails_before_nested_guard() {
         .output()
         .unwrap();
 
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("unknown option: --show-changelog"),
@@ -1013,7 +1084,7 @@ fn integration_command_is_not_public_cli() {
         .output()
         .unwrap();
 
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("unknown command: integration"),
@@ -1358,7 +1429,7 @@ fn worktree_command_is_not_public_cli() {
     let socket_path = base.join("missing.sock");
 
     let output = run_cli(&socket_path, &["worktree", "list"]);
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("unknown command: worktree"),
@@ -1375,7 +1446,7 @@ fn workspace_command_is_not_public_cli() {
     let socket_path = base.join("missing.sock");
 
     let output = run_cli(&socket_path, &["workspace", "list"]);
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("unknown command: workspace"),
@@ -2148,6 +2219,9 @@ fn wait_agent_status_is_not_public_cli() {
     );
     let stderr = String::from_utf8_lossy(&waited.stderr);
     assert!(stderr.contains("gmux wait commands:"), "stderr: {stderr}");
-    assert!(!stderr.contains("agent-status"), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("gmux wait agent-status"),
+        "stderr: {stderr}"
+    );
     cleanup_test_base(&base);
 }

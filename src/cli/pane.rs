@@ -1,3 +1,5 @@
+use std::io::Write;
+
 use crate::api::schema::{
     Method, PaneListParams, PanePopupParams, PaneReadParams, PaneRenameParams, PaneSendInputParams,
     PaneSendKeysParams, PaneSendTextParams, PaneSplitParams, PaneTarget, ReadFormat, ReadSource,
@@ -6,8 +8,7 @@ use crate::api::schema::{
 
 pub(super) fn run_pane_command(args: &[String]) -> std::io::Result<i32> {
     let Some(subcommand) = args.first().map(|arg| arg.as_str()) else {
-        print_pane_help();
-        return Ok(2);
+        return Ok(super::print_group_help("pane"));
     };
 
     match subcommand {
@@ -21,22 +22,16 @@ pub(super) fn run_pane_command(args: &[String]) -> std::io::Result<i32> {
         "send-text" => pane_send_text(&args[1..]),
         "send-keys" => pane_send_keys(&args[1..]),
         "run" => pane_run(&args[1..]),
-        "help" | "--help" | "-h" => {
-            print_pane_help();
-            Ok(0)
-        }
-        _ => {
-            print_pane_help();
-            Ok(2)
-        }
+        "last" => super::arrange::last_pane(),
+        "zoom" => super::arrange::zoom_pane(&args[1..]),
+        "swap" => super::arrange::swap_pane(&args[1..]),
+        "join" => super::arrange::join_pane(&args[1..]),
+        "break" => super::arrange::break_pane(&args[1..]),
+        _ => Ok(super::print_group_help("pane")),
     }
 }
 
 fn pane_list(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!("usage: gmux pane list");
-        return Ok(0);
-    }
     if let Some(other) = args.first() {
         eprintln!("unknown option: {other}");
         return Ok(2);
@@ -49,16 +44,12 @@ fn pane_list(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn pane_get(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!("usage: gmux pane get <pane_id>");
-        return Ok(0);
-    }
     let Some(raw_pane_id) = args.first() else {
-        eprintln!("usage: gmux pane get <pane_id>");
+        super::print_usage("pane get");
         return Ok(2);
     };
     if args.len() != 1 {
-        eprintln!("usage: gmux pane get <pane_id>");
+        super::print_usage("pane get");
         return Ok(2);
     }
 
@@ -71,16 +62,12 @@ fn pane_get(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn pane_rename(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!("usage: gmux pane rename <pane_id> <label>|--clear");
-        return Ok(0);
-    }
     let Some(raw_pane_id) = args.first() else {
-        eprintln!("usage: gmux pane rename <pane_id> <label>|--clear");
+        super::print_usage("pane rename");
         return Ok(2);
     };
     if args.len() < 2 {
-        eprintln!("usage: gmux pane rename <pane_id> <label>|--clear");
+        super::print_usage("pane rename");
         return Ok(2);
     }
     let label = if args.len() == 2 && args[1] == "--clear" {
@@ -99,12 +86,8 @@ fn pane_rename(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn pane_read(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!("usage: gmux pane read <pane_id> [--source visible|recent|recent-unwrapped] [--lines N|-] [--format text|ansi] [--ansi] [--raw]");
-        return Ok(0);
-    }
     let Some(raw_pane_id) = args.first() else {
-        eprintln!("usage: gmux pane read <pane_id> [--source visible|recent|recent-unwrapped] [--lines N|-] [--format text|ansi] [--ansi] [--raw]");
+        super::print_usage("pane read");
         return Ok(2);
     };
 
@@ -177,22 +160,19 @@ fn pane_read(args: &[String]) -> std::io::Result<i32> {
     }
 
     if let Some(text) = response["result"]["read"]["text"].as_str() {
-        print!("{text}");
+        // `gmux capture-pane | head` closes the pipe early.
+        if let Err(err) = std::io::stdout().lock().write_all(text.as_bytes()) {
+            if err.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(err);
+            }
+        }
     }
     Ok(0)
 }
 
 fn pane_split(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!(
-            "usage: gmux pane split <pane_id> --direction right|down [--cwd PATH] [--focus] [--no-focus] [command ...]"
-        );
-        return Ok(0);
-    }
     let Some(raw_pane_id) = args.first() else {
-        eprintln!(
-            "usage: gmux pane split <pane_id> --direction right|down [--cwd PATH] [--focus] [--no-focus] [command ...]"
-        );
+        super::print_usage("pane split");
         return Ok(2);
     };
 
@@ -262,16 +242,8 @@ fn pane_split(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn pane_popup(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!(
-            "usage: gmux pane popup <pane_id> [--width N|N%] [--height N|N%] [--x N|N%|C] [--y N|N%|C] [--cwd PATH] [--focus] [--no-focus] [command ...]"
-        );
-        return Ok(0);
-    }
     let Some(raw_pane_id) = args.first() else {
-        eprintln!(
-            "usage: gmux pane popup <pane_id> [--width N|N%] [--height N|N%] [--x N|N%|C] [--y N|N%|C] [--cwd PATH] [--focus] [--no-focus] [command ...]"
-        );
+        super::print_usage("pane popup");
         return Ok(2);
     };
 
@@ -366,16 +338,12 @@ fn pane_popup(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn pane_close(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!("usage: gmux pane close <pane_id>");
-        return Ok(0);
-    }
     let Some(raw_pane_id) = args.first() else {
-        eprintln!("usage: gmux pane close <pane_id>");
+        super::print_usage("pane close");
         return Ok(2);
     };
     if args.len() != 1 {
-        eprintln!("usage: gmux pane close <pane_id>");
+        super::print_usage("pane close");
         return Ok(2);
     }
 
@@ -388,12 +356,8 @@ fn pane_close(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn pane_send_text(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!("usage: gmux pane send-text <pane_id> <text>");
-        return Ok(0);
-    }
     if args.len() < 2 {
-        eprintln!("usage: gmux pane send-text <pane_id> <text>");
+        super::print_usage("pane send-text");
         return Ok(2);
     }
 
@@ -403,12 +367,8 @@ fn pane_send_text(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn pane_send_keys(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!("usage: gmux pane send-keys <pane_id> <key> [key ...]");
-        return Ok(0);
-    }
     if args.len() < 2 {
-        eprintln!("usage: gmux pane send-keys <pane_id> <key> [key ...]");
+        super::print_usage("pane send-keys");
         return Ok(2);
     }
 
@@ -418,12 +378,8 @@ fn pane_send_keys(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn pane_run(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!("usage: gmux pane run <pane_id> <command>");
-        return Ok(0);
-    }
     if args.len() < 2 {
-        eprintln!("usage: gmux pane run <pane_id> <command>");
+        super::print_usage("pane run");
         return Ok(2);
     }
 
@@ -434,22 +390,4 @@ fn pane_run(args: &[String]) -> std::io::Result<i32> {
         text,
         keys: vec!["Enter".into()],
     }))
-}
-
-fn print_pane_help() {
-    eprintln!("gmux pane commands:");
-    eprintln!("  gmux pane list");
-    eprintln!("  gmux pane get <pane_id>");
-    eprintln!("  gmux pane rename <pane_id> <label>|--clear");
-    eprintln!("  gmux pane read <pane_id> [--source visible|recent|recent-unwrapped] [--lines N|-] [--format text|ansi] [--ansi] [--raw]");
-    eprintln!(
-        "  gmux pane split <pane_id> --direction right|down [--cwd PATH] [--focus] [--no-focus] [command ...]"
-    );
-    eprintln!(
-        "  gmux pane popup <pane_id> [--width N|N%] [--height N|N%] [--x N|N%|C] [--y N|N%|C] [--cwd PATH] [--focus] [--no-focus] [command ...]"
-    );
-    eprintln!("  gmux pane close <pane_id>");
-    eprintln!("  gmux pane send-text <pane_id> <text>");
-    eprintln!("  gmux pane send-keys <pane_id> <key> [key ...]");
-    eprintln!("  gmux pane run <pane_id> <command>");
 }
