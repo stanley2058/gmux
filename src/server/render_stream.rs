@@ -12,7 +12,7 @@ use crate::app::Mode;
 use crate::protocol::render_ansi::BlitEncoder;
 use crate::protocol::{
     CursorState, FrameData, FrameUpdate, RenderEncoding, ServerMessage, TerminalFrame,
-    MAX_GRAPHICS_FRAME_SIZE,
+    MAX_FRAME_GRAPHICS_BYTES, MAX_GRAPHICS_FRAME_SIZE,
 };
 use crate::server::client_outbox::{frame_server_message_with_max, RenderJob};
 use crate::server::render_snapshot::fit_frame_to_client_size;
@@ -76,6 +76,7 @@ impl ClientRenderState {
         let allow_scroll =
             !std::mem::replace(&mut self.images_shown, images_shown) && !images_shown;
         crate::render_prof::counter("prepare_frame.graphics.bytes", graphics.len() as u64);
+        let (graphics, mut more_graphics) = split_graphics(graphics);
 
         let mut set_prepare_time = || {
             if let Some(timing) = &mut debug_timing {
@@ -93,7 +94,7 @@ impl ClientRenderState {
                 crate::render_prof::event("prepare_frame.semantic.changed");
                 let base = last_frame.as_deref().map(|frame| (self.seq, frame));
                 let mut update = FrameUpdate::new(seq, base, &frame);
-                update.graphics = graphics.clone();
+                update.graphics = graphics.to_vec();
                 update.images_shown = images_shown;
                 update.debug_timing = set_prepare_time();
                 *last_frame = Some(frame);
@@ -130,7 +131,18 @@ impl ClientRenderState {
             panic!("injected encode panic");
         }
         self.seq = seq;
-        match frame_server_message_with_max(&message, MAX_GRAPHICS_FRAME_SIZE) {
+        let mut framed = self.frame_message(&message)?;
+        while !more_graphics.is_empty() {
+            let (part, rest) = split_graphics(more_graphics);
+            let bytes = part.to_vec();
+            framed.extend(self.frame_message(&ServerMessage::Graphics { bytes })?);
+            more_graphics = rest;
+        }
+        Some(framed)
+    }
+
+    fn frame_message(&mut self, message: &ServerMessage) -> Option<Vec<u8>> {
+        match frame_server_message_with_max(message, MAX_GRAPHICS_FRAME_SIZE) {
             Ok(framed) => Some(framed),
             Err(err) => {
                 warn!(err = %err, "failed to serialize frame for client");
@@ -152,6 +164,19 @@ impl ClientRenderState {
 }
 
 const SYNC_OUTPUT_END: &[u8] = b"\x1b[?2026l";
+const GRAPHICS_COMMAND_END: &[u8] = b"\x1b\\";
+
+/// Splits off as many whole commands as one message can carry.
+fn split_graphics(graphics: &[u8]) -> (&[u8], &[u8]) {
+    if graphics.len() <= MAX_FRAME_GRAPHICS_BYTES {
+        return (graphics, &[]);
+    }
+    let end = rfind_subslice(&graphics[..MAX_FRAME_GRAPHICS_BYTES], GRAPHICS_COMMAND_END)
+        .map_or(MAX_FRAME_GRAPHICS_BYTES, |start| {
+            start + GRAPHICS_COMMAND_END.len()
+        });
+    graphics.split_at(end)
+}
 
 fn insert_graphics_before_sync_end(encoded: &mut Vec<u8>, graphics: &[u8]) {
     if graphics.is_empty() {

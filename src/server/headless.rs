@@ -36,7 +36,6 @@ use crate::events::AppEvent;
 use crate::ipc::{remove_socket_file_if_owned, SocketFileIdentity};
 use crate::protocol::{
     self, AttachScrollDirection, AttachScrollSource, FrameData, FrameDebugTiming, ServerMessage,
-    MAX_FRAME_GRAPHICS_BYTES,
 };
 use crate::server::client_accept::{ClientAcceptContext, ClientAcceptor};
 use crate::server::client_outbox::{GraphicsBase, OutboxDisconnected, RenderJob};
@@ -3037,22 +3036,10 @@ impl HeadlessServer {
                     graphics_started.elapsed(),
                 );
             }
-            if graphics.len() > MAX_FRAME_GRAPHICS_BYTES {
-                warn!(
-                    client_id,
-                    graphics_bytes = graphics.len(),
-                    max = MAX_FRAME_GRAPHICS_BYTES,
-                    "dropping oversized graphics payload for client frame"
-                );
-                graphics = Vec::new();
-            } else {
-                graphics_base = Some(GraphicsBase {
-                    cache: std::mem::replace(&mut client.graphics_cache, next_cache),
-                    surface_reset_pending: std::mem::take(
-                        &mut client.graphics_surface_reset_pending,
-                    ),
-                });
-            }
+            graphics_base = Some(GraphicsBase {
+                cache: std::mem::replace(&mut client.graphics_cache, next_cache),
+                surface_reset_pending: std::mem::take(&mut client.graphics_surface_reset_pending),
+            });
         }
 
         let mut debug_timing = client.take_frame_debug_timing(Instant::now());

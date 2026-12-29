@@ -434,7 +434,7 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{CellData, MAX_GRAPHICS_FRAME_SIZE};
+    use crate::protocol::{CellData, MAX_FRAME_GRAPHICS_BYTES, MAX_GRAPHICS_FRAME_SIZE};
 
     fn frame(rows: &[&str]) -> Arc<FrameData> {
         let cells = rows
@@ -636,6 +636,44 @@ mod tests {
         };
         assert_eq!(update.graphics, b"upload and place");
         assert!(writer.render.revoke_unsent_graphics().is_none());
+    }
+
+    #[test]
+    fn graphics_too_large_for_one_message_follow_in_more_messages() {
+        for encoding in [RenderEncoding::SemanticFrame, RenderEncoding::TerminalAnsi] {
+            let command = format!("\x1b_Gm=1;{}\x1b\\", "A".repeat(4096));
+            let graphics = command
+                .repeat(2 * MAX_FRAME_GRAPHICS_BYTES / command.len() + 1)
+                .into_bytes();
+            let (writer, mut receiver) = ClientWriter::channel(encoding);
+            let mut large = job(&frame(&["text"]));
+            large.graphics = graphics.clone();
+            writer.render.publish(large).unwrap();
+
+            let sent = receiver.recv().unwrap();
+            let mut unread = sent.as_slice();
+            let mut received = Vec::new();
+            let mut messages = 0;
+            while !unread.is_empty() {
+                let part =
+                    match protocol::read_message(&mut unread, MAX_GRAPHICS_FRAME_SIZE).unwrap() {
+                        ServerMessage::Frame(update) => update.graphics,
+                        ServerMessage::Terminal(frame) => {
+                            let start = frame.bytes.windows(3).position(|w| w == b"\x1b_G");
+                            let end = frame.bytes.windows(2).rposition(|w| w == b"\x1b\\");
+                            frame.bytes[start.unwrap()..end.unwrap() + 2].to_vec()
+                        }
+                        ServerMessage::Graphics { bytes } => bytes,
+                        other => panic!("unexpected message {other:?}"),
+                    };
+                assert!(part.starts_with(b"\x1b_G") && part.ends_with(b"\x1b\\"));
+                received.extend(part);
+                messages += 1;
+            }
+
+            assert_eq!(messages, 3);
+            assert!(received == graphics);
+        }
     }
 
     #[test]
