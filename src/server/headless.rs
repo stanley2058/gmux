@@ -59,7 +59,9 @@ use crate::server::terminal_attach::paste_payload_for_runtime;
 #[cfg(test)]
 use crate::protocol::RenderEncoding;
 #[cfg(test)]
-use crate::server::client_transport::{ClientWriter, LatestRenderReceiver, LatestRenderSender};
+use crate::server::client_transport::{
+    control_channel, ClientWriter, ControlReceiver, LatestRenderReceiver, LatestRenderSender,
+};
 #[cfg(test)]
 use std::fs;
 
@@ -3980,12 +3982,8 @@ mod tests {
         assert!(server.app.event_rx.try_recv().is_err());
     }
 
-    fn test_client_writer() -> (
-        ClientWriter,
-        std::sync::mpsc::Receiver<Vec<u8>>,
-        LatestRenderReceiver,
-    ) {
-        let (control_tx, control_rx) = std::sync::mpsc::channel();
+    fn test_client_writer() -> (ClientWriter, ControlReceiver, LatestRenderReceiver) {
+        let (control_tx, control_rx) = control_channel();
         let (render_tx, render_rx) = LatestRenderSender::channel();
         (
             ClientWriter {
