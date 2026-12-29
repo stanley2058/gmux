@@ -6,81 +6,184 @@ use std::{
 };
 
 use super::{
-    read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess,
-    LimitedRead, Signal,
+    read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundLeaderIdentity,
+    ForegroundProcess, LimitedRead, Signal,
 };
 
 pub fn raise_server_nofile_limit() {}
 
-/// Collect the foreground terminal job for a given child PID.
+/// Upper bound on processes visited while walking a pane's process tree.
+const MAX_TREE_PROCESSES: usize = 512;
+/// Upper bound on threads inspected per process while walking a pane's tree.
+const MAX_TREE_THREADS: usize = 64;
+
+struct ProcStat {
+    comm: String,
+    state: char,
+    pgrp: i32,
+    session: i32,
+    tpgid: i32,
+    start_time: u64,
+}
+
+fn read_proc_stat(pid: u32) -> Option<ProcStat> {
+    let bytes = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat(&String::from_utf8_lossy(&bytes))
+}
+
+fn parse_proc_stat(stat: &str) -> Option<ProcStat> {
+    // "pid (comm) state ppid pgrp session tty_nr tpgid ..." where comm can
+    // itself contain spaces and parens, so split on the last ')'.
+    let close = stat.rfind(')')?;
+    let comm = stat.get(1 + stat.find('(')?..close)?.to_string();
+    let mut fields = stat.get(close + 1..)?.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let pgrp = fields.nth(1)?.parse().ok()?;
+    let session = fields.next()?.parse().ok()?;
+    let tpgid = fields.nth(1)?.parse().ok()?;
+    let start_time = fields.nth(13)?.parse().ok()?;
+    Some(ProcStat {
+        comm,
+        state,
+        pgrp,
+        session,
+        tpgid,
+        start_time,
+    })
+}
+
+impl ProcStat {
+    fn foreground_group(&self) -> Option<u32> {
+        (self.tpgid > 0).then_some(self.tpgid as u32)
+    }
+
+    fn is_live_member_of(&self, process_group_id: u32) -> bool {
+        self.pgrp as u32 == process_group_id && !matches!(self.state, 'Z' | 'X')
+    }
+}
+
+fn foreground_process(pid: u32, comm: String) -> ForegroundProcess {
+    let argv = process_argv(pid);
+    ForegroundProcess {
+        pid,
+        name: comm,
+        argv0: None,
+        cmdline: argv.as_ref().map(|parts| parts.join(" ")),
+        argv,
+    }
+}
+
+/// The foreground job of the terminal controlled by `child_pid`.
+///
+/// Contains only the process group leader while that leader is alive, which
+/// takes two or three small procfs reads. Use [`foreground_job_members`] when
+/// the other members of the group matter.
 pub fn foreground_job(child_pid: u32) -> Option<ForegroundJob> {
-    let tpgid = foreground_process_group_id(child_pid)?;
-    let mut processes = Vec::new();
-
-    for entry in std::fs::read_dir("/proc").ok()? {
-        let entry = entry.ok()?;
-        let file_name = entry.file_name();
-        let pid_str = file_name.to_str()?;
-        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-
-        let pid: u32 = match pid_str.parse() {
-            Ok(pid) => pid,
-            Err(_) => continue,
-        };
-
-        let Some((pgrp, name)) = process_pgrp_and_comm(pid) else {
-            continue;
-        };
-        if pgrp as u32 != tpgid {
-            continue;
-        }
-
-        let argv = process_argv(pid);
-        processes.push(ForegroundProcess {
-            pid,
-            name,
-            argv0: None,
-            cmdline: argv.as_ref().map(|parts| parts.join(" ")),
-            argv,
+    let shell = read_proc_stat(child_pid)?;
+    let process_group_id = shell.foreground_group()?;
+    if let Some(leader) =
+        read_proc_stat(process_group_id).filter(|stat| stat.is_live_member_of(process_group_id))
+    {
+        return Some(ForegroundJob {
+            process_group_id,
+            processes: vec![foreground_process(process_group_id, leader.comm)],
         });
     }
+    collect_foreground_members(child_pid, &shell, process_group_id)
+}
 
+/// Like [`foreground_job`], but collects every member of the foreground group.
+pub fn foreground_job_members(child_pid: u32) -> Option<ForegroundJob> {
+    let shell = read_proc_stat(child_pid)?;
+    let process_group_id = shell.foreground_group()?;
+    collect_foreground_members(child_pid, &shell, process_group_id)
+}
+
+fn collect_foreground_members(
+    child_pid: u32,
+    shell: &ProcStat,
+    process_group_id: u32,
+) -> Option<ForegroundJob> {
+    let members = |pids: Vec<u32>| -> Vec<ForegroundProcess> {
+        pids.into_iter()
+            .filter_map(|pid| {
+                let stat = read_proc_stat(pid)?;
+                (stat.is_live_member_of(process_group_id) && stat.session == shell.session)
+                    .then(|| foreground_process(pid, stat.comm))
+            })
+            .collect()
+    };
+    let mut processes = members(process_tree(child_pid));
     if processes.is_empty() {
-        return None;
+        // Members can be reparented away from the shell once the leader exits.
+        processes = members(all_pids());
     }
-
-    Some(ForegroundJob {
-        process_group_id: tpgid,
+    (!processes.is_empty()).then_some(ForegroundJob {
+        process_group_id,
         processes,
     })
 }
 
+/// Cheap fingerprint of the foreground group leader. It changes when another
+/// job takes the terminal or the leader execs, and never touches
+/// `/proc/<pid>/cmdline`, which can block on the target's address space lock.
+pub fn foreground_leader_identity(child_pid: u32) -> Option<ForegroundLeaderIdentity> {
+    let shell = read_proc_stat(child_pid)?;
+    let process_group_id = shell.foreground_group()?;
+    let leader = if process_group_id == child_pid {
+        Some(shell)
+    } else {
+        read_proc_stat(process_group_id).filter(|stat| stat.is_live_member_of(process_group_id))
+    };
+    Some(ForegroundLeaderIdentity {
+        process_group_id,
+        start_time: leader.as_ref().map(|stat| stat.start_time),
+        name: leader.map(|stat| stat.comm),
+    })
+}
+
+/// `root` followed by its descendants, bounded so that a runaway process tree
+/// cannot turn this into an expensive scan.
+fn process_tree(root: u32) -> Vec<u32> {
+    let mut pids = vec![root];
+    let mut next = 0;
+    while next < pids.len() && pids.len() < MAX_TREE_PROCESSES {
+        let pid = pids[next];
+        next += 1;
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        for task in tasks.flatten().take(MAX_TREE_THREADS) {
+            let Ok(children) = std::fs::read_to_string(task.path().join("children")) else {
+                continue;
+            };
+            pids.extend(
+                children
+                    .split_whitespace()
+                    .filter_map(|child| child.parse::<u32>().ok()),
+            );
+        }
+    }
+    pids.truncate(MAX_TREE_PROCESSES);
+    pids
+}
+
+fn all_pids() -> Vec<u32> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect()
+}
+
 pub fn foreground_process_group_id(child_pid: u32) -> Option<u32> {
-    // /proc/<pid>/stat format: "pid (comm) state ppid pgrp session tty_nr tpgid ..."
-    // The (comm) field can contain spaces and parens, so we find the last ')' first.
-    let stat = std::fs::read_to_string(format!("/proc/{child_pid}/stat")).ok()?;
-    let rest = stat.get(stat.rfind(')')? + 2..)?;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    // After (comm): state(0) ppid(1) pgrp(2) session(3) tty_nr(4) tpgid(5)
-    let tpgid: i32 = fields.get(5)?.parse().ok()?;
-    (tpgid > 0).then_some(tpgid as u32)
+    read_proc_stat(child_pid)?.foreground_group()
 }
 
 pub fn foreground_process_group_id_for_tty_fd(fd: RawFd) -> Option<u32> {
     let pgid = unsafe { libc::tcgetpgrp(fd) };
     (pgid > 0).then_some(pgid as u32)
-}
-
-fn process_pgrp_and_comm(pid: u32) -> Option<(i32, String)> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let close = stat.rfind(')')?;
-    let comm = stat.get(1 + stat.find('(')?..close)?.to_string();
-    let rest = stat.get(close + 2..)?;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    let pgrp: i32 = fields.get(2)?.parse().ok()?;
-    Some((pgrp, comm))
 }
 
 fn process_argv(pid: u32) -> Option<Vec<String>> {
@@ -106,28 +209,13 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
 }
 
 pub fn session_processes(child_pid: u32) -> Vec<u32> {
-    let Some(session_id) = process_session_id(child_pid) else {
+    let Some(session) = read_proc_stat(child_pid).map(|stat| stat.session) else {
         return Vec::new();
     };
-
-    let mut pids = Vec::new();
-    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let file_name = entry.file_name();
-        let Some(pid_str) = file_name.to_str() else {
-            continue;
-        };
-        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-
-        let Ok(pid) = pid_str.parse::<u32>() else {
-            continue;
-        };
-        if process_session_id(pid) == Some(session_id) {
-            pids.push(pid);
-        }
-    }
-    pids
+    all_pids()
+        .into_iter()
+        .filter(|pid| read_proc_stat(*pid).is_some_and(|stat| stat.session == session))
+        .collect()
 }
 
 pub fn signal_processes(pids: &[u32], signal: Signal) {
@@ -346,13 +434,6 @@ fn run_clipboard_command(command: &ClipboardCommand, bytes: &[u8]) -> bool {
     child.wait().map(|status| status.success()).unwrap_or(false)
 }
 
-fn process_session_id(pid: u32) -> Option<i32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = stat.get(stat.rfind(')')? + 2..)?;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    fields.get(3)?.parse().ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,6 +441,42 @@ mod tests {
 
     fn env_lock() -> &'static Mutex<()> {
         crate::test_support::env_lock()
+    }
+
+    #[test]
+    fn proc_stat_parses_comm_with_spaces_and_parens() {
+        let stat = parse_proc_stat(
+            "42 (a) b (c)) S 1 40 39 34816 41 4194560 1 0 0 0 0 0 0 0 20 0 1 0 987654 1 2",
+        )
+        .expect("stat line should parse");
+        assert_eq!(stat.comm, "a) b (c)");
+        assert_eq!(stat.state, 'S');
+        assert_eq!(stat.pgrp, 40);
+        assert_eq!(stat.session, 39);
+        assert_eq!(stat.tpgid, 41);
+        assert_eq!(stat.start_time, 987654);
+    }
+
+    #[test]
+    fn process_tree_reaches_children_of_other_threads() {
+        let (pid_tx, pid_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let owner = std::thread::spawn(move || {
+            let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+            pid_tx.send(child.id()).unwrap();
+            let _ = stop_rx.recv();
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        let child = pid_rx.recv().unwrap();
+        // Unrelated tests share this process, so only a miss of our own child
+        // on a small tree is meaningful.
+        let task_dir = format!("/proc/{}/task", std::process::id());
+        if std::fs::read_dir(task_dir).unwrap().count() < MAX_TREE_THREADS {
+            assert!(process_tree(std::process::id()).contains(&child));
+        }
+        drop(stop_tx);
+        owner.join().unwrap();
     }
 
     #[test]

@@ -1159,7 +1159,6 @@ impl HeadlessServer {
         changed
     }
 
-    #[cfg(test)]
     fn app_client_count(&self) -> usize {
         self.clients
             .values()
@@ -1167,7 +1166,6 @@ impl HeadlessServer {
             .count()
     }
 
-    #[cfg(test)]
     fn has_app_client(&self) -> bool {
         self.app_client_count() > 0
     }
@@ -1580,6 +1578,8 @@ impl HeadlessServer {
                 }
                 true
             }
+            // The name lives in the pane runtime; only a redraw is needed.
+            AppEvent::ForegroundProgramChanged => true,
             AppEvent::UpdateCheckFinished(_)
             | AppEvent::UpdateInstallFinished(_)
             | AppEvent::NavigatorDirectoryCandidates { .. }
@@ -3425,6 +3425,10 @@ impl HeadlessServer {
         {
             self.app.save_session_now();
         }
+
+        changed |= self
+            .app
+            .refresh_shown_foreground_name(now, self.has_app_client());
 
         self.app.sync_headless_animation_timer(now);
         changed

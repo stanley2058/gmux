@@ -22,9 +22,10 @@ use super::{
     kitty_keyboard::KittyKeyboardTracker,
     osc::{
         contains_scrollback_clear_sequence, current_transient_default_color_owner,
-        maybe_filter_primary_screen_scrollback_clear, restore_host_terminal_theme_if_needed,
-        write_host_terminal_theme, DefaultColorEvent, DefaultColorEventTracker,
-        DefaultColorOscTracker, DefaultColorQuery, DefaultColorTrackedEvent, Osc52Forwarder,
+        foreground_job_for_scrollback_clear, maybe_filter_primary_screen_scrollback_clear,
+        restore_host_terminal_theme_if_needed, write_host_terminal_theme, DefaultColorEvent,
+        DefaultColorEventTracker, DefaultColorOscTracker, DefaultColorQuery,
+        DefaultColorTrackedEvent, Osc52Forwarder,
     },
     xtgettcap::{XtgettcapQueryTracker, XtgettcapResponse},
 };
@@ -429,6 +430,13 @@ impl GhosttyPaneTerminal {
         _response_writer: &mpsc::Sender<Bytes>,
     ) -> ProcessBytesResult {
         crate::render_prof::counter("pty.bytes", bytes.len() as u64);
+        // Only this thread changes the active screen, so the answer stays valid
+        // while the lock is released for the process lookup.
+        let scrollback_clear_job = (shell_pid > 0
+            && self.primary_screen_active()
+            && contains_scrollback_clear_sequence(bytes))
+        .then(|| foreground_job_for_scrollback_clear(shell_pid))
+        .flatten();
         let Ok(mut core) = self.core.lock() else {
             error!(pane = pane_id.raw(), "ghostty core lock poisoned in reader");
             return ProcessBytesResult {
@@ -459,13 +467,10 @@ impl GhosttyPaneTerminal {
             .map(|screen| screen == crate::ghostty::ActiveScreen::Alternate)
             .unwrap_or(false);
         let filtered_bytes = if shell_pid > 0 {
-            let foreground_job = (!alternate_screen && contains_scrollback_clear_sequence(bytes))
-                .then(|| crate::platform::foreground_job(shell_pid))
-                .flatten();
             maybe_filter_primary_screen_scrollback_clear(
                 bytes,
                 alternate_screen,
-                foreground_job.as_ref(),
+                scrollback_clear_job.as_ref(),
             )
         } else {
             Cow::Borrowed(bytes)
@@ -525,6 +530,14 @@ impl GhosttyPaneTerminal {
             clipboard_writes,
             terminal_responses,
         }
+    }
+
+    fn primary_screen_active(&self) -> bool {
+        self.core
+            .lock()
+            .ok()
+            .and_then(|core| core.terminal.active_screen().ok())
+            .is_some_and(|screen| screen == crate::ghostty::ActiveScreen::Primary)
     }
 
     fn write_pty_bytes_with_ordered_responses(

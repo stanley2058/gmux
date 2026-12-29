@@ -1,12 +1,22 @@
 use std::path::PathBuf;
 
-use super::{ClipboardImage, ForegroundJob, Signal};
+use super::{ClipboardImage, ForegroundJob, ForegroundLeaderIdentity, Signal};
 
 /// Unsupported platform stub.
 pub fn raise_server_nofile_limit() {}
 
 /// Unsupported platform stub.
 pub fn foreground_job(_child_pid: u32) -> Option<ForegroundJob> {
+    None
+}
+
+/// Unsupported platform stub.
+pub fn foreground_job_members(_child_pid: u32) -> Option<ForegroundJob> {
+    None
+}
+
+/// Unsupported platform stub.
+pub fn foreground_leader_identity(_child_pid: u32) -> Option<ForegroundLeaderIdentity> {
     None
 }
 

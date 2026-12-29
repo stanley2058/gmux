@@ -9,6 +9,8 @@ use crate::layout::PaneId;
 pub enum AppEvent {
     /// A pane's child process exited.
     PaneDied { pane_id: PaneId },
+    /// The visible pane's foreground program has a new display name.
+    ForegroundProgramChanged,
     /// A pane child emitted a valid OSC 52 clipboard write. The main loop
     /// re-emits it through gmux's own clipboard writer.
     ClipboardWrite { content: Vec<u8> },

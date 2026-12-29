@@ -8,8 +8,8 @@ use std::ptr::NonNull;
 use std::sync::OnceLock;
 
 use super::{
-    read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess,
-    LimitedRead, Signal,
+    read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundLeaderIdentity,
+    ForegroundProcess, LimitedRead, Signal,
 };
 
 const PROC_PGRP_ONLY: u32 = 2;
@@ -279,6 +279,23 @@ pub fn foreground_job(child_pid: u32) -> Option<ForegroundJob> {
     Some(ForegroundJob {
         process_group_id: fg_pgid,
         processes,
+    })
+}
+
+/// `foreground_job` already lists the whole group through `proc_listpids`.
+pub fn foreground_job_members(child_pid: u32) -> Option<ForegroundJob> {
+    foreground_job(child_pid)
+}
+
+pub fn foreground_leader_identity(child_pid: u32) -> Option<ForegroundLeaderIdentity> {
+    let process_group_id = foreground_process_group_id(child_pid)?;
+    let leader = process_bsdinfo(process_group_id);
+    Some(ForegroundLeaderIdentity {
+        process_group_id,
+        start_time: leader
+            .as_ref()
+            .map(|info| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec),
+        name: leader.as_ref().and_then(comm_from_bsdinfo),
     })
 }
 

@@ -18,6 +18,16 @@ pub struct ForegroundJob {
     pub processes: Vec<ForegroundProcess>,
 }
 
+/// Identifies which process currently leads the foreground group of a terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForegroundLeaderIdentity {
+    pub process_group_id: u32,
+    /// Kernel start time, which tells a reused PID from the original process.
+    pub start_time: Option<u64>,
+    /// Kernel name of the leader. `None` when the leader already exited.
+    pub name: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signal {
     Hangup,

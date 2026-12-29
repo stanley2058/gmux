@@ -1667,6 +1667,7 @@ impl AppState {
             // Intercepted in App::handle_internal_event before reaching this
             // dispatch; never touches AppState.
             AppEvent::ClipboardWrite { .. } => {}
+            AppEvent::ForegroundProgramChanged => {}
             AppEvent::UpdateCheckFinished(result) => {
                 self.update.checking = false;
                 if result.release.is_some() {

@@ -390,6 +390,10 @@ impl TerminalRuntime {
         self.0.foreground_process_name()
     }
 
+    pub fn refresh_foreground_process_name(&self, events: &mpsc::Sender<AppEvent>) -> bool {
+        self.0.refresh_foreground_process_name(events)
+    }
+
     pub fn foreground_process_argv(&self) -> Option<Vec<String>> {
         self.0.foreground_process_argv()
     }
