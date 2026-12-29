@@ -676,8 +676,7 @@ pub fn read_message<R: Read, M: for<'de> Deserialize<'de>>(
     let mut payload = vec![0u8; claimed_len];
     read_exact_or_eof(reader, &mut payload)?;
 
-    let (msg, consumed) = bincode::serde::decode_from_slice(&payload, bincode::config::standard())
-        .map_err(|e| FramingError::Bincode(e.to_string()))?;
+    let (msg, consumed) = decode_payload(&payload)?;
 
     // Enforce that the decoder consumed the full payload.
     // Trailing bytes after the decoded message indicate a protocol violation
@@ -690,6 +689,32 @@ pub fn read_message<R: Read, M: for<'de> Deserialize<'de>>(
     }
 
     Ok(msg)
+}
+
+/// Decodes a payload with an allocation limit proportional to its size.
+///
+/// Bincode allocates a string before it notices that the payload is too short, so without
+/// a limit a few corrupt bytes, or a client with another schema, could abort the process.
+/// A value claims at most 8 bytes of the limit per encoded byte. The limit is a const
+/// parameter, hence the size classes.
+fn decode_payload<M: for<'de> Deserialize<'de>>(
+    payload: &[u8],
+) -> Result<(M, usize), FramingError> {
+    let config = bincode::config::standard();
+    match payload.len() {
+        0..=0x1_0000 => {
+            bincode::serde::decode_from_slice(payload, config.with_limit::<{ 8 * 0x1_0000 }>())
+        }
+        0x1_0001..=MAX_FRAME_SIZE => bincode::serde::decode_from_slice(
+            payload,
+            config.with_limit::<{ 8 * MAX_FRAME_SIZE }>(),
+        ),
+        _ => bincode::serde::decode_from_slice(
+            payload,
+            config.with_limit::<{ 8 * MAX_GRAPHICS_FRAME_SIZE }>(),
+        ),
+    }
+    .map_err(|e| FramingError::Bincode(e.to_string()))
 }
 
 /// Like `Read::read_exact`, but returns `FramingError::UnexpectedEof`
