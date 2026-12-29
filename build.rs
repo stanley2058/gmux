@@ -84,7 +84,11 @@ fn main() {
         .expect("failed to read vendor/zig-version")
         .trim()
         .to_string();
-    println!("cargo:rerun-if-changed=vendor/zig-{zig_version}/zig");
+    // Cargo treats a missing path as always changed.
+    let vendored_zig = format!("vendor/zig-{zig_version}/zig");
+    if manifest_dir.join(&vendored_zig).exists() {
+        println!("cargo:rerun-if-changed={vendored_zig}");
+    }
 
     let vendored_dir = manifest_dir.join("vendor/libghostty-vt");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
