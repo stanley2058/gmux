@@ -1,8 +1,13 @@
 #![allow(dead_code)]
 
-// Compile the real wire definitions so tests cannot decode a stale copy of them.
-#[path = "../../src/protocol/wire.rs"]
-pub mod wire;
+// Compile the real wire definitions so tests cannot decode a stale copy of them. Modules
+// listed here can use each other through `super`, but not the rest of the crate.
+#[path = "../../src/protocol"]
+pub mod protocol {
+    mod wire;
+
+    pub use wire::*;
+}
 
 use std::collections::HashSet;
 use std::fs;
@@ -18,7 +23,7 @@ static PID_REGISTRY: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 static RUNTIME_DIR_REGISTRY: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 static INIT: Once = Once::new();
 static CLEANUP_GUARD: OnceLock<CleanupGuard> = OnceLock::new();
-pub const TEST_PROTOCOL_VERSION: u32 = wire::PROTOCOL_VERSION;
+pub const TEST_PROTOCOL_VERSION: u32 = protocol::PROTOCOL_VERSION;
 const WATCHDOG_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const RUNTIME_OWNER_MARKER: &str = ".gmux-test-owner-pid";
 
@@ -322,9 +327,9 @@ pub fn read_server_message(stream: &mut UnixStream) -> Result<(u32, Vec<u8>), St
     Ok((variant, payload[consumed..].to_vec()))
 }
 
-pub fn decode_frame_payload(payload: &[u8]) -> std::io::Result<wire::FrameData> {
+pub fn decode_frame_payload(payload: &[u8]) -> std::io::Result<protocol::FrameData> {
     let invalid = |message: String| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
-    let (frame, consumed): (wire::FrameData, usize) =
+    let (frame, consumed): (protocol::FrameData, usize) =
         bincode::serde::decode_from_slice(payload, bincode::config::standard())
             .map_err(|err| invalid(err.to_string()))?;
     if consumed != payload.len() {

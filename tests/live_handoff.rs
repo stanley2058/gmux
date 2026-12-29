@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use support::wire::FrameData;
+use support::protocol::FrameData;
 use support::{
     cleanup_test_base, client_handshake, decode_frame_payload, read_server_message,
     register_runtime_dir, register_spawned_gmux_pid, send_input, unregister_spawned_gmux_pid,

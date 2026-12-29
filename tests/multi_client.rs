@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde_json::Value;
-use support::wire::FrameData;
+use support::protocol::FrameData;
 use support::{
     app_config_dir, cleanup_test_base, count_log_occurrences, decode_frame_payload,
     register_runtime_dir, register_spawned_gmux_pid, server_log_path, unregister_spawned_gmux_pid,
