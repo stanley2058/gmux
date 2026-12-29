@@ -103,7 +103,7 @@ build-libghostty-vt:
 
 # Download local Zig required by vendored libghostty-vt
 bootstrap-zig:
-    scripts/bootstrap_zig_0_15_2.sh
+    scripts/bootstrap_zig.sh
 
 # Print default config
 default-config:
