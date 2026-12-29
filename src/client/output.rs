@@ -9,6 +9,7 @@ use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::color_depth::ColorDepth;
 use super::debug_overlay::{ClientDebugOverlay, ClientFrameKind, ClientFrameMetrics};
 use super::{
     contains_kitty_graphics_bytes, record_received_kitty_graphics,
@@ -182,6 +183,7 @@ pub(super) struct TerminalWriter<W> {
     pub(super) output: ClientOutput,
     pub(super) writer: W,
     pub(super) kitty_graphics_enabled: bool,
+    pub(super) color_depth: ColorDepth,
     pub(super) debug_overlay: Arc<Mutex<ClientDebugOverlay>>,
 }
 
@@ -234,10 +236,11 @@ impl<W: io::Write> TerminalWriter<W> {
     ) {
         let overlay_enabled = self.debug_overlay().enabled();
         let encode_started = Instant::now();
-        let encoded = encoder.encode(
+        let mut encoded = encoder.encode(
             frame.frame,
             !(*images_shown || frame.images_shown || overlay_enabled),
         );
+        encoded.bytes = self.color_depth.adapt(encoded.bytes);
         let encode_duration = encode_started.elapsed();
         *images_shown = frame.images_shown;
         let graphics = if self.kitty_graphics_enabled {
@@ -260,10 +263,11 @@ impl<W: io::Write> TerminalWriter<W> {
         });
     }
 
-    fn draw_terminal_frame(&mut self, frame: TerminalFrame) {
+    fn draw_terminal_frame(&mut self, mut frame: TerminalFrame) {
         if self.kitty_graphics_enabled && contains_kitty_graphics_bytes(&frame.bytes) {
             record_received_kitty_graphics(&frame.bytes);
         }
+        frame.bytes = self.color_depth.adapt(frame.bytes);
         let write_started = Instant::now();
         let _ = self.writer.write_all(&frame.bytes);
         let _ = self.writer.flush();
@@ -344,6 +348,7 @@ mod tests {
                     shown: shown.clone(),
                 },
                 kitty_graphics_enabled: true,
+                color_depth: ColorDepth::TrueColor,
                 debug_overlay: Arc::new(Mutex::new(ClientDebugOverlay::from_env(
                     RenderEncoding::SemanticFrame,
                 ))),

@@ -13,32 +13,66 @@ pub fn parse_terminal_key_sequence(data: &str) -> Option<TerminalKey> {
 fn parse_kitty_key_sequence(data: &str) -> Option<TerminalKey> {
     let body = data.strip_prefix("\x1b[")?.strip_suffix('u')?;
 
-    let (main, event_type) = match body.rsplit_once(':') {
-        Some((head, tail)) if tail.chars().all(|ch| ch.is_ascii_digit()) && head.contains(';') => {
-            (head, Some(tail))
-        }
-        _ => (body, None),
+    let mut fields = body.split(';');
+    let key_part = fields.next()?;
+    let (modifier_part, event_type) = split_modifier_and_event(fields.next().unwrap_or("1"));
+    let text = fields.next().and_then(single_codepoint);
+    if fields.next().is_some() {
+        return None;
+    }
+    let modifier = match modifier_part {
+        "" => 0,
+        value => value.parse::<u8>().ok()?.checked_sub(1)?,
     };
-
-    let (key_part, modifier_part) = main.rsplit_once(';').unwrap_or((main, "1"));
-    let modifier = modifier_part.parse::<u8>().ok()?.checked_sub(1)?;
+    let modifiers = key_modifiers_from_u8(modifier);
 
     let mut key_fields = key_part.split(':');
     let codepoint = key_fields.next()?.parse::<u32>().ok()?;
-    let shifted_codepoint = key_fields
+    let mut shifted_codepoint = key_fields
         .next()
         .filter(|field| !field.is_empty())
         .and_then(|field| field.parse::<u32>().ok());
 
-    let code = kitty_codepoint_to_keycode(codepoint)?;
+    let mut code = if codepoint == 0 {
+        KeyCode::Char(text?)
+    } else {
+        kitty_codepoint_to_keycode(codepoint)?
+    };
     let kind = parse_kitty_event_type(event_type)?;
+
+    // A layout can produce text that neither code of the key names, for example
+    // with AltGr. The text is what the host would have sent without key codes.
+    if let (KeyCode::Char(base), Some(text)) = (code, text) {
+        if modifiers.contains(KeyModifiers::SHIFT) {
+            shifted_codepoint = Some(text as u32);
+        } else if text != base {
+            code = KeyCode::Char(text);
+        }
+    }
 
     Some(TerminalKey {
         code,
-        modifiers: key_modifiers_from_u8(modifier),
+        modifiers,
         kind,
         shifted_codepoint,
     })
+}
+
+fn single_codepoint(field: &str) -> Option<char> {
+    field.parse::<u32>().ok().and_then(char::from_u32)
+}
+
+/// The characters of `CSI 0 ; ; text u`, which reports text without a key, such
+/// as the output of an input method.
+pub fn parse_kitty_composed_text(data: &str) -> Option<Vec<TerminalKey>> {
+    let text = data.strip_prefix("\x1b[0;")?.strip_suffix('u')?;
+    let (_modifiers, text) = text.split_once(';')?;
+    text.split(':')
+        .map(|field| {
+            single_codepoint(field)
+                .map(|c| TerminalKey::new(KeyCode::Char(c), KeyModifiers::empty()))
+        })
+        .collect()
 }
 
 #[allow(dead_code)] // Reserved for the upcoming raw stdin parser.
@@ -187,6 +221,10 @@ fn parse_xterm_modified_special_sequence(data: &str) -> Option<TerminalKey> {
     let code = match code_part {
         "2" => KeyCode::Insert,
         "3" => KeyCode::Delete,
+        "11" => KeyCode::F(1),
+        "12" => KeyCode::F(2),
+        "13" => KeyCode::F(3),
+        "14" => KeyCode::F(4),
         "5" => KeyCode::PageUp,
         "6" => KeyCode::PageDown,
         "15" => KeyCode::F(5),
@@ -236,6 +274,14 @@ fn kitty_codepoint_to_keycode(codepoint: u32) -> Option<KeyCode> {
         57362 => Some(KeyCode::Pause),
         57363 => Some(KeyCode::Menu),
         57376..=57398 => Some(KeyCode::F((codepoint - 57376 + 13) as u8)),
+        57399..=57408 => char::from_digit(codepoint - 57399, 10).map(KeyCode::Char),
+        57409 => Some(KeyCode::Char('.')),
+        57410 => Some(KeyCode::Char('/')),
+        57411 => Some(KeyCode::Char('*')),
+        57412 => Some(KeyCode::Char('-')),
+        57413 => Some(KeyCode::Char('+')),
+        57415 => Some(KeyCode::Char('=')),
+        57416 => Some(KeyCode::Char(',')),
         57417 => Some(KeyCode::Left),
         57418 => Some(KeyCode::Right),
         57419 => Some(KeyCode::Up),
@@ -735,5 +781,42 @@ mod tests {
     fn linux_terminal_variants_fixture_parses() {
         let corpus = include_str!("../../tests/fixtures/linux_terminal_variants.tsv");
         assert_fixture_corpus_parses(corpus);
+    }
+
+    #[test]
+    fn kitty_associated_text_is_parsed() {
+        for (sequence, code, modifiers, kind, shifted) in [
+            ("\x1b[97;;97u", 'a', 0, "press", None),
+            ("\x1b[97:65;2;65u", 'a', 1, "press", Some('A')),
+            ("\x1b[97;1:3u", 'a', 0, "release", None),
+            ("\x1b[97;1:2;97u", 'a', 0, "repeat", None),
+            ("\x1b[113;;64u", '@', 0, "press", None),
+            ("\x1b[49;2;33u", '1', 1, "press", Some('!')),
+            ("\x1b[57400;129;49u", '1', 0, "press", None),
+            ("\x1b[0;;22909u", '好', 0, "press", None),
+        ] {
+            let kind = match kind {
+                "press" => crossterm::event::KeyEventKind::Press,
+                "repeat" => crossterm::event::KeyEventKind::Repeat,
+                _ => crossterm::event::KeyEventKind::Release,
+            };
+            let key = parse_terminal_key_sequence(sequence).unwrap();
+            assert_terminal_key_eq(
+                key,
+                KeyCode::Char(code),
+                KeyModifiers::from_bits_truncate(modifiers),
+                kind,
+                shifted.map(u32::from),
+            );
+        }
+        assert!(parse_terminal_key_sequence("\x1b[0;;u").is_none());
+        assert!(parse_terminal_key_sequence("\x1b[97;1;97;1u").is_none());
+    }
+
+    #[test]
+    fn kitty_f3_uses_the_tilde_form() {
+        let key = parse_terminal_key_sequence("\x1b[13;1:3~").unwrap();
+        assert_eq!(key.code, KeyCode::F(3));
+        assert_eq!(key.kind, crossterm::event::KeyEventKind::Release);
     }
 }

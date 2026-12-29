@@ -24,6 +24,30 @@ pub fn text_width(text: &str) -> usize {
     total
 }
 
+/// Width in cells of a single grapheme cluster, 0 if it only combines with what
+/// precedes it.
+pub fn grapheme_width(grapheme: &str) -> u8 {
+    let mut chars = grapheme.chars();
+    let (Some(first), rest) = (chars.next(), chars) else {
+        return 0;
+    };
+    if rest.clone().next().is_none() {
+        return codepoint_width(first);
+    }
+    // Longer clusters exist, but what follows no longer changes their width.
+    let mut codepoints = [0u32; 32];
+    let mut len = 0;
+    for (slot, ch) in codepoints.iter_mut().zip(grapheme.chars()) {
+        *slot = u32::from(ch);
+        len += 1;
+    }
+    let mut width = 0u8;
+    // SAFETY: the first `len` codepoints are initialized and width is a valid out
+    // pointer.
+    unsafe { ffi::ghostty_unicode_grapheme_width(codepoints.as_ptr(), len, &mut width) };
+    width
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -37,5 +61,17 @@ mod tests {
         assert_eq!(text_width("e\u{301}漢a"), 4);
         assert_eq!(text_width("👩\u{200d}👩\u{200d}👧"), 2);
         assert_eq!(text_width("❤\u{fe0f}"), 2);
+        for (cluster, width) in [
+            ("", 0),
+            ("a", 1),
+            ("\u{301}", 0),
+            ("漢", 2),
+            ("👩\u{200d}👩\u{200d}👧", 2),
+            ("❤\u{fe0f}", 2),
+        ] {
+            assert_eq!(grapheme_width(cluster), width, "{cluster}");
+        }
+        let long = format!("e{}", "\u{301}".repeat(100));
+        assert_eq!(grapheme_width(&long), 1);
     }
 }

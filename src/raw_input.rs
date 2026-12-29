@@ -94,8 +94,10 @@ pub fn parse_raw_input_bytes_sync(data: &[u8]) -> Vec<RawInputEvent> {
 use std::os::fd::AsRawFd;
 use tokio::sync::mpsc;
 
-use crate::input::{parse_terminal_key_sequence, TerminalKey};
-use crate::terminal_theme::{parse_default_color_response, DefaultColorKind, RgbColor};
+use crate::input::{parse_kitty_composed_text, parse_terminal_key_sequence, TerminalKey};
+use crate::terminal_theme::{
+    parse_appearance_report, parse_default_color_response, Appearance, DefaultColorKind, RgbColor,
+};
 
 const ESC: u8 = 0x1b;
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
@@ -108,6 +110,8 @@ pub enum RawInputEvent {
     Mouse(MouseEvent),
     OuterFocusGained,
     OuterFocusLost,
+    /// The outer terminal switched between light and dark.
+    HostAppearanceChanged(Appearance),
     HostDefaultColor {
         kind: DefaultColorKind,
         color: RgbColor,
@@ -154,13 +158,22 @@ impl RawInputFramer {
     fn events_from_chunks(chunks: Vec<Vec<u8>>) -> Vec<RawInputEvent> {
         chunks
             .into_iter()
-            .filter_map(|chunk| {
+            .flat_map(|chunk| {
+                let composed = std::str::from_utf8(&chunk)
+                    .ok()
+                    .and_then(parse_kitty_composed_text);
+                if let Some(keys) = composed {
+                    return keys.into_iter().map(RawInputEvent::Key).collect();
+                }
                 let event = match extract_one_event(&chunk) {
                     Some((event, _consumed)) => event,
-                    None => RawInputEvent::Key(ambiguous_prefix_key(&chunk)?),
+                    None => match ambiguous_prefix_key(&chunk) {
+                        Some(key) => RawInputEvent::Key(key),
+                        None => return Vec::new(),
+                    },
                 };
                 tracing::debug!(raw_bytes = ?chunk, event = ?event, "raw input event parsed");
-                Some(event)
+                vec![event]
             })
             .collect()
     }
@@ -656,6 +669,10 @@ fn extract_one_event(buffer: &[u8]) -> Option<(RawInputEvent, usize)> {
             return Some((RawInputEvent::HostDefaultColor { kind, color }, seq_len));
         }
 
+        if let Some(appearance) = parse_appearance_report(seq) {
+            return Some((RawInputEvent::HostAppearanceChanged(appearance), seq_len));
+        }
+
         match seq {
             "\x1b[I" => return Some((RawInputEvent::OuterFocusGained, seq_len)),
             "\x1b[O" => return Some((RawInputEvent::OuterFocusLost, seq_len)),
@@ -710,9 +727,16 @@ enum ControlString {
 }
 
 fn starts_with_incomplete_default_color_response(buffer: &[u8]) -> bool {
-    let body = match buffer.get(..5) {
-        Some(b"\x1b]10;" | b"\x1b]11;") => &buffer[5..],
-        _ => return false,
+    let body = [b"\x1b]10;", b"\x1b]11;", b"\x1b]12;"]
+        .into_iter()
+        .find_map(|command| buffer.strip_prefix(command))
+        .or_else(|| {
+            let palette = buffer.strip_prefix(b"\x1b]4;")?;
+            let index = palette.iter().take_while(|byte| byte.is_ascii_digit());
+            palette[index.count()..].strip_prefix(b";")
+        });
+    let Some(body) = body else {
+        return false;
     };
     // Anything else means the reply was abandoned and later keys are being swallowed.
     body.iter().all(|byte| {
@@ -1937,6 +1961,22 @@ mod tests {
         assert!(framer.flush_timeout().is_empty());
     }
 
+    #[test]
+    fn composed_text_becomes_one_key_per_character() {
+        let events = parse_raw_input_bytes_sync("\x1b[0;;20320:22909uq".as_bytes());
+        let text: String = events
+            .into_iter()
+            .map(|event| match event {
+                RawInputEvent::Key(TerminalKey {
+                    code: KeyCode::Char(c),
+                    ..
+                }) => c,
+                event => panic!("unexpected event {event:?}"),
+            })
+            .collect();
+        assert_eq!(text, "你好q");
+    }
+
     fn assert_mouse_moved(event: &RawInputEvent, column: u16, row: u16) {
         assert!(
             matches!(
@@ -2083,6 +2123,20 @@ mod tests {
             assert_eq!(events.len(), 1);
             assert_raw_key(events.into_iter().next().unwrap(), code, KeyModifiers::ALT);
             assert_eq!(server.push_client_chunk(b"a").len(), 1);
+        }
+    }
+
+    #[test]
+    fn split_palette_and_cursor_replies_are_held_together() {
+        let mut framer = RawInputByteFramer::for_host_input();
+        for (start, end) in [
+            ("\x1b]4;11;rgb:28", "28/00/00\x07"),
+            ("\x1b]12;rgb:1", "1/2/3\x07"),
+        ] {
+            assert!(framer.push(start.as_bytes()).is_empty());
+            assert!(framer.flush_timeout().is_empty());
+            let whole = format!("{start}{end}").into_bytes();
+            assert_eq!(framer.push(end.as_bytes()), [whole]);
         }
     }
 

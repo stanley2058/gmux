@@ -25,7 +25,7 @@ pub use memory::{CompressionProgress, MemoryUsage};
 #[allow(unused_imports)]
 pub use search::{Search, SearchMatch, SearchStatus};
 #[allow(unused_imports)]
-pub use unicode::{codepoint_width, text_width};
+pub use unicode::{codepoint_width, grapheme_width, text_width};
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -181,10 +181,13 @@ pub const MODE_MOUSE_SGR_PIXELS: u16 = 1016;
 pub const MODE_BRACKETED_PASTE: u16 = 2004;
 pub const MODE_SYNCHRONIZED_OUTPUT: u16 = 2026;
 pub const MODE_GRAPHEME_CLUSTER: u16 = 2027;
+pub const MODE_COLOR_SCHEME_REPORTS: u16 = 2031;
 
 const KITTY_IMAGE_STORAGE_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 const APC_MAX_BYTES: usize = 16 * 1024 * 1024;
 const APC_MAX_BYTES_KITTY: usize = 16 * 1024 * 1024;
+pub(crate) const KITTY_REPORT_ALL_KEYS: u8 = ffi::GHOSTTY_KITTY_KEY_REPORT_ALL as u8;
+pub(crate) const KITTY_REPORT_TEXT: u8 = ffi::GHOSTTY_KITTY_KEY_REPORT_ASSOCIATED as u8;
 pub(crate) const KITTY_UNICODE_PLACEHOLDER: u32 = 0x10EEEE;
 
 static INSTALL_PNG_DECODER: Once = Once::new();
@@ -294,6 +297,15 @@ impl CursorVisualStyle {
             _ => Self::Bar,
         }
     }
+
+    fn to_raw(self) -> ffi::GhosttyCursorStyle {
+        match self {
+            Self::Bar => ffi::GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_BAR,
+            Self::Block => ffi::GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_BLOCK,
+            Self::Underline => ffi::GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_UNDERLINE,
+            Self::BlockHollow => ffi::GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,6 +333,16 @@ pub struct RgbColor {
     pub r: u8,
     pub g: u8,
     pub b: u8,
+}
+
+impl From<RgbColor> for ffi::GhosttyColorRgb {
+    fn from(value: RgbColor) -> Self {
+        Self {
+            r: value.r,
+            g: value.g,
+            b: value.b,
+        }
+    }
 }
 
 impl From<ffi::GhosttyColorRgb> for RgbColor {
@@ -719,6 +741,14 @@ impl Terminal {
         )
     }
 
+    /// The cursor style until a program picks one, and after it resets to it.
+    pub fn set_default_cursor_style(&mut self, style: CursorVisualStyle) -> Result<(), Error> {
+        self.set_option(
+            ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE,
+            &style.to_raw(),
+        )
+    }
+
     /// Set the default foreground, dropping any color the program set over it.
     pub fn reset_foreground(&mut self, color: RgbColor) -> Result<(), Error> {
         self.reset_dynamic_color(
@@ -739,6 +769,38 @@ impl Terminal {
         )
     }
 
+    /// Set the default cursor color, keeping one the program set.
+    pub fn set_default_cursor_color(&mut self, color: RgbColor) -> Result<(), Error> {
+        self.set_option(
+            ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_COLOR_CURSOR,
+            &ffi::GhosttyColorRgb::from(color),
+        )
+    }
+
+    /// Change the first colors of the default palette where `colors` has one.
+    /// Colors the program set stay.
+    pub fn set_default_named_colors(&mut self, colors: &[Option<RgbColor>]) -> Result<(), Error> {
+        let mut palette = [ffi::GhosttyColorRgb::default(); 256];
+        // SAFETY: the library writes all 256 colors.
+        unsafe {
+            ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_COLOR_PALETTE_DEFAULT,
+                palette.as_mut_ptr().cast(),
+            )
+            .into_result()?;
+        }
+        for (entry, color) in palette.iter_mut().zip(colors) {
+            if let Some(color) = color {
+                *entry = (*color).into();
+            }
+        }
+        self.set_option(
+            ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_COLOR_PALETTE,
+            &palette,
+        )
+    }
+
     fn reset_dynamic_color(
         &mut self,
         option: ffi::GhosttyTerminalOption,
@@ -746,14 +808,7 @@ impl Terminal {
         color: RgbColor,
         reset_sequence: &[u8],
     ) -> Result<(), Error> {
-        self.set_option(
-            option,
-            &ffi::GhosttyColorRgb {
-                r: color.r,
-                g: color.g,
-                b: color.b,
-            },
-        )?;
+        self.set_option(option, &ffi::GhosttyColorRgb::from(color))?;
         // Only an escape sequence can drop an override. Writing one could cut
         // into a sequence the program is halfway through, so skip it if possible.
         if self.color(effective)? != Some(color) {
@@ -770,6 +825,14 @@ impl Terminal {
     /// The default background in effect, including one set with OSC 11.
     pub fn background(&self) -> Result<Option<RgbColor>, Error> {
         self.color(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND)
+    }
+
+    /// The cursor color a program set over the default.
+    pub fn cursor_color_override(&self) -> Option<RgbColor> {
+        let color = |data| self.color(data).ok().flatten();
+        let effective = color(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_COLOR_CURSOR);
+        let default = color(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_COLOR_CURSOR_DEFAULT);
+        effective.filter(|_| effective != default)
     }
 
     fn color(&self, data: ffi::GhosttyTerminalData) -> Result<Option<RgbColor>, Error> {
@@ -899,6 +962,45 @@ impl Terminal {
     pub fn viewport_hyperlink_uri(&self, x: u16, y: u32) -> Result<Option<String>, Error> {
         let grid_ref = self.grid_ref(ghostty_viewport_point(x, y))?;
         grid_ref_hyperlink_uri(&grid_ref)
+    }
+
+    /// Whether a shell marked the row as the start of its prompt with OSC 133.
+    pub fn row_starts_prompt(&self, y: u32) -> Result<bool, Error> {
+        let grid_ref = self.grid_ref(ghostty_screen_point(0, y))?;
+        let mut row = ffi::GhosttyRow::default();
+        let mut prompt = ffi::GhosttyRowSemanticPrompt::default();
+        // SAFETY: the reference is fresh and the last value is documented as a
+        // GhosttyRowSemanticPrompt.
+        unsafe {
+            ffi::ghostty_grid_ref_row(&grid_ref, &mut row).into_result()?;
+            ffi::ghostty_row_get(
+                row,
+                ffi::GhosttyRowData_GHOSTTY_ROW_DATA_SEMANTIC_PROMPT,
+                (&mut prompt as *mut ffi::GhosttyRowSemanticPrompt).cast(),
+            )
+            .into_result()?;
+        }
+        Ok(prompt == ffi::GhosttyRowSemanticPrompt_GHOSTTY_ROW_SEMANTIC_PROMPT)
+    }
+
+    /// The working directory as the program reported it, usually a URL. Empty
+    /// when it reported none.
+    pub fn reported_cwd(&self) -> Result<String, Error> {
+        let mut cwd = ffi::GhosttyString::default();
+        // SAFETY: the value is documented as a GhosttyString, borrowed until the
+        // terminal changes.
+        unsafe {
+            ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_PWD,
+                (&mut cwd as *mut ffi::GhosttyString).cast(),
+            )
+            .into_result()?;
+            if cwd.ptr.is_null() {
+                return Ok(String::new());
+            }
+            Ok(String::from_utf8_lossy(slice::from_raw_parts(cwd.ptr, cwd.len)).into_owned())
+        }
     }
 
     fn grid_ref(&self, point: ffi::GhosttyPoint) -> Result<ffi::GhosttyGridRef, Error> {
@@ -2112,6 +2214,11 @@ impl KeyEvent {
         let _ = unsafe { ffi::ghostty_key_event_set_mods(self.raw, mods) };
     }
 
+    /// Modifiers that were already used to produce the text of this event.
+    pub fn set_consumed_mods(&mut self, mods: u16) {
+        let _ = unsafe { ffi::ghostty_key_event_set_consumed_mods(self.raw, mods) };
+    }
+
     pub fn set_utf8(&mut self, text: &str) {
         let text = text.to_owned();
         let borrowed = ffi::GhosttyString {
@@ -2134,19 +2241,53 @@ impl Drop for KeyEvent {
     }
 }
 
+/// What the program in the terminal asked to receive for key events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyReporting {
+    pub kitty_flags: u8,
+    /// xterm modifyOtherKeys mode 2.
+    pub modify_other_keys: bool,
+}
+
+impl KeyReporting {
+    pub fn is_legacy(self) -> bool {
+        self == Self::default()
+    }
+
+    pub fn reports_releases(self) -> bool {
+        self.kitty_flags & ffi::GHOSTTY_KITTY_KEY_REPORT_EVENTS as u8 != 0
+    }
+
+    pub fn reports_all_keys(self) -> bool {
+        self.kitty_flags & KITTY_REPORT_ALL_KEYS != 0
+    }
+}
+
 pub struct KeyEncoder {
     raw: ffi::GhosttyKeyEncoder,
+    reporting: KeyReporting,
 }
 
 impl KeyEncoder {
     pub fn new() -> Result<Self, Error> {
         let mut raw = ptr::null_mut();
         unsafe { ffi::ghostty_key_encoder_new(ptr::null(), &mut raw).into_result()? };
-        Ok(Self { raw })
+        Ok(Self {
+            raw,
+            reporting: KeyReporting::default(),
+        })
     }
 
     pub fn set_from_terminal(&mut self, terminal: &Terminal) {
         let _ = unsafe { ffi::ghostty_key_encoder_set_from_terminal(self.raw, terminal.raw()) };
+        self.reporting = KeyReporting {
+            kitty_flags: terminal.kitty_keyboard_flags().unwrap_or_default(),
+            modify_other_keys: terminal.modify_other_keys().unwrap_or_default(),
+        };
+    }
+
+    pub fn reporting(&self) -> KeyReporting {
+        self.reporting
     }
 
     pub fn encode(&mut self, event: &KeyEvent) -> Result<Vec<u8>, Error> {

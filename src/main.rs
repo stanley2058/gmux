@@ -28,6 +28,7 @@ mod config;
 mod events;
 mod ghostty;
 mod handoff_runtime;
+mod host_state;
 mod input;
 mod ipc;
 mod kitty_graphics;
@@ -93,10 +94,10 @@ const DEFAULT_CONFIG: &str = r##"# gmux configuration
 # green = "#a6e3a1"
 
 [terminal]
-# TERM advertised to pane applications. Default is "xterm-ghostty" because
-# panes are rendered by Gmux's Ghostty-based terminal layer. If a server lacks
-# xterm-ghostty terminfo, set this to "xterm-256color".
-# term = "xterm-ghostty"
+# TERM advertised to pane applications. Empty means "xterm-ghostty", because
+# panes are rendered by Gmux's Ghostty-based terminal layer. If the server has no
+# terminfo entry for it, panes get "xterm-256color" instead.
+# term = ""
 
 # Commands used for scrollback snapshots. Empty means $EDITOR/$PAGER, then fallback.
 # editor = ""
@@ -236,7 +237,14 @@ const DEFAULT_CONFIG: &str = r##"# gmux configuration
 # Accepts: hex (#89b4fa), named colors (cyan, blue, magenta), or rgb(r,g,b)
 # accent = "cyan"
 
-# Background notification popup delivery
+# Bells and notifications from programs in panes
+[ui.bell]
+# Mark a tab that rang or notified while you were not looking at it.
+# visual = true
+# Ring the outer terminal when a program in a pane rings.
+# host = true
+
+# Background notification popup delivery. Programs in panes notify the same way.
 [ui.toast]
 # off = disable pop-up notifications
 # gmux = show top-right in-app toasts
@@ -562,6 +570,11 @@ fn main() -> io::Result<()> {
         if crate::kitty_graphics::is_enabled() {
             let _ = crate::kitty_graphics::clear_all_host_graphics();
         }
+        let _ = crate::host_state::write_reset(&mut io::stdout());
+        let _ = std::io::Write::write_all(
+            &mut io::stdout(),
+            crate::terminal_theme::DISABLE_APPEARANCE_REPORTS,
+        );
         let _ = execute!(
             io::stdout(),
             PopKeyboardEnhancementFlags,
@@ -595,6 +608,10 @@ fn main() -> io::Result<()> {
             EnableFocusChange,
             PushKeyboardEnhancementFlags(crate::input::ime_compatible_keyboard_enhancement_flags())
         )?;
+        std::io::Write::write_all(
+            &mut io::stdout(),
+            crate::terminal_theme::ENABLE_APPEARANCE_REPORTS,
+        )?;
 
         // Some hosts do not honor Kitty keyboard enhancement pushes for
         // Shift+Enter. Enable xterm modifyOtherKeys only on hosts where we
@@ -625,6 +642,11 @@ fn main() -> io::Result<()> {
         if crate::kitty_graphics::is_enabled() {
             crate::kitty_graphics::clear_all_host_graphics()?;
         }
+        crate::host_state::write_reset(&mut io::stdout())?;
+        std::io::Write::write_all(
+            &mut io::stdout(),
+            crate::terminal_theme::DISABLE_APPEARANCE_REPORTS,
+        )?;
         execute!(
             io::stdout(),
             PopKeyboardEnhancementFlags,

@@ -217,6 +217,8 @@ impl AppState {
             'e' => self.copy_mode_word_motion(terminal_runtimes, WordMotion::NextEnd),
             '{' => self.copy_mode_paragraph(terminal_runtimes, -1),
             '}' => self.copy_mode_paragraph(terminal_runtimes, 1),
+            '[' => self.copy_mode_prompt(terminal_runtimes, true),
+            ']' => self.copy_mode_prompt(terminal_runtimes, false),
             _ => {}
         }
     }
@@ -684,6 +686,39 @@ impl AppState {
             if did_not_move || at_top || at_bottom {
                 return;
             }
+        }
+    }
+
+    fn copy_mode_prompt(&mut self, terminal_runtimes: &TerminalRuntimeRegistry, backward: bool) {
+        let Some(copy_mode) = self.copy_mode else {
+            return;
+        };
+        let Some(info) = self.pane_info_by_id(copy_mode.pane_id).cloned() else {
+            self.exit_copy_mode(terminal_runtimes, false);
+            return;
+        };
+        let viewport_top = self
+            .pane_scroll_metrics(terminal_runtimes, copy_mode.pane_id)
+            .map_or(0, |metrics| {
+                metrics
+                    .max_offset_from_bottom
+                    .saturating_sub(metrics.offset_from_bottom)
+            });
+        let row = viewport_top + usize::from(copy_mode.cursor_row);
+        let prompt = self
+            .session_index()
+            .and_then(|ws_idx| {
+                self.runtime_for_pane_in_session_at(terminal_runtimes, ws_idx, copy_mode.pane_id)
+            })
+            .and_then(|runtime| runtime.prompt_row(row, backward));
+        if let Some(prompt) = prompt {
+            self.move_copy_mode_cursor_to_absolute_row(
+                terminal_runtimes,
+                copy_mode,
+                info,
+                prompt,
+                0,
+            );
         }
     }
 
@@ -1261,6 +1296,30 @@ mod tests {
         app.handle_copy_mode_key(TerminalKey::new(KeyCode::Char('w'), KeyModifiers::empty()));
 
         assert_eq!(app.state.copy_mode.expect("copy mode").cursor_col, 10);
+    }
+
+    #[tokio::test]
+    async fn copy_mode_brackets_jump_between_shell_prompts() {
+        let mut bytes = Vec::new();
+        for command in 0..3 {
+            bytes.extend_from_slice(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07");
+            for line in 0..6 {
+                bytes.extend_from_slice(format!("out {command} {line}\r\n").as_bytes());
+            }
+            bytes.extend_from_slice(b"\x1b]133;D;0\x07");
+        }
+        let (mut app, pane_id) = app_with_copy_scrollback(&bytes);
+        app.state.enter_copy_mode(&app.terminal_runtimes);
+        let mut jump = |key: char| {
+            app.state.handle_copy_mode_key(
+                &app.terminal_runtimes,
+                TerminalKey::new(KeyCode::Char(key), KeyModifiers::empty()),
+            );
+            copy_mode_cursor_absolute_row(&app, pane_id)
+        };
+
+        assert_eq!(['[', '[', '[', '['].map(&mut jump), [14, 7, 0, 0]);
+        assert_eq!([']', ']', ']'].map(&mut jump), [7, 14, 14]);
     }
 
     #[tokio::test]

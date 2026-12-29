@@ -185,6 +185,22 @@ impl PrefixInputSource for RealPrefixInputSource {
     }
 }
 
+pub fn hostname() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let mut name = [0u8; 256];
+        // SAFETY: the buffer is writable for the length given.
+        let result = unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) };
+        if result != 0 {
+            return None;
+        }
+        let name = std::ffi::CStr::from_bytes_until_nul(&name).ok()?;
+        name.to_str().ok().map(str::to_owned)
+    }
+    #[cfg(not(unix))]
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

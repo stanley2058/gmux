@@ -34,6 +34,8 @@ use crate::app;
 use crate::config;
 use crate::events::AppEvent;
 use crate::ipc::{remove_socket_file_if_owned, SocketFileIdentity};
+use crate::layout::PaneId;
+use crate::pane::PaneAlert;
 use crate::protocol::{
     self, AttachScrollDirection, AttachScrollSource, FrameData, FrameDebugTiming, ServerMessage,
 };
@@ -49,7 +51,6 @@ use crate::server::keybindings::{app_keybindings, apply_keybindings};
 use crate::server::notifications::{should_forward_toast_to_clients, toast_notify_kind};
 use crate::server::render_snapshot::{AppFrameSnapshot, ServerRenderDebug};
 use crate::server::socket_paths::{bind_client_socket, client_socket_path};
-use crate::server::terminal_attach::paste_payload_for_runtime;
 
 mod panic_recovery;
 use panic_recovery::{catch, PanicHistory, PanicPhase};
@@ -564,6 +565,7 @@ impl HeadlessServer {
 
                 self.drain_client_config_reload_request();
                 self.stream_host_mouse_capture_mode();
+                self.stream_host_state();
 
                 self.app.sync_headless_animation_timer(now);
                 now
@@ -1295,6 +1297,15 @@ impl HeadlessServer {
         client_id: u64,
         events: &[crate::raw_input::RawInputEvent],
     ) -> bool {
+        let appearance_changed = events.iter().any(|event| {
+            matches!(
+                event,
+                crate::raw_input::RawInputEvent::HostAppearanceChanged(_)
+            )
+        });
+        if appearance_changed {
+            self.send_to_client(client_id, ServerMessage::QueryHostColors);
+        }
         let Some(client) = self.clients.get_mut(&client_id) else {
             return false;
         };
@@ -1523,8 +1534,8 @@ impl HeadlessServer {
         }) = self.clients.get(&client_id)
         {
             if let Some(runtime) = self.runtime_for_terminal_id_string(terminal_id) {
-                let payload = paste_payload_for_runtime(runtime, &path);
-                if let Err(err) = runtime.try_send_bytes(Bytes::from(payload)) {
+                if let Err(err) = runtime.try_send_bytes(Bytes::from(runtime.paste_payload(&path)))
+                {
                     warn!(client_id, terminal_id = %terminal_id, err = %err, "terminal attach clipboard image paste failed");
                 } else {
                     let terminal_id = terminal_id.clone();
@@ -1649,6 +1660,12 @@ impl HeadlessServer {
                             ));
                     }
                 }
+                true
+            }
+            AppEvent::PaneAlert { pane_id, alert } => {
+                self.forward_pane_alert(pane_id, &alert);
+                self.app
+                    .handle_internal_event(AppEvent::PaneAlert { pane_id, alert });
                 true
             }
             // The name lives in the pane runtime; only a redraw is needed.
@@ -2490,6 +2507,54 @@ impl HeadlessServer {
         }
 
         changed
+    }
+
+    fn forward_pane_alert(&mut self, pane_id: PaneId, alert: &PaneAlert) {
+        match alert {
+            PaneAlert::Bell => {
+                if self.app.state.bell_config.host {
+                    self.send_to_foreground_client(ServerMessage::Bell);
+                }
+            }
+            PaneAlert::Notification { .. } => {
+                let Some(kind) = toast_notify_kind(self.app.state.toast_delivery()) else {
+                    return;
+                };
+                if let Some((title, text)) = self.app.state.toast_text_for_alert(pane_id, alert) {
+                    self.send_to_foreground_client(ServerMessage::Notify {
+                        kind,
+                        message: format!("{title}: {text}"),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Tells every client what the focused pane wants from the outer terminal.
+    fn stream_host_state(&mut self) {
+        let focused = self.app.focused_host_state();
+        let changed = self.clients.iter().filter_map(|(&client_id, client)| {
+            let state = match &client.mode {
+                // Its keys only reach the detach binding.
+                ClientConnectionMode::App if client.read_only => crate::host_state::HostState {
+                    all_keys: false,
+                    ..focused
+                },
+                ClientConnectionMode::App if client.is_full_app_client() => focused,
+                ClientConnectionMode::App => return None,
+                ClientConnectionMode::TerminalAttach { terminal_id } => {
+                    self.app.attached_host_state(terminal_id)
+                }
+            };
+            (client.host_state != state).then_some((client_id, state))
+        });
+        for (client_id, state) in changed.collect::<Vec<_>>() {
+            if self.send_to_client(client_id, ServerMessage::HostState(state)) {
+                if let Some(client) = self.clients.get_mut(&client_id) {
+                    client.host_state = state;
+                }
+            }
+        }
     }
 
     fn stream_host_mouse_capture_mode(&mut self) {
@@ -6628,6 +6693,7 @@ next_tab = ""
                         g: 0x22,
                         b: 0x33,
                     }),
+                    ..Default::default()
                 },
                 None,
                 1,
@@ -6651,6 +6717,7 @@ next_tab = ""
                         g: 0xee,
                         b: 0xff,
                     }),
+                    ..Default::default()
                 },
                 None,
                 2,
@@ -8682,6 +8749,122 @@ next_tab = ""
         );
         let copied = server.app.state.paste_buffers.get(None).expect("buffer");
         assert_eq!(copied.text, "test");
+    }
+
+    #[tokio::test]
+    async fn a_host_appearance_change_reaches_programs_after_its_colors() {
+        let mut server = test_headless_server();
+        let (writer, control_rx, _render_rx) = test_client_writer();
+        server.clients.insert(
+            1,
+            ClientConnection::new(
+                (80, 24),
+                crate::kitty_graphics::HostCellSize::default(),
+                crate::terminal_theme::TerminalTheme::default(),
+                None,
+                1,
+                RenderEncoding::SemanticFrame,
+                Some(writer),
+            ),
+        );
+        server.foreground_client_id = Some(1);
+        let (asked, mut asked_rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        asked.test_process_pty_bytes(b"\x1b[?2031h");
+        let (other, mut other_rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        for runtime in [asked, other] {
+            server
+                .app
+                .terminal_runtimes
+                .insert(crate::terminal::TerminalId::alloc(), runtime);
+        }
+        let mut input = |bytes: &[u8]| {
+            let events = crate::raw_input::parse_raw_input_bytes(bytes);
+            server.update_client_host_theme_from_events(1, &events);
+        };
+
+        input(b"\x1b]11;rgb:00/00/00\x1b\\");
+        assert_eq!(&asked_rx.try_recv().unwrap()[..], b"\x1b[?997;1n");
+        input(b"\x1b[?997;2n");
+        assert!(asked_rx.try_recv().is_err());
+        assert_eq!(
+            read_server_message(control_rx.recv().unwrap()),
+            ServerMessage::QueryHostColors
+        );
+        input(b"\x1b]11;rgb:ff/ff/ff\x1b\\");
+        assert_eq!(&asked_rx.try_recv().unwrap()[..], b"\x1b[?997;2n");
+        assert!(other_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn clients_hear_bells_and_follow_the_focused_pane() {
+        let mut server = test_headless_server();
+        let mut receivers = Vec::new();
+        for client_id in [1, 2] {
+            let (writer, control_rx, _) = test_client_writer();
+            receivers.push(control_rx);
+            server.clients.insert(
+                client_id,
+                ClientConnection::new(
+                    (80, 24),
+                    crate::kitty_graphics::HostCellSize::default(),
+                    crate::terminal_theme::TerminalTheme::default(),
+                    None,
+                    client_id,
+                    RenderEncoding::SemanticFrame,
+                    Some(writer),
+                ),
+            );
+        }
+        server.foreground_client_id = Some(2);
+        let mut workspace = crate::workspace::Workspace::test_new("test");
+        let pane_id = workspace.tabs[0].root_pane;
+        let runtime = crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 24, b"");
+        runtime.test_process_pty_bytes(b"\x1b[>8u\x1b]9;4;1;30\x1b\\");
+        workspace.test_runtimes.insert(pane_id, runtime);
+        server.app.state.sessions = vec![workspace];
+        server.app.state.active_session = Some(0);
+        server.app.state.mode = crate::app::Mode::Terminal;
+        let received = |server: &mut HeadlessServer| {
+            server.stream_host_state();
+            receivers
+                .iter()
+                .map(|rx| {
+                    std::iter::from_fn(|| rx.recv_timeout(Duration::ZERO).ok())
+                        .map(read_server_message)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let bell = AppEvent::PaneAlert {
+            pane_id,
+            alert: PaneAlert::Bell,
+        };
+        server.handle_internal_event_with_forwarding(bell);
+        let shown = server.app.focused_host_state();
+        assert!(shown.all_keys && shown.progress.is_some());
+        assert_eq!(
+            received(&mut server),
+            [
+                vec![ServerMessage::HostState(shown)],
+                vec![ServerMessage::Bell, ServerMessage::HostState(shown)]
+            ]
+        );
+        assert_eq!(received(&mut server), [vec![], vec![]]);
+
+        server.clients.get_mut(&1).unwrap().read_only = true;
+        let watched = crate::host_state::HostState {
+            all_keys: false,
+            ..shown
+        };
+        assert_eq!(
+            received(&mut server),
+            [vec![ServerMessage::HostState(watched)], vec![]]
+        );
+
+        server.app.state.sessions[0].test_runtimes.clear();
+        let cleared = || vec![ServerMessage::HostState(Default::default())];
+        assert_eq!(received(&mut server), [cleared(), cleared()]);
     }
 
     #[test]

@@ -27,15 +27,22 @@ use crate::pty::actor::{
 use crate::render_signal::RenderSignal;
 
 mod compression;
+mod effects;
+mod environment;
 mod foreground;
 mod input;
 mod kitty_keyboard;
+mod kitty_notification;
 mod osc;
 mod render_hold;
+mod reported_cwd;
 mod shutdown;
 mod state;
 mod terminal;
 
+pub(crate) use self::effects::PaneAlert;
+pub(crate) use self::environment::resolve_pane_term;
+use self::environment::{apply_pane_terminal_env, normalized_pane_term};
 use self::render_hold::HoldWatch;
 pub(crate) use self::shutdown::wait_for_pane_shutdowns;
 pub(crate) use self::terminal::{DrawnDetails, TerminalDirtyPatch, TerminalDirtyPatchOutcome};
@@ -47,8 +54,6 @@ pub use self::{
 
 const PANE_TERM: &str = crate::config::DEFAULT_TERMINAL_TERM;
 const CHILD_WATCHER_STACK_BYTES: usize = 256 * 1024;
-const PANE_COLORTERM: &str = "truecolor";
-
 /// Asks the main loop to show one pane's new output.
 #[derive(Clone)]
 struct RenderRequester {
@@ -100,6 +105,11 @@ fn pty_read_handler(
                 }
             });
         }
+        for alert in result.alerts {
+            if let Err(err) = events.try_send(AppEvent::PaneAlert { pane_id, alert }) {
+                debug!(pane = pane_id.raw(), %err, "dropped an alert");
+            }
+        }
         for content in result.clipboard_writes {
             if let Err(err) = events.try_send(AppEvent::ClipboardWrite { content }) {
                 warn!(
@@ -113,24 +123,6 @@ fn pty_read_handler(
             terminal_responses: result.terminal_responses,
         }
     }
-}
-
-fn normalized_pane_term(term: &str) -> &str {
-    let trimmed = term.trim();
-    if trimmed.is_empty() {
-        PANE_TERM
-    } else {
-        trimmed
-    }
-}
-
-fn apply_pane_terminal_env(cmd: &mut CommandBuilder, term: &str) {
-    // Each pane is rendered by gmux's own terminal layer, not the outer terminal
-    // that launched the app. Advertising the inherited TERM leaks the host terminal
-    // identity into shells and across SSH, which breaks redraw and cursor movement
-    // when the remote side lacks matching terminfo entries.
-    cmd.env("TERM", normalized_pane_term(term));
-    cmd.env("COLORTERM", PANE_COLORTERM);
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1198,6 +1190,10 @@ impl PaneRuntime {
         (pid > 0).then_some(pid)
     }
 
+    pub fn prompt_row(&self, row: usize, backward: bool) -> Option<usize> {
+        self.terminal.prompt_row(row, backward)
+    }
+
     pub fn extract_selection(&self, selection: &crate::selection::Selection) -> Option<String> {
         self.terminal.extract_selection(selection)
     }
@@ -1254,6 +1250,18 @@ impl PaneRuntime {
             .encode_terminal_key(key, self.keyboard_protocol())
     }
 
+    pub fn report_color_scheme(&self) {
+        if let Some(report) = self.terminal.color_scheme_report() {
+            if let Err(err) = self.try_send_bytes(Bytes::from_static(report)) {
+                warn!(%err, "failed to report the color scheme to a pane");
+            }
+        }
+    }
+
+    pub fn host_state(&self) -> crate::host_state::HostState {
+        self.terminal.host_state()
+    }
+
     pub async fn send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::SendError<Bytes>> {
         self.io.send_bytes(bytes).await
     }
@@ -1278,7 +1286,9 @@ impl PaneRuntime {
         {
             format!("\x1b[200~{text}\x1b[201~")
         } else {
-            text.to_string()
+            // Enter sends a carriage return. Programs that read keys instead of
+            // lines take a line feed for Ctrl+J.
+            text.replace("\r\n", "\r").replace('\n', "\r")
         }
     }
 
@@ -1457,10 +1467,12 @@ impl PaneRuntime {
         )))
     }
 
-    /// Get the current working directory of the child shell process.
+    /// Get the current working directory of the child shell process, or the one
+    /// it reported when the process has none to offer.
     pub fn cwd(&self) -> Option<std::path::PathBuf> {
         let pid = self.child_pid.load(Ordering::Relaxed);
-        crate::platform::process_cwd(pid)
+        usable_process_cwd(pid)
+            .or_else(|| reported_cwd::local_directory(&self.terminal.reported_cwd()?))
     }
 
     /// Get the current working directory of the process group controlling the pane PTY.
@@ -2060,6 +2072,15 @@ mod tests {
                 modify_other_keys: true,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn unbracketed_paste_sends_carriage_returns() {
+        let (runtime, _rx) = PaneRuntime::test_with_channel(20, 5);
+        let paste = || runtime.paste_payload("one\r\ntwo\nthree\r");
+        assert_eq!(paste(), "one\rtwo\rthree\r");
+        runtime.test_process_pty_bytes(b"\x1b[?2004h");
+        assert_eq!(paste(), "\x1b[200~one\r\ntwo\nthree\r\x1b[201~");
     }
 
     #[tokio::test]

@@ -113,14 +113,25 @@ impl App {
     ) -> bool {
         let previous_mode = self.state.mode;
         let changed = match event {
-            crate::raw_input::RawInputEvent::Key(key) => {
+            crate::raw_input::RawInputEvent::Key(mut key) => {
                 let key_id = repeat_key_identity(&key);
+                match self.pass_through_key_event(key) {
+                    super::input::PassThrough::NotApplicable => {}
+                    outcome => {
+                        if let super::input::PassThrough::Forwarded { terminal_id } = outcome {
+                            self.arm_input_render_bypass_for_terminal(&terminal_id);
+                        }
+                        return false;
+                    }
+                }
                 match key.kind {
                     crossterm::event::KeyEventKind::Press => {
+                        self.held_keys.press(&key, None);
                         if self.state.mode == Mode::Terminal {
                             self.suppressed_repeat_keys.remove(&key_id);
                         } else {
                             self.suppressed_repeat_keys.insert(key_id);
+                            key = key.as_typed();
                         }
                         self.handle_key(key).await;
                         true
@@ -135,10 +146,7 @@ impl App {
                             false
                         }
                     }
-                    crossterm::event::KeyEventKind::Release => {
-                        self.suppressed_repeat_keys.remove(&key_id);
-                        false
-                    }
+                    crossterm::event::KeyEventKind::Release => false,
                 }
             }
             crate::raw_input::RawInputEvent::Paste(text) => {
@@ -165,6 +173,13 @@ impl App {
             crate::raw_input::RawInputEvent::OuterFocusLost => {
                 self.state.outer_terminal_focus = Some(false);
                 false
+            }
+            crate::raw_input::RawInputEvent::HostAppearanceChanged(appearance) => {
+                self.query_host_terminal_theme(self.focused_host_state().cursor_color.is_some());
+                self.set_host_terminal_theme(crate::terminal_theme::TerminalTheme {
+                    reported_appearance: Some(appearance),
+                    ..self.state.host_terminal_theme
+                })
             }
             crate::raw_input::RawInputEvent::HostDefaultColor { kind, color } => {
                 self.update_host_terminal_theme(kind, color)

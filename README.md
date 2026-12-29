@@ -97,7 +97,7 @@ gmux kill-session -t api
 
 **Sessions, tabs, panes.** A session contains tabs, and a tab contains panes. Panes are real PTYs running shells or commands.
 
-**Copy mode.** Press `ctrl+b [` for keyboard copy mode. Move with `h/j/k/l`, `w/b/e`, and `{`/`}`. Start selection with `v` or Space, copy with `y` or Enter, open a frozen scrollback snapshot with `o`/`O` for pager/editor, and exit with `q` or Esc. Mouse selection inside panes is supported too. Search with `/` or, towards older output, `?`. `n` repeats a search in its direction and `N` reverses it. Set `copy_search_smart_case = true` under `[ui]` to ignore case in searches without an uppercase letter.
+**Copy mode.** Press `ctrl+b [` for keyboard copy mode. Move with `h/j/k/l`, `w/b/e`, and `{`/`}`. With shell integration (OSC 133), `[` and `]` jump to the previous and next prompt. Start selection with `v` or Space, copy with `y` or Enter, open a frozen scrollback snapshot with `o`/`O` for pager/editor, and exit with `q` or Esc. Mouse selection inside panes is supported too. Search with `/` or, towards older output, `?`. `n` repeats a search in its direction and `N` reverses it. Set `copy_search_smart_case = true` under `[ui]` to ignore case in searches without an uppercase letter.
 
 **Paste buffers.** Text copied in gmux, by a pane program, or with `gmux set-buffer` goes to a list in the server's memory. Press `ctrl+b =` to pick an entry to paste, or use the pane's right-click menu. The list holds up to 50 entries and 8 MiB, is never written to disk, and is lost when the server restarts or upgrades.
 

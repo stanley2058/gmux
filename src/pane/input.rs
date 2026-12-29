@@ -1,3 +1,5 @@
+use crossterm::event::{KeyCode, KeyModifiers};
+
 pub(super) fn ghostty_key_event_from_terminal_key(
     key: crate::input::TerminalKey,
 ) -> Option<crate::ghostty::KeyEvent> {
@@ -14,26 +16,60 @@ pub(super) fn ghostty_key_event_from_terminal_key(
         }
     });
     event.set_mods(ghostty_mods_from_key_modifiers(key.modifiers));
-    event.set_key(ghostty_key_from_crossterm_key_code(
-        key.code,
-        key.shifted_codepoint,
-    )?);
+    event.set_key(ghostty_key_from_crossterm_key_code(key.code)?);
 
-    if let Some(text) = ghostty_key_text(key) {
-        event.set_utf8(&text);
+    if let KeyCode::Char(c) = key.code {
+        let shifted = key
+            .modifiers
+            .contains(KeyModifiers::SHIFT)
+            .then(|| shifted_char(key, c))
+            .flatten();
+        if shifted.is_some() {
+            event.set_consumed_mods(crate::ghostty::MOD_SHIFT);
+        }
+        event.set_utf8(shifted.unwrap_or(c).encode_utf8(&mut [0; 4]));
+        let unshifted = if key.modifiers.contains(KeyModifiers::SHIFT) {
+            c.to_ascii_lowercase()
+        } else {
+            c
+        };
+        event.set_unshifted_codepoint(unshifted as u32);
     } else {
         event.set_utf8("");
-    }
-
-    if let Some(codepoint) = ghostty_unshifted_codepoint(key) {
-        event.set_unshifted_codepoint(codepoint);
     }
 
     Some(event)
 }
 
-pub(super) fn ghostty_prefers_gmux_text_encoding(key: crate::input::TerminalKey) -> bool {
-    matches!(key.code, crossterm::event::KeyCode::Char(_))
+fn shifted_char(key: crate::input::TerminalKey, c: char) -> Option<char> {
+    key.shifted_codepoint
+        .and_then(char::from_u32)
+        .or_else(|| c.is_ascii_alphabetic().then(|| c.to_ascii_uppercase()))
+}
+
+/// Keys that Ghostty encodes for programs that negotiated no key protocol. All
+/// others keep the gmux encoding, because Ghostty adds CSI u forms that such
+/// programs do not expect.
+pub(super) fn ghostty_encodes_legacy_key(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::Backspace
+            | KeyCode::Enter
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Delete
+            | KeyCode::Insert
+            | KeyCode::Esc
+            | KeyCode::F(1..=12)
+    )
 }
 
 pub(super) fn ghostty_mods_from_key_modifiers(modifiers: crossterm::event::KeyModifiers) -> u16 {
@@ -168,31 +204,9 @@ pub(super) fn ghostty_mouse_event_from_wheel_kind(
     Some(event)
 }
 
-fn ghostty_key_text(key: crate::input::TerminalKey) -> Option<String> {
-    match key.code {
-        crossterm::event::KeyCode::Char(c) => Some(
-            key.shifted_codepoint
-                .and_then(char::from_u32)
-                .unwrap_or(c)
-                .to_string(),
-        ),
-        _ => None,
-    }
-}
-
-fn ghostty_unshifted_codepoint(key: crate::input::TerminalKey) -> Option<u32> {
-    match key.code {
-        crossterm::event::KeyCode::Char(c) => Some(c as u32),
-        _ => None,
-    }
-}
-
-fn ghostty_key_from_crossterm_key_code(
-    code: crossterm::event::KeyCode,
-    shifted_codepoint: Option<u32>,
-) -> Option<u32> {
+fn ghostty_key_from_crossterm_key_code(code: KeyCode) -> Option<u32> {
     use crate::ghostty::ffi;
-    use crossterm::event::KeyCode;
+    use crossterm::event::{MediaKeyCode, ModifierKeyCode};
 
     match code {
         KeyCode::Backspace => Some(ffi::GhosttyKey_GHOSTTY_KEY_BACKSPACE),
@@ -209,6 +223,35 @@ fn ghostty_key_from_crossterm_key_code(
         KeyCode::Delete => Some(ffi::GhosttyKey_GHOSTTY_KEY_DELETE),
         KeyCode::Insert => Some(ffi::GhosttyKey_GHOSTTY_KEY_INSERT),
         KeyCode::Esc => Some(ffi::GhosttyKey_GHOSTTY_KEY_ESCAPE),
+        KeyCode::CapsLock => Some(ffi::GhosttyKey_GHOSTTY_KEY_CAPS_LOCK),
+        KeyCode::ScrollLock => Some(ffi::GhosttyKey_GHOSTTY_KEY_SCROLL_LOCK),
+        KeyCode::NumLock => Some(ffi::GhosttyKey_GHOSTTY_KEY_NUM_LOCK),
+        KeyCode::PrintScreen => Some(ffi::GhosttyKey_GHOSTTY_KEY_PRINT_SCREEN),
+        KeyCode::Pause => Some(ffi::GhosttyKey_GHOSTTY_KEY_PAUSE),
+        KeyCode::Menu => Some(ffi::GhosttyKey_GHOSTTY_KEY_CONTEXT_MENU),
+        KeyCode::KeypadBegin => Some(ffi::GhosttyKey_GHOSTTY_KEY_NUMPAD_BEGIN),
+        KeyCode::Media(media) => Some(match media {
+            MediaKeyCode::PlayPause => ffi::GhosttyKey_GHOSTTY_KEY_MEDIA_PLAY_PAUSE,
+            MediaKeyCode::Stop => ffi::GhosttyKey_GHOSTTY_KEY_MEDIA_STOP,
+            MediaKeyCode::TrackNext => ffi::GhosttyKey_GHOSTTY_KEY_MEDIA_TRACK_NEXT,
+            MediaKeyCode::TrackPrevious => ffi::GhosttyKey_GHOSTTY_KEY_MEDIA_TRACK_PREVIOUS,
+            MediaKeyCode::LowerVolume => ffi::GhosttyKey_GHOSTTY_KEY_AUDIO_VOLUME_DOWN,
+            MediaKeyCode::RaiseVolume => ffi::GhosttyKey_GHOSTTY_KEY_AUDIO_VOLUME_UP,
+            MediaKeyCode::MuteVolume => ffi::GhosttyKey_GHOSTTY_KEY_AUDIO_VOLUME_MUTE,
+            _ => return None,
+        }),
+        KeyCode::Modifier(modifier) => Some(match modifier {
+            ModifierKeyCode::LeftShift => ffi::GhosttyKey_GHOSTTY_KEY_SHIFT_LEFT,
+            ModifierKeyCode::RightShift => ffi::GhosttyKey_GHOSTTY_KEY_SHIFT_RIGHT,
+            ModifierKeyCode::LeftControl => ffi::GhosttyKey_GHOSTTY_KEY_CONTROL_LEFT,
+            ModifierKeyCode::RightControl => ffi::GhosttyKey_GHOSTTY_KEY_CONTROL_RIGHT,
+            ModifierKeyCode::LeftAlt => ffi::GhosttyKey_GHOSTTY_KEY_ALT_LEFT,
+            ModifierKeyCode::RightAlt => ffi::GhosttyKey_GHOSTTY_KEY_ALT_RIGHT,
+            ModifierKeyCode::LeftSuper => ffi::GhosttyKey_GHOSTTY_KEY_META_LEFT,
+            ModifierKeyCode::RightSuper => ffi::GhosttyKey_GHOSTTY_KEY_META_RIGHT,
+            _ => return None,
+        }),
+        KeyCode::F(n @ 13..=25) => Some(ffi::GhosttyKey_GHOSTTY_KEY_F13 + u32::from(n - 13)),
         KeyCode::F(n) => Some(match n {
             1 => ffi::GhosttyKey_GHOSTTY_KEY_F1,
             2 => ffi::GhosttyKey_GHOSTTY_KEY_F2,
@@ -224,21 +267,17 @@ fn ghostty_key_from_crossterm_key_code(
             12 => ffi::GhosttyKey_GHOSTTY_KEY_F12,
             _ => return None,
         }),
-        KeyCode::Char(c) => ghostty_key_from_char(c, shifted_codepoint),
+        KeyCode::Char(c) => {
+            Some(ghostty_key_from_char(c).unwrap_or(ffi::GhosttyKey_GHOSTTY_KEY_UNIDENTIFIED))
+        }
         _ => None,
     }
 }
 
-fn ghostty_key_from_char(c: char, shifted_codepoint: Option<u32>) -> Option<u32> {
+fn ghostty_key_from_char(c: char) -> Option<u32> {
     use crate::ghostty::ffi;
 
-    let base = if let Some(shifted) = shifted_codepoint.and_then(char::from_u32) {
-        ghostty_unshifted_ascii_pair(shifted).unwrap_or(c)
-    } else {
-        c
-    };
-
-    match base.to_ascii_lowercase() {
+    match c.to_ascii_lowercase() {
         'a' => Some(ffi::GhosttyKey_GHOSTTY_KEY_A),
         'b' => Some(ffi::GhosttyKey_GHOSTTY_KEY_B),
         'c' => Some(ffi::GhosttyKey_GHOSTTY_KEY_C),
@@ -291,29 +330,212 @@ fn ghostty_key_from_char(c: char, shifted_codepoint: Option<u32>) -> Option<u32>
     }
 }
 
-fn ghostty_unshifted_ascii_pair(c: char) -> Option<char> {
-    Some(match c {
-        '!' => '1',
-        '@' => '2',
-        '#' => '3',
-        '$' => '4',
-        '%' => '5',
-        '^' => '6',
-        '&' => '7',
-        '*' => '8',
-        '(' => '9',
-        ')' => '0',
-        '_' => '-',
-        '+' => '=',
-        '{' => '[',
-        '}' => ']',
-        '|' => '\\',
-        ':' => ';',
-        '"' => '\'',
-        '<' => ',',
-        '>' => '.',
-        '?' => '/',
-        '~' => '`',
-        _ => return None,
-    })
+#[cfg(test)]
+mod tests {
+    use super::super::terminal::GhosttyPaneTerminal;
+    use super::*;
+    use crate::input::{encode_terminal_key, KeyboardProtocol, TerminalKey};
+    use crossterm::event::{KeyEventKind, ModifierKeyCode};
+
+    fn pane(setup: &[u8]) -> GhosttyPaneTerminal {
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let mut terminal = crate::ghostty::Terminal::new(80, 24, 0).unwrap();
+        terminal.write(setup);
+        GhosttyPaneTerminal::new(terminal, tx).unwrap()
+    }
+
+    fn encoded(pane: &GhosttyPaneTerminal, key: TerminalKey) -> String {
+        let protocol = pane.keyboard_protocol().unwrap();
+        pane.encode_terminal_key(key, protocol)
+            .escape_ascii()
+            .to_string()
+    }
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> TerminalKey {
+        TerminalKey::new(code, modifiers)
+    }
+
+    fn all_modifiers() -> impl Iterator<Item = KeyModifiers> {
+        (0..64).map(KeyModifiers::from_bits_truncate)
+    }
+
+    // Columns: none, shift, ctrl, ctrl+shift, alt, alt+shift, ctrl+alt,
+    // ctrl+alt+shift.
+    #[rustfmt::skip]
+    const LEGACY_SPECIAL_KEYS: &[(KeyCode, [&str; 8])] = &[
+        (KeyCode::Backspace, [r"\x7f", r"\x7f", r"\x08", r"\x08", r"\x1b\x7f", r"\x1b\x7f", r"\x1b\x08", r"\x1b\x08"]),
+        (KeyCode::Enter, [r"\r", r"\x1b[27;2;13~", r"\x1b[27;5;13~", r"\x1b[27;6;13~", r"\x1b\r", r"\x1b[27;4;13~", r"\x1b[27;7;13~", r"\x1b[27;8;13~"]),
+        (KeyCode::Left, [r"\x1b[D", r"\x1b[1;2D", r"\x1b[1;5D", r"\x1b[1;6D", r"\x1b[1;3D", r"\x1b[1;4D", r"\x1b[1;7D", r"\x1b[1;8D"]),
+        (KeyCode::Right, [r"\x1b[C", r"\x1b[1;2C", r"\x1b[1;5C", r"\x1b[1;6C", r"\x1b[1;3C", r"\x1b[1;4C", r"\x1b[1;7C", r"\x1b[1;8C"]),
+        (KeyCode::Up, [r"\x1b[A", r"\x1b[1;2A", r"\x1b[1;5A", r"\x1b[1;6A", r"\x1b[1;3A", r"\x1b[1;4A", r"\x1b[1;7A", r"\x1b[1;8A"]),
+        (KeyCode::Down, [r"\x1b[B", r"\x1b[1;2B", r"\x1b[1;5B", r"\x1b[1;6B", r"\x1b[1;3B", r"\x1b[1;4B", r"\x1b[1;7B", r"\x1b[1;8B"]),
+        (KeyCode::Home, [r"\x1b[H", r"\x1b[1;2H", r"\x1b[1;5H", r"\x1b[1;6H", r"\x1b[1;3H", r"\x1b[1;4H", r"\x1b[1;7H", r"\x1b[1;8H"]),
+        (KeyCode::End, [r"\x1b[F", r"\x1b[1;2F", r"\x1b[1;5F", r"\x1b[1;6F", r"\x1b[1;3F", r"\x1b[1;4F", r"\x1b[1;7F", r"\x1b[1;8F"]),
+        (KeyCode::PageUp, [r"\x1b[5~", r"\x1b[5;2~", r"\x1b[5;5~", r"\x1b[5;6~", r"\x1b[5;3~", r"\x1b[5;4~", r"\x1b[5;7~", r"\x1b[5;8~"]),
+        (KeyCode::PageDown, [r"\x1b[6~", r"\x1b[6;2~", r"\x1b[6;5~", r"\x1b[6;6~", r"\x1b[6;3~", r"\x1b[6;4~", r"\x1b[6;7~", r"\x1b[6;8~"]),
+        (KeyCode::Tab, [r"\t", r"\x1b[Z", r"\x1b[27;5;9~", r"\x1b[27;6;9~", r"\x1b\t", r"\x1b[27;4;9~", r"\x1b[27;7;9~", r"\x1b[27;8;9~"]),
+        (KeyCode::BackTab, [r"\t", r"\x1b[Z", r"\x1b[27;5;9~", r"\x1b[27;6;9~", r"\x1b\t", r"\x1b[27;4;9~", r"\x1b[27;7;9~", r"\x1b[27;8;9~"]),
+        (KeyCode::Delete, [r"\x1b[3~", r"\x1b[3;2~", r"\x1b[3;5~", r"\x1b[3;6~", r"\x1b[3;3~", r"\x1b[3;4~", r"\x1b[3;7~", r"\x1b[3;8~"]),
+        (KeyCode::Insert, [r"\x1b[2~", r"\x1b[2;2~", r"\x1b[2;5~", r"\x1b[2;6~", r"\x1b[2;3~", r"\x1b[2;4~", r"\x1b[2;7~", r"\x1b[2;8~"]),
+        (KeyCode::Esc, [r"\x1b", r"\x1b[27;2;27~", r"\x1b[27;5;27~", r"\x1b[27;6;27~", r"\x1b\x1b", r"\x1b[27;4;27~", r"\x1b[27;7;27~", r"\x1b[27;8;27~"]),
+        (KeyCode::F(1), [r"\x1bOP", r"\x1b[1;2P", r"\x1b[1;5P", r"\x1b[1;6P", r"\x1b[1;3P", r"\x1b[1;4P", r"\x1b[1;7P", r"\x1b[1;8P"]),
+        (KeyCode::F(2), [r"\x1bOQ", r"\x1b[1;2Q", r"\x1b[1;5Q", r"\x1b[1;6Q", r"\x1b[1;3Q", r"\x1b[1;4Q", r"\x1b[1;7Q", r"\x1b[1;8Q"]),
+        (KeyCode::F(3), [r"\x1bOR", r"\x1b[13;2~", r"\x1b[13;5~", r"\x1b[13;6~", r"\x1b[13;3~", r"\x1b[13;4~", r"\x1b[13;7~", r"\x1b[13;8~"]),
+        (KeyCode::F(4), [r"\x1bOS", r"\x1b[1;2S", r"\x1b[1;5S", r"\x1b[1;6S", r"\x1b[1;3S", r"\x1b[1;4S", r"\x1b[1;7S", r"\x1b[1;8S"]),
+        (KeyCode::F(5), [r"\x1b[15~", r"\x1b[15;2~", r"\x1b[15;5~", r"\x1b[15;6~", r"\x1b[15;3~", r"\x1b[15;4~", r"\x1b[15;7~", r"\x1b[15;8~"]),
+        (KeyCode::F(6), [r"\x1b[17~", r"\x1b[17;2~", r"\x1b[17;5~", r"\x1b[17;6~", r"\x1b[17;3~", r"\x1b[17;4~", r"\x1b[17;7~", r"\x1b[17;8~"]),
+        (KeyCode::F(7), [r"\x1b[18~", r"\x1b[18;2~", r"\x1b[18;5~", r"\x1b[18;6~", r"\x1b[18;3~", r"\x1b[18;4~", r"\x1b[18;7~", r"\x1b[18;8~"]),
+        (KeyCode::F(8), [r"\x1b[19~", r"\x1b[19;2~", r"\x1b[19;5~", r"\x1b[19;6~", r"\x1b[19;3~", r"\x1b[19;4~", r"\x1b[19;7~", r"\x1b[19;8~"]),
+        (KeyCode::F(9), [r"\x1b[20~", r"\x1b[20;2~", r"\x1b[20;5~", r"\x1b[20;6~", r"\x1b[20;3~", r"\x1b[20;4~", r"\x1b[20;7~", r"\x1b[20;8~"]),
+        (KeyCode::F(10), [r"\x1b[21~", r"\x1b[21;2~", r"\x1b[21;5~", r"\x1b[21;6~", r"\x1b[21;3~", r"\x1b[21;4~", r"\x1b[21;7~", r"\x1b[21;8~"]),
+        (KeyCode::F(11), [r"\x1b[23~", r"\x1b[23;2~", r"\x1b[23;5~", r"\x1b[23;6~", r"\x1b[23;3~", r"\x1b[23;4~", r"\x1b[23;7~", r"\x1b[23;8~"]),
+        (KeyCode::F(12), [r"\x1b[24~", r"\x1b[24;2~", r"\x1b[24;5~", r"\x1b[24;6~", r"\x1b[24;3~", r"\x1b[24;4~", r"\x1b[24;7~", r"\x1b[24;8~"]),
+    ];
+
+    #[rustfmt::skip]
+    const LEGACY_APPLICATION_CURSOR_KEYS: &[(KeyCode, [&str; 8])] = &[
+        (KeyCode::Left, [r"\x1bOD", r"\x1b[1;2D", r"\x1b[1;5D", r"\x1b[1;6D", r"\x1b[1;3D", r"\x1b[1;4D", r"\x1b[1;7D", r"\x1b[1;8D"]),
+        (KeyCode::Right, [r"\x1bOC", r"\x1b[1;2C", r"\x1b[1;5C", r"\x1b[1;6C", r"\x1b[1;3C", r"\x1b[1;4C", r"\x1b[1;7C", r"\x1b[1;8C"]),
+        (KeyCode::Up, [r"\x1bOA", r"\x1b[1;2A", r"\x1b[1;5A", r"\x1b[1;6A", r"\x1b[1;3A", r"\x1b[1;4A", r"\x1b[1;7A", r"\x1b[1;8A"]),
+        (KeyCode::Down, [r"\x1bOB", r"\x1b[1;2B", r"\x1b[1;5B", r"\x1b[1;6B", r"\x1b[1;3B", r"\x1b[1;4B", r"\x1b[1;7B", r"\x1b[1;8B"]),
+        (KeyCode::Home, [r"\x1bOH", r"\x1b[1;2H", r"\x1b[1;5H", r"\x1b[1;6H", r"\x1b[1;3H", r"\x1b[1;4H", r"\x1b[1;7H", r"\x1b[1;8H"]),
+        (KeyCode::End, [r"\x1bOF", r"\x1b[1;2F", r"\x1b[1;5F", r"\x1b[1;6F", r"\x1b[1;3F", r"\x1b[1;4F", r"\x1b[1;7F", r"\x1b[1;8F"]),
+    ];
+
+    #[test]
+    fn legacy_special_keys_keep_their_encoding() {
+        for (setup, table) in [
+            (&b""[..], LEGACY_SPECIAL_KEYS),
+            (b"\x1b[?66h", LEGACY_SPECIAL_KEYS),
+            (b"\x1b[>4;1m", LEGACY_SPECIAL_KEYS),
+            (b"\x1b[?1h", LEGACY_APPLICATION_CURSOR_KEYS),
+        ] {
+            let pane = pane(setup);
+            for (code, expected) in table {
+                for (bits, expected) in expected.iter().enumerate() {
+                    let modifiers = KeyModifiers::from_bits_truncate(bits as u8);
+                    assert_eq!(
+                        encoded(&pane, key(*code, modifiers)),
+                        *expected,
+                        "{code:?} {modifiers:?} after {}",
+                        setup.escape_ascii()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_characters_and_rare_keys_keep_their_encoding() {
+        let characters = (' '..='~')
+            .chain("éÉß好ñ€".chars())
+            .map(|c| (KeyCode::Char(c), None));
+        let shifted = [('1', '!'), ('a', 'A'), ('ß', '?'), ('7', '/')]
+            .map(|(c, shifted)| (KeyCode::Char(c), Some(shifted as u32)));
+        let rare = [
+            KeyCode::F(13),
+            KeyCode::Menu,
+            KeyCode::Pause,
+            KeyCode::KeypadBegin,
+            KeyCode::Modifier(ModifierKeyCode::LeftControl),
+        ]
+        .map(|code| (code, None));
+        for setup in [&b""[..], b"\x1b[?1h", b"\x1b[?66h", b"\x1b[>4;1m"] {
+            let pane = pane(setup);
+            for (code, shifted_codepoint) in characters.clone().chain(shifted).chain(rare) {
+                for modifiers in all_modifiers() {
+                    let mut key = key(code, modifiers);
+                    key.shifted_codepoint = shifted_codepoint;
+                    assert_eq!(
+                        pane.encode_terminal_key(key, KeyboardProtocol::Legacy),
+                        encode_terminal_key(key, KeyboardProtocol::Legacy),
+                        "{key:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn releases_encode_to_nothing_unless_the_program_asked() {
+        let codes = [
+            KeyCode::Char('a'),
+            KeyCode::Enter,
+            KeyCode::Up,
+            KeyCode::F(5),
+            KeyCode::Esc,
+        ];
+        for setup in [&b""[..], b"\x1b[>1u", b"\x1b[>13u", b"\x1b[>4;2m"] {
+            let pane = pane(setup);
+            for code in codes {
+                for modifiers in all_modifiers() {
+                    let key = key(code, modifiers).with_kind(KeyEventKind::Release);
+                    assert_eq!(encoded(&pane, key), "", "{key:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kitty_flags_apply_to_characters() {
+        let none = KeyModifiers::empty();
+        let release = |key: TerminalKey| key.with_kind(KeyEventKind::Release);
+        let plain = key(KeyCode::Char('a'), none);
+        let shifted = key(KeyCode::Char('A'), KeyModifiers::SHIFT);
+        let digit = key(KeyCode::Char('1'), KeyModifiers::SHIFT).with_shifted_codepoint(33);
+        let ctrl = key(KeyCode::Char('i'), KeyModifiers::CONTROL);
+        for (flags, key, expected) in [
+            (1, plain, "a"),
+            (1, shifted, "A"),
+            (1, digit, "!"),
+            (1, ctrl, "\\x1b[105;5u"),
+            (1, self::key(KeyCode::Char('é'), none), "\\xc3\\xa9"),
+            (3, plain, "a"),
+            (3, release(plain), "\\x1b[97;1:3u"),
+            (3, release(self::key(KeyCode::Enter, none)), ""),
+            (3, release(self::key(KeyCode::Up, none)), "\\x1b[1;1:3A"),
+            (8, plain, "\\x1b[97u"),
+            (8, self::key(KeyCode::Char('é'), none), "\\x1b[233u"),
+            (12, shifted, "\\x1b[97:65;2u"),
+            (24, plain, "\\x1b[97;;97u"),
+            (24, digit, "\\x1b[49;2;33u"),
+            (24, ctrl, "\\x1b[105;5u"),
+            (
+                10,
+                release(self::key(KeyCode::Enter, none)),
+                "\\x1b[13;1:3u",
+            ),
+            (
+                8,
+                self::key(
+                    KeyCode::Modifier(ModifierKeyCode::LeftControl),
+                    KeyModifiers::CONTROL,
+                ),
+                "\\x1b[57442;5u",
+            ),
+            (
+                1,
+                self::key(KeyCode::Char('a'), KeyModifiers::HYPER),
+                "\\x1b[97;17u",
+            ),
+        ] {
+            let pane = pane(format!("\x1b[>{flags}u").as_bytes());
+            assert_eq!(encoded(&pane, key), expected, "flags {flags} {key:?}");
+        }
+    }
+
+    #[test]
+    fn modify_other_keys_separates_ctrl_i_from_tab() {
+        let pane = pane(b"\x1b[>4;2m");
+        let none = KeyModifiers::empty();
+        for (code, modifiers, expected) in [
+            (KeyCode::Char('i'), KeyModifiers::CONTROL, "\\x1b[27;5;105~"),
+            (KeyCode::Tab, none, "\\t"),
+            (KeyCode::Char('a'), none, "a"),
+            (KeyCode::Char('好'), none, "\\xe5\\xa5\\xbd"),
+            (KeyCode::Char('a'), KeyModifiers::ALT, "\\x1b[27;3;97~"),
+        ] {
+            assert_eq!(encoded(&pane, key(code, modifiers)), expected, "{code:?}");
+        }
+    }
 }

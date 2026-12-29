@@ -54,6 +54,7 @@ use tracing::info;
 
 use crate::config::Config;
 use crate::events::AppEvent;
+use crate::host_state::HostState;
 use crate::render_signal::RenderSignal;
 
 pub(crate) use self::paste_buffers::MAX_BUFFER_BYTES as MAX_PASTE_BUFFER_BYTES;
@@ -259,6 +260,7 @@ pub struct App {
     pub(crate) last_render_at: Option<Instant>,
     pub(crate) suppressed_repeat_keys:
         HashSet<(crossterm::event::KeyCode, crossterm::event::KeyModifiers)>,
+    pub(crate) held_keys: input::HeldKeys,
     pub render_notify: Arc<Notify>,
     pub render_dirty: Arc<RenderSignal>,
     pub(crate) full_redraw_pending: bool,
@@ -271,6 +273,37 @@ pub struct App {
 
 pub(crate) const APP_EVENT_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const APP_EVENT_DRAIN_LIMIT: usize = 64;
+
+/// Clients place every glyph by the width its pane gave it. Ratatui draws by its
+/// own idea of the width instead, so glyphs it measures differently would shift
+/// or hide what follows them.
+fn blank_misaligned_glyphs(buffer: &mut ratatui::buffer::Buffer) {
+    use unicode_width::UnicodeWidthStr;
+
+    for index in 0..buffer.content.len() {
+        let symbol = buffer.content[index].symbol();
+        if symbol.len() <= 1 {
+            continue;
+        }
+        let wide = buffer
+            .content
+            .get(index + 1)
+            .is_some_and(|next| next.symbol().is_empty());
+        let width = symbol.width();
+        if wide && width != 2 || width > 2 {
+            buffer.content[index].set_symbol(" ");
+        }
+    }
+}
+
+fn write_to_outer_terminal(bytes: &[u8]) -> io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let mut stdout = io::stdout().lock();
+    io::Write::write_all(&mut stdout, bytes)?;
+    io::Write::flush(&mut stdout)
+}
 
 pub(crate) enum LoopEvent {
     Timer,
@@ -385,6 +418,8 @@ impl App {
         let render_notify = Arc::new(Notify::new());
         let render_dirty = Arc::<RenderSignal>::default();
 
+        let pane_term = crate::pane::resolve_pane_term(&config.terminal.term);
+
         // Try to restore previous session
         let mut restored_terminals = std::collections::HashMap::new();
         let mut restored_terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
@@ -404,7 +439,7 @@ impl App {
                     scrollback_limit_bytes: config.advanced.scrollback_limit_bytes,
                     default_shell: &config.terminal.default_shell,
                     shell_mode: config.terminal.shell_mode,
-                    pane_term: &config.terminal.term,
+                    pane_term: &pane_term,
                     restore_processes: config.terminal.restore_processes,
                 },
                 event_tx.clone(),
@@ -553,7 +588,7 @@ impl App {
                 .experimental
                 .switch_ascii_input_source_in_prefix,
             kitty_graphics_enabled: config.experimental.kitty_graphics,
-            pane_term: config.terminal.term.clone(),
+            pane_term,
             terminal_editor: config.terminal.editor.clone(),
             terminal_pager: config.terminal.pager.clone(),
             default_shell: config.terminal.default_shell.clone(),
@@ -563,6 +598,7 @@ impl App {
             pane_scrollback_limit_bytes: config.advanced.scrollback_limit_bytes,
             accent: crate::config::parse_color(&config.ui.accent),
             toast_config: config.ui.toast.clone(),
+            bell_config: config.ui.bell,
             remote_manage_ssh_config: config.remote.manage_ssh_config,
             systemd_scopes: config.advanced.systemd_scopes,
             keybinds: config.keybinds(),
@@ -619,6 +655,7 @@ impl App {
             persist_pane_history: config.experimental.pane_history,
             last_render_at: None,
             suppressed_repeat_keys: HashSet::new(),
+            held_keys: input::HeldKeys::default(),
             api_rx,
             event_hub,
             last_focus,
@@ -654,7 +691,7 @@ impl App {
             config.advanced.scrollback_limit_bytes,
             &config.terminal.default_shell,
             config.terminal.shell_mode,
-            &config.terminal.term,
+            &app.state.pane_term,
             imports,
             app.event_tx.clone(),
             app.render_notify.clone(),
@@ -819,10 +856,11 @@ impl App {
         if self.input_rx.is_none() {
             self.input_rx = Some(crate::raw_input::spawn_input_reader());
         }
-        self.query_host_terminal_theme();
+        self.query_host_terminal_theme(false);
 
         let mut needs_render = true;
         let mut host_mouse_capture_active = self.state.mouse_capture;
+        let mut host_state = HostState::default();
 
         while !self.state.should_quit {
             if self.render_dirty.is_pending() {
@@ -886,6 +924,7 @@ impl App {
             let now = Instant::now();
             self.sync_animation_timer(now);
             self.sync_host_mouse_capture(&mut host_mouse_capture_active)?;
+            self.sync_host_state(&mut host_state)?;
 
             if needs_render && (self.can_render_now(now) || self.input_render_bypass_due()) {
                 let _ = self.take_render_request();
@@ -921,6 +960,7 @@ impl App {
                         &self.terminal_runtimes,
                         frame,
                     );
+                    blank_misaligned_glyphs(frame.buffer_mut());
                 })?;
                 if kitty_graphics_enabled {
                     crate::kitty_graphics::paint_local_pane_graphics(
@@ -985,6 +1025,41 @@ impl App {
         self.finish_session_persistence();
 
         Ok(())
+    }
+
+    /// What the focused pane wants from the outer terminal.
+    pub(crate) fn focused_host_state(&self) -> HostState {
+        let runtime = self.state.session_index().and_then(|index| {
+            self.state
+                .focused_runtime_in_session_at(&self.terminal_runtimes, index)
+        });
+        let mut state = runtime.map_or_else(HostState::default, |runtime| runtime.host_state());
+        // Input methods don't work while every key is reported, and gmux itself
+        // needs only the keys it always asks for.
+        state.all_keys &= self.state.mode == Mode::Terminal;
+        state
+    }
+
+    /// The same for a client that shows only one terminal. It passes keys on as
+    /// the outer terminal sends them.
+    pub(crate) fn attached_host_state(&self, terminal_id: &str) -> HostState {
+        let runtime = self
+            .terminal_runtimes
+            .iter()
+            .find(|(id, _)| id.to_string() == terminal_id)
+            .map(|(_, runtime)| runtime.host_state());
+        HostState {
+            all_keys: false,
+            ..runtime.unwrap_or_default()
+        }
+    }
+
+    fn sync_host_state(&self, active: &mut HostState) -> io::Result<()> {
+        let desired = self.focused_host_state();
+        let mut bytes = Vec::new();
+        desired.write_change(active, &mut bytes);
+        *active = desired;
+        write_to_outer_terminal(&bytes)
     }
 
     fn sync_host_mouse_capture(&self, active: &mut bool) -> io::Result<()> {
@@ -1146,6 +1221,7 @@ impl App {
                 self.state.pane_panel_scroll = 0;
                 self.state.accent = crate::config::parse_color(&config.ui.accent);
                 self.state.toast_config = config.ui.toast.clone();
+                self.state.bell_config = config.ui.bell;
             }
         }
 
@@ -1176,7 +1252,7 @@ impl App {
         }
 
         if !invalid_section("terminal") {
-            self.state.pane_term = config.terminal.term.clone();
+            self.state.pane_term = crate::pane::resolve_pane_term(&config.terminal.term);
             self.state.terminal_editor = config.terminal.editor.clone();
             self.state.terminal_pager = config.terminal.pager.clone();
             self.state.default_shell = config.terminal.default_shell.clone();
@@ -1265,8 +1341,19 @@ impl App {
             match event {
                 crate::raw_input::RawInputEvent::Key(key) => {
                     let key_id = repeat_key_identity(&key);
+                    match self.pass_through_key_event(key) {
+                        input::PassThrough::NotApplicable => {}
+                        outcome => {
+                            if let input::PassThrough::Forwarded { terminal_id } = outcome {
+                                self.arm_input_render_bypass_for_terminal(&terminal_id);
+                                result.record_forwarded_terminal(terminal_id);
+                            }
+                            continue;
+                        }
+                    }
                     match key.kind {
                         crossterm::event::KeyEventKind::Press => {
+                            self.held_keys.press(&key, None);
                             if self.state.mode == Mode::Terminal {
                                 self.suppressed_repeat_keys.remove(&key_id);
                                 match self.handle_terminal_key_headless(key) {
@@ -1280,7 +1367,7 @@ impl App {
                                 }
                             } else {
                                 self.suppressed_repeat_keys.insert(key_id);
-                                self.handle_non_terminal_key(key);
+                                self.handle_non_terminal_key(key.as_typed());
                                 result.visual_change = true;
                             }
                         }
@@ -1301,9 +1388,7 @@ impl App {
                             // Repeats in non-terminal modes are ignored
                             // (same as monolithic behavior).
                         }
-                        crossterm::event::KeyEventKind::Release => {
-                            self.suppressed_repeat_keys.remove(&key_id);
-                        }
+                        crossterm::event::KeyEventKind::Release => {}
                     }
                 }
                 crate::raw_input::RawInputEvent::Mouse(mouse) => {
@@ -1349,7 +1434,8 @@ impl App {
                     }
                 }
                 crate::raw_input::RawInputEvent::OuterFocusGained
-                | crate::raw_input::RawInputEvent::OuterFocusLost => {}
+                | crate::raw_input::RawInputEvent::OuterFocusLost
+                | crate::raw_input::RawInputEvent::HostAppearanceChanged(_) => {}
                 crate::raw_input::RawInputEvent::HostDefaultColor { kind, color } => {
                     if apply_host_terminal_theme {
                         result.visual_change |= self.update_host_terminal_theme(kind, color);

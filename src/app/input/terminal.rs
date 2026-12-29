@@ -27,10 +27,6 @@ enum PreparedTerminalInput {
     Ignored,
 }
 
-fn is_modifier_only_key(code: &KeyCode) -> bool {
-    matches!(code, KeyCode::Modifier(_))
-}
-
 impl App {
     pub(crate) fn handle_terminal_key_headless(
         &mut self,
@@ -44,6 +40,7 @@ impl App {
         if let Some(runtime) = self.lookup_runtime_sender(input.ws_idx, input.pane_id) {
             match runtime.try_send_bytes(input.bytes) {
                 Ok(()) => {
+                    self.held_keys.press(&key, Some(input.pane_id));
                     self.send_to_synchronized_panes(|runtime| runtime.encode_terminal_key(key));
                     self.arm_input_render_bypass(input.pane_id);
                     return TerminalInputDispatch::Forwarded {
@@ -140,16 +137,6 @@ impl App {
             return PreparedTerminalInput::HandledByApp;
         }
 
-        if is_modifier_only_key(&key_event.code) {
-            debug!(
-                code = ?key_event.code,
-                modifiers = ?key_event.modifiers,
-                kind = ?key_event.kind,
-                "dropping modifier-only terminal key event instead of forwarding it to pane"
-            );
-            return PreparedTerminalInput::Ignored;
-        }
-
         let Some(ws_idx) = self.state.session_index() else {
             return PreparedTerminalInput::Ignored;
         };
@@ -173,8 +160,7 @@ impl App {
 
         // Intercept plain PageUp/PageDown presses for pane scrollback when the
         // focused pane doesn't handle its own scrolling (e.g., a plain shell
-        // with mouse off). Modified page keys are pane shortcuts, and release
-        // events should not produce a second host-scroll action.
+        // with mouse off). Modified page keys are pane shortcuts.
         // Only intercept when we know the pane state; if input_state is unknown,
         // fail-open and forward the key to the pane.
         if matches!(key_event.code, KeyCode::PageUp | KeyCode::PageDown)
@@ -182,34 +168,25 @@ impl App {
         {
             if let Some(input_state) = rt.input_state() {
                 if !input_state.alternate_screen && !input_state.mouse_reporting_enabled() {
-                    if key_event.kind == crossterm::event::KeyEventKind::Release {
-                        return PreparedTerminalInput::Ignored;
+                    let lines = self
+                        .state
+                        .pane_info_by_id(pane_id)
+                        .map(|info| info.inner_rect.height as usize)
+                        .unwrap_or(10)
+                        .max(1);
+                    if key_event.code == KeyCode::PageUp {
+                        self.state
+                            .scroll_pane_up(&self.terminal_runtimes, pane_id, lines);
+                    } else {
+                        self.state
+                            .scroll_pane_down(&self.terminal_runtimes, pane_id, lines);
                     }
-                    if matches!(
-                        key_event.kind,
-                        crossterm::event::KeyEventKind::Press
-                            | crossterm::event::KeyEventKind::Repeat
-                    ) {
-                        let lines = self
-                            .state
-                            .pane_info_by_id(pane_id)
-                            .map(|info| info.inner_rect.height as usize)
-                            .unwrap_or(10)
-                            .max(1);
-                        if key_event.code == KeyCode::PageUp {
-                            self.state
-                                .scroll_pane_up(&self.terminal_runtimes, pane_id, lines);
-                        } else {
-                            self.state
-                                .scroll_pane_down(&self.terminal_runtimes, pane_id, lines);
-                        }
-                        debug!(
-                            code = ?key_event.code,
-                            lines,
-                            "intercepted page key for pane scrollback"
-                        );
-                        return PreparedTerminalInput::HandledByApp;
-                    }
+                    debug!(
+                        code = ?key_event.code,
+                        lines,
+                        "intercepted page key for pane scrollback"
+                    );
+                    return PreparedTerminalInput::HandledByApp;
                 }
             }
         }
@@ -234,20 +211,14 @@ impl App {
         }
 
         if bytes.is_empty() {
-            if key.kind != crossterm::event::KeyEventKind::Release
-                && !matches!(
-                    key.code,
-                    KeyCode::CapsLock
-                        | KeyCode::ScrollLock
-                        | KeyCode::NumLock
-                        | KeyCode::PrintScreen
-                        | KeyCode::Pause
-                        | KeyCode::Menu
-                        | KeyCode::KeypadBegin
-                        | KeyCode::Media(_)
-                        | KeyCode::Modifier(_)
-                )
-            {
+            if !matches!(
+                key.code,
+                KeyCode::PrintScreen
+                    | KeyCode::Pause
+                    | KeyCode::Menu
+                    | KeyCode::KeypadBegin
+                    | KeyCode::Media(_)
+            ) {
                 warn!(code = ?key_event.code, mods = ?key_event.modifiers, state = ?key_event.state, "key produced empty encoding");
             }
             return PreparedTerminalInput::Ignored;
@@ -268,6 +239,7 @@ impl App {
         };
         if let Some(runtime) = self.lookup_runtime_sender(input.ws_idx, input.pane_id) {
             if runtime.send_bytes(input.bytes).await.is_ok() {
+                self.held_keys.press(&key, Some(input.pane_id));
                 self.send_to_synchronized_panes(|runtime| runtime.encode_terminal_key(key));
                 self.arm_input_render_bypass(input.pane_id);
             }
@@ -277,7 +249,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+    use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
     use ratatui::layout::Rect;
 
     use super::super::{
@@ -1109,10 +1081,7 @@ mod tests {
             info.inner_rect.height as usize
         );
 
-        app.handle_terminal_key_headless(
-            TerminalKey::new(KeyCode::PageUp, KeyModifiers::empty())
-                .with_kind(KeyEventKind::Release),
-        );
+        app.route_client_input(b"\x1b[5;1:3~".to_vec());
 
         let after_release = app
             .state

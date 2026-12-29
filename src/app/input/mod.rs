@@ -25,6 +25,7 @@ const TAB_DRAG_THRESHOLD: u16 = 1;
 mod copy_mode;
 #[cfg(test)]
 mod fuzz;
+mod held_keys;
 mod modal;
 mod mouse;
 mod navigate;
@@ -38,6 +39,7 @@ mod terminal;
 use self::modal::{modal_action_from_key, ModalAction, ONBOARDING_WELCOME_ACTIONS};
 pub(crate) use self::paste_buffers::PasteBufferPicker;
 pub(crate) use self::{
+    held_keys::{HeldKeys, PassThrough},
     modal::{
         handle_confirm_close_key, handle_context_menu_key, handle_global_menu_key,
         handle_keybind_help_key, handle_navigator_key, handle_rename_key, handle_resize_key,

@@ -116,6 +116,24 @@ pub struct ToastConfig {
     pub delivery: ToastDelivery,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct BellConfig {
+    /// Mark the tab until it is seen.
+    pub visual: bool,
+    /// Pass the bell on to the outer terminal.
+    pub host: bool,
+}
+
+impl Default for BellConfig {
+    fn default() -> Self {
+        Self {
+            visual: true,
+            host: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum NewTerminalCwdConfig {
     #[default]
@@ -151,15 +169,11 @@ pub enum ShellModeConfig {
 
 pub const DEFAULT_TERMINAL_TERM: &str = "xterm-ghostty";
 
-pub fn default_terminal_term() -> String {
-    DEFAULT_TERMINAL_TERM.to_string()
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct TerminalConfig {
-    /// TERM advertised to pane applications. Default: "xterm-ghostty".
-    #[serde(default = "default_terminal_term")]
+    /// TERM advertised to pane applications. Empty means "xterm-ghostty", or
+    /// "xterm-256color" where that terminfo entry is missing.
     pub term: String,
     /// Command used to edit scrollback snapshots. Empty means EDITOR, then vi.
     pub editor: String,
@@ -178,7 +192,7 @@ pub struct TerminalConfig {
 impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
-            term: default_terminal_term(),
+            term: String::new(),
             editor: String::new(),
             pager: String::new(),
             default_shell: String::new(),
@@ -432,6 +446,8 @@ pub(crate) const CONFIG_FIELD_SPECS: &[ConfigFieldSpec] = &[
     readonly_field!("theme.custom"."teal", ThemeCustom, "teal", "readonly", "edit config.toml", "structured color override"),
     readonly_field!("theme.custom"."peach", ThemeCustom, "peach", "readonly", "edit config.toml", "structured color override"),
     subpage_field!("ui.toast"."delivery", Notifications, "notification popups", "live", ToastDelivery),
+    bool_field!("ui.bell"."visual", Notifications, "mark tabs that ring", "live", "tab bell mark setting"),
+    bool_field!("ui.bell"."host", Notifications, "ring the outer terminal", "live", "outer terminal bell setting"),
     hidden_field!("ui.toast"."enabled", "legacy toast setting normalized to ui.toast.delivery"),
     text_field!("terminal"."term", Terminal, "pane TERM", "new panes"),
     text_field!("terminal"."editor", Terminal, "editor", "scrollback"),
@@ -615,6 +631,8 @@ pub struct UiConfig {
     pub accent: String,
     /// Optional visual toast notifications for background session events.
     pub toast: ToastConfig,
+    /// What a bell or notification from a program in a pane does.
+    pub bell: BellConfig,
 }
 
 /// Cursor shape (DECSCUSR) used for the forced IME anchor.
@@ -779,6 +797,7 @@ impl Default for UiConfig {
             window_size: WindowSizeConfig::Latest,
             accent: "cyan".into(),
             toast: ToastConfig::default(),
+            bell: BellConfig::default(),
         }
     }
 }
@@ -841,7 +860,7 @@ mod tests {
     #[test]
     fn terminal_default_shell_defaults_empty_and_parses() {
         let default_config = Config::default();
-        assert_eq!(default_config.terminal.term, DEFAULT_TERMINAL_TERM);
+        assert!(default_config.terminal.term.is_empty());
         assert!(default_config.terminal.default_shell.is_empty());
         assert_eq!(default_config.terminal.shell_mode, ShellModeConfig::Auto);
 

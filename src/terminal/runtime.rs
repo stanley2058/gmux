@@ -255,6 +255,10 @@ impl TerminalRuntime {
         self.0.child_pid()
     }
 
+    pub fn prompt_row(&self, row: usize, backward: bool) -> Option<usize> {
+        self.0.prompt_row(row, backward)
+    }
+
     pub fn extract_selection(&self, selection: &crate::selection::Selection) -> Option<String> {
         self.0.extract_selection(selection)
     }
@@ -303,6 +307,14 @@ impl TerminalRuntime {
 
     pub fn encode_terminal_key(&self, key: crate::input::TerminalKey) -> Vec<u8> {
         self.0.encode_terminal_key(key)
+    }
+
+    pub fn report_color_scheme(&self) {
+        self.0.report_color_scheme();
+    }
+
+    pub fn host_state(&self) -> crate::host_state::HostState {
+        self.0.host_state()
     }
 
     pub async fn send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::SendError<Bytes>> {

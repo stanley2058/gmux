@@ -10,6 +10,7 @@ use tracing::{debug, warn};
 use super::output::{ClientOutput, SemanticFrame};
 use super::worker::Worker;
 use super::ClientLoopEvent;
+use crate::host_state::HostState;
 use crate::protocol::{FrameData, FrameUpdate, NotifyKind, ServerMessage};
 
 /// Turns server messages into terminal output, on the thread that reads them.
@@ -22,6 +23,7 @@ pub(super) struct Presenter {
     /// Whether the server was asked for a full frame that did not arrive yet.
     awaiting_full_frame: bool,
     mouse_capture_active: bool,
+    host_state: HostState,
 }
 
 impl Presenter {
@@ -33,6 +35,7 @@ impl Presenter {
             frame: None,
             awaiting_full_frame: false,
             mouse_capture_active,
+            host_state: HostState::default(),
         }
     }
 
@@ -47,6 +50,13 @@ impl Presenter {
             ServerMessage::Notify { kind, message } => self.notify(kind, message),
             ServerMessage::Clipboard { data } => self.copy(&data),
             ServerMessage::MouseCapture { enabled } => self.set_mouse_capture(enabled),
+            ServerMessage::Bell => self.output.control(b"\x07".to_vec()),
+            ServerMessage::QueryHostColors => {
+                let cursor_color_changed = self.host_state.cursor_color.is_some();
+                let query = crate::terminal_theme::color_query(cursor_color_changed);
+                self.output.control(query.into_bytes());
+            }
+            ServerMessage::HostState(state) => self.apply_host_state(state),
             message => return Some(ClientLoopEvent::ServerMessage(message)),
         }
         None
@@ -89,6 +99,13 @@ impl Presenter {
         if let Err(err) = written {
             warn!(err = %err, "failed to encode mouse capture change");
         }
+        self.output.control(bytes);
+    }
+
+    fn apply_host_state(&mut self, state: HostState) {
+        let mut bytes = Vec::new();
+        state.write_change(&self.host_state, &mut bytes);
+        self.host_state = state;
         self.output.control(bytes);
     }
 
