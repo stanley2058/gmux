@@ -162,7 +162,7 @@ pub(crate) fn run_remote(remote: RemoteLaunch) -> io::Result<()> {
         remote.keybindings,
         remote.live_handoff,
     );
-    let prepared_remote = prepare_remote_gmux(&remote.target, remote.live_handoff)?;
+    let prepared_remote = prepare_remote_gmux(&remote.target, &session_name, remote.live_handoff)?;
     ensure_remote_server_ready(
         &remote.target,
         &prepared_remote.remote_gmux,
@@ -179,7 +179,6 @@ pub(crate) fn run_remote(remote: RemoteLaunch) -> io::Result<()> {
         remote.target,
         prepared_remote.remote_gmux,
         local_socket.clone(),
-        session_name,
         manage_ssh_config,
     )?;
 
@@ -283,16 +282,18 @@ impl RemotePlatform {
 struct RemoteGmux {
     install_suffix: String,
     shell_path: String,
+    session_name: String,
     platform: RemotePlatform,
 }
 
 impl RemoteGmux {
-    fn for_platform(platform: RemotePlatform) -> Self {
+    fn new(platform: RemotePlatform, session_name: &str) -> Self {
         let install_suffix = ".local/bin/gmux".to_string();
         let shell_path = format!("\"$HOME/{install_suffix}\"");
         Self {
             install_suffix,
             shell_path,
+            session_name: session_name.to_string(),
             platform,
         }
     }
@@ -300,6 +301,19 @@ impl RemoteGmux {
     fn with_shell_path(mut self, shell_path: String) -> Self {
         self.shell_path = shell_path;
         self
+    }
+
+    /// Runs `arguments` for the session this launch attaches to. Without the
+    /// session, the command would act on the default one.
+    fn session_command(&self, arguments: &str) -> String {
+        let mut command = self.shell_path.clone();
+        if self.session_name != crate::session::DEFAULT_SESSION_NAME {
+            command.push_str(" --session ");
+            command.push_str(&shell_quote(&self.session_name));
+        }
+        command.push(' ');
+        command.push_str(arguments);
+        command
     }
 }
 
@@ -325,9 +339,13 @@ impl InstallSource {
     fn cleanup(&self) {}
 }
 
-fn prepare_remote_gmux(target: &str, live_handoff_enabled: bool) -> io::Result<PreparedRemoteGmux> {
+fn prepare_remote_gmux(
+    target: &str,
+    session_name: &str,
+    live_handoff_enabled: bool,
+) -> io::Result<PreparedRemoteGmux> {
     let platform = detect_remote_platform(target)?;
-    let remote_gmux = RemoteGmux::for_platform(platform);
+    let remote_gmux = RemoteGmux::new(platform, session_name);
     let override_binary = remote_binary_override_path()?;
     let path_remote_gmux = remote_binary_on_path_any(target, &remote_gmux)?;
 
@@ -703,7 +721,7 @@ fn confirm_remote_install_with_running_server(
 }
 
 fn remote_server_status(target: &str, remote_gmux: &RemoteGmux) -> io::Result<RemoteServerStatus> {
-    let command = format!("{} status server --json", remote_gmux.shell_path);
+    let command = remote_gmux.session_command("status server --json");
     let output = ssh_sh_output(target, &command)?;
     if !output.status.success() {
         return Err(command_failed("remote server status failed", &output));
@@ -824,13 +842,12 @@ fn confirm_remote_server_stop(
 }
 
 fn live_handoff_remote_server(target: &str, remote_gmux: &RemoteGmux) -> io::Result<()> {
-    let command = format!(
-        "{} server live-handoff --import-exe {} --expected-protocol {} --expected-version {}",
-        remote_gmux.shell_path,
+    let command = remote_gmux.session_command(&format!(
+        "server live-handoff --import-exe {} --expected-protocol {} --expected-version {}",
         remote_gmux.shell_path,
         CURRENT_PROTOCOL,
         current_version()
-    );
+    ));
     let output = ssh_sh_output(target, &command)?;
     if !output.status.success() {
         return Err(command_failed("remote server live handoff failed", &output));
@@ -843,7 +860,7 @@ fn live_handoff_remote_server(target: &str, remote_gmux: &RemoteGmux) -> io::Res
 }
 
 fn stop_remote_server(target: &str, remote_gmux: &RemoteGmux) -> io::Result<()> {
-    let command = format!("{} server stop", remote_gmux.shell_path);
+    let command = remote_gmux.session_command("server stop");
     let output = ssh_sh_output(target, &command)?;
     if !output.status.success() {
         return Err(command_failed("remote server stop failed", &output));
@@ -1017,14 +1034,11 @@ fn ssh_user_shell_output(target: &str, command: &str) -> io::Result<Output> {
         .output()
 }
 
-fn remote_bridge_command(remote_gmux: &RemoteGmux, session_name: &str) -> String {
-    let mut command = format!("exec {}", remote_gmux.shell_path);
-    if session_name != crate::session::DEFAULT_SESSION_NAME {
-        command.push_str(" --session ");
-        command.push_str(&shell_quote(session_name));
-    }
-    command.push_str(" remote-client-bridge");
-    command
+fn remote_bridge_command(remote_gmux: &RemoteGmux) -> String {
+    format!(
+        "exec {}",
+        remote_gmux.session_command("remote-client-bridge")
+    )
 }
 
 fn reattach_command(
@@ -1088,7 +1102,6 @@ impl SshStdioBridge {
         target: String,
         remote_gmux: RemoteGmux,
         local_socket: PathBuf,
-        session_name: String,
         manage_ssh_config: bool,
     ) -> io::Result<Self> {
         let _ = std::fs::remove_file(&local_socket);
@@ -1121,7 +1134,6 @@ impl SshStdioBridge {
                             stream,
                             &target,
                             &remote_gmux,
-                            &session_name,
                             thread_ssh_config.as_deref(),
                         ) {
                             eprintln!("gmux: remote bridge failed: {err}");
@@ -1239,7 +1251,6 @@ fn bridge_connection(
     stream: UnixStream,
     target: &str,
     remote_gmux: &RemoteGmux,
-    session_name: &str,
     keepalive_ssh_config: Option<&Path>,
 ) -> io::Result<()> {
     let mut command = Command::new("ssh");
@@ -1250,7 +1261,7 @@ fn bridge_connection(
     command
         .arg("-T")
         .arg(target)
-        .arg(remote_bridge_command(remote_gmux, session_name));
+        .arg(remote_bridge_command(remote_gmux));
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1415,18 +1426,10 @@ mod tests {
             "gmux-bridge-permissions-test-{}.sock",
             std::process::id()
         ));
-        let remote_gmux = RemoteGmux::for_platform(RemotePlatform {
-            os: "linux",
-            arch: "x86_64",
-        });
-        let bridge = SshStdioBridge::start(
-            "example".to_string(),
-            remote_gmux,
-            socket.clone(),
-            "default".to_string(),
-            false,
-        )
-        .expect("start bridge listener");
+        let remote_gmux = remote_gmux("linux", "x86_64", crate::session::DEFAULT_SESSION_NAME);
+        let bridge =
+            SshStdioBridge::start("example".to_string(), remote_gmux, socket.clone(), false)
+                .expect("start bridge listener");
 
         let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, BRIDGE_SOCKET_PERMISSION_MODE);
@@ -1708,59 +1711,70 @@ mod tests {
         );
     }
 
+    fn remote_gmux(os: &'static str, arch: &'static str, session_name: &str) -> RemoteGmux {
+        RemoteGmux::new(RemotePlatform { os, arch }, session_name)
+    }
+
+    #[test]
+    fn remote_commands_act_on_the_session_that_is_attached() {
+        let named = remote_gmux("linux", "x86_64", "work");
+        let found_on_path = remote_gmux_from_path_discovery(&named, "/usr/bin/gmux\n").unwrap();
+
+        assert_eq!(
+            named.session_command("server stop"),
+            "\"$HOME/.local/bin/gmux\" --session work server stop"
+        );
+        assert_eq!(
+            found_on_path.session_command("status server --json"),
+            "/usr/bin/gmux --session work status server --json"
+        );
+        assert_eq!(
+            remote_bridge_command(&found_on_path),
+            "exec /usr/bin/gmux --session work remote-client-bridge"
+        );
+    }
+
     #[test]
     fn remote_bridge_command_uses_installed_binary() {
-        let remote_gmux = RemoteGmux::for_platform(RemotePlatform {
-            os: "linux",
-            arch: "x86_64",
-        });
+        let remote_gmux = remote_gmux("linux", "x86_64", crate::session::DEFAULT_SESSION_NAME);
         assert_eq!(
-            remote_bridge_command(&remote_gmux, crate::session::DEFAULT_SESSION_NAME),
+            remote_bridge_command(&remote_gmux),
             "exec \"$HOME/.local/bin/gmux\" remote-client-bridge"
         );
     }
 
     #[test]
     fn remote_path_discovery_uses_path_binary() {
-        let remote_gmux = RemoteGmux::for_platform(RemotePlatform {
-            os: "linux",
-            arch: "x86_64",
-        });
+        let remote_gmux = remote_gmux("linux", "x86_64", crate::session::DEFAULT_SESSION_NAME);
         let remote_gmux =
             remote_gmux_from_path_discovery(&remote_gmux, "/usr/bin/gmux\n").expect("path binary");
 
         assert_eq!(
-            remote_bridge_command(&remote_gmux, crate::session::DEFAULT_SESSION_NAME),
+            remote_bridge_command(&remote_gmux),
             "exec /usr/bin/gmux remote-client-bridge"
         );
     }
 
     #[test]
     fn remote_path_discovery_quotes_discovered_binary() {
-        let remote_gmux = RemoteGmux::for_platform(RemotePlatform {
-            os: "linux",
-            arch: "x86_64",
-        });
+        let remote_gmux = remote_gmux("linux", "x86_64", crate::session::DEFAULT_SESSION_NAME);
         let remote_gmux = remote_gmux_from_path_discovery(&remote_gmux, "/opt/gmux bin/gmux\n")
             .expect("path binary");
 
         assert_eq!(
-            remote_bridge_command(&remote_gmux, crate::session::DEFAULT_SESSION_NAME),
+            remote_bridge_command(&remote_gmux),
             "exec '/opt/gmux bin/gmux' remote-client-bridge"
         );
     }
 
     #[test]
     fn remote_path_discovery_uses_macos_path_binary() {
-        let remote_gmux = RemoteGmux::for_platform(RemotePlatform {
-            os: "macos",
-            arch: "aarch64",
-        });
+        let remote_gmux = remote_gmux("macos", "aarch64", crate::session::DEFAULT_SESSION_NAME);
         let remote_gmux = remote_gmux_from_path_discovery(&remote_gmux, "/opt/homebrew/bin/gmux\n")
             .expect("path binary");
 
         assert_eq!(
-            remote_bridge_command(&remote_gmux, crate::session::DEFAULT_SESSION_NAME),
+            remote_bridge_command(&remote_gmux),
             "exec /opt/homebrew/bin/gmux remote-client-bridge"
         );
         assert_eq!(remote_gmux.platform.asset_key(), "macos-aarch64");
@@ -1768,25 +1782,19 @@ mod tests {
 
     #[test]
     fn remote_path_discovery_quotes_single_quotes_in_discovered_binary() {
-        let remote_gmux = RemoteGmux::for_platform(RemotePlatform {
-            os: "linux",
-            arch: "x86_64",
-        });
+        let remote_gmux = remote_gmux("linux", "x86_64", crate::session::DEFAULT_SESSION_NAME);
         let remote_gmux = remote_gmux_from_path_discovery(&remote_gmux, "/opt/gmux's/bin/gmux\n")
             .expect("path binary");
 
         assert_eq!(
-            remote_bridge_command(&remote_gmux, crate::session::DEFAULT_SESSION_NAME),
+            remote_bridge_command(&remote_gmux),
             "exec '/opt/gmux'\\''s/bin/gmux' remote-client-bridge"
         );
     }
 
     #[test]
     fn remote_path_discovery_ignores_relative_paths() {
-        let remote_gmux = RemoteGmux::for_platform(RemotePlatform {
-            os: "linux",
-            arch: "x86_64",
-        });
+        let remote_gmux = remote_gmux("linux", "x86_64", crate::session::DEFAULT_SESSION_NAME);
         let remote_gmux = remote_gmux_from_path_discovery(&remote_gmux, "bin/gmux\n");
 
         assert!(remote_gmux.is_none());
@@ -1794,10 +1802,7 @@ mod tests {
 
     #[test]
     fn remote_path_discovery_ignores_empty_output() {
-        let remote_gmux = RemoteGmux::for_platform(RemotePlatform {
-            os: "linux",
-            arch: "x86_64",
-        });
+        let remote_gmux = remote_gmux("linux", "x86_64", crate::session::DEFAULT_SESSION_NAME);
         let remote_gmux = remote_gmux_from_path_discovery(&remote_gmux, "\n");
 
         assert!(remote_gmux.is_none());
@@ -1870,10 +1875,7 @@ mod tests {
 
     #[test]
     fn remote_install_defaults_use_gmux_paths() {
-        let remote_gmux = RemoteGmux::for_platform(RemotePlatform {
-            os: "linux",
-            arch: "x86_64",
-        });
+        let remote_gmux = remote_gmux("linux", "x86_64", crate::session::DEFAULT_SESSION_NAME);
 
         assert_eq!(REMOTE_BINARY_ENV_VAR, "GMUX_REMOTE_BINARY");
         assert_eq!(remote_gmux.install_suffix, ".local/bin/gmux");
