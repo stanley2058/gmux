@@ -219,6 +219,8 @@ mod tests {
             assert_eq!(checked(line), Ok(args[rest..].join(" ")));
         }
         assert_eq!(checked("send-text -n"), Ok("-n".into()));
+        assert_eq!(checked("set-buffer -foo"), Ok("-foo".into()));
+        assert_eq!(checked("buffer set -b n1 -foo"), Ok("-b n1 -foo".into()));
         assert_eq!(checked("rename-tab -t 1 -foo"), Ok("-t 1 -foo".into()));
         assert_eq!(checked("pane rename p_1 -x"), Ok("p_1 -x".into()));
         assert_eq!(checked("split-pane -x"), invalid("unknown option: -x"));
