@@ -176,7 +176,7 @@ gmux delete-buffer [-b buffer]
 gmux paste-buffer [-b buffer] [-t pane]
 ```
 
-Without `-b`, these commands use the newest buffer. `set-buffer -` reads the text from stdin, up to 1 MiB. Use `--` before a text that starts with a dash: `gmux set-buffer -- -v`.
+Without `-b`, `set-buffer` adds a new buffer and the other commands use the newest one. `set-buffer -` reads the text from stdin, up to 1 MiB. Use `--` before a text that starts with a dash: `gmux set-buffer -- -v`.
 
 Scriptable namespaces remain available for lower-level automation:
 
@@ -245,7 +245,7 @@ description = "Open lazygit in a popup"
 command = "${GMUX_BIN_PATH:-gmux} pane popup $GMUX_ACTIVE_PANE_ID --width 80% --height 80% -- lazygit"
 ```
 
-On Linux with systemd, the server and each pane run in their own scope, so a program that runs out of memory in one pane cannot take the others down. Set `systemd_scopes = false` under `[advanced]` to turn this off from the next server start.
+On Linux, gmux asks the systemd user manager to run the server and each pane in their own scope. A program that runs out of memory in one pane then does not take the others down. Where that is not possible, for example over SSH for a user who does not linger, everything stays in the scope the server was started in. Set `systemd_scopes = false` under `[advanced]` to turn this off from the next server start.
 
 Panes describe gmux, not the terminal it runs in: `TERM_PROGRAM` is `gmux`, and variables that identify the outer terminal are removed.
 
@@ -263,7 +263,7 @@ gmux --remote workbox --handoff           # the server on a remote host, then at
 The new server runs the `gmux` that you call, or the one given with `--import-exe`. Attached clients restart and reattach on their own, except those of `gmux terminal attach`, which exit. If the handoff fails, the old server keeps the panes.
 
 - Panes keep their processes, ids, and scrollback, and popups stay open.
-- All panes together can pass on 256 MiB. Beyond that the oldest lines are dropped and the new history starts later. `gmux-server.log` names the affected panes.
+- All panes together can pass on 256 MiB. Each pane gets an equal share, plus what the panes before it did not use. A pane over its share loses its oldest lines, and a full-screen program over its share is blank until it redraws. `gmux-server.log` names the affected panes.
 - After a handoff, gmux cannot see the exit status of programs that were already running on macOS, or on Linux before 6.15.
 - A 0.1.5 server passes on only the last 8 KB of scrollback of each pane. Close popups before you upgrade it, and have at most 64 panes open, or the handoff fails.
 

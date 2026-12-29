@@ -11,7 +11,7 @@
 - Unknown commands and options print an error and exit with status 2.
 - `kill-tab` without arguments closes the focused tab.
 - Bells from background panes reach the terminal. Set `host = false` under `[ui.bell]` to turn this off.
-- On Linux with systemd, the server and each pane run in their own scope. Set `systemd_scopes = false` under `[advanced]` to turn this off.
+- On Linux, the server and each pane run in their own systemd scope where the user manager allows it. Set `systemd_scopes = false` under `[advanced]` to turn this off.
 - Panes report `gmux` as their terminal program instead of the outer terminal.
 - Updated libghostty-vt to 1.1.0.
 

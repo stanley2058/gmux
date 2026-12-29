@@ -253,7 +253,7 @@ gmux buffer paste -b notes -t p_3
 gmux buffer delete -b notes
 ```
 
-Without `-b`, commands use the newest buffer. Buffers hold what the user copied, which can include secrets, so do not list or show them without a reason. They live in memory and are lost when the server restarts.
+Without `-b`, `set` adds a new buffer and the other commands use the newest one. Buffers hold what the user copied, which can include secrets, so do not list or show them without a reason. They live in memory and are lost when the server restarts.
 
 ## wait for output
 
