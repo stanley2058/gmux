@@ -1,0 +1,90 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit, branch or tag to test"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# The release workflow calls this one, and a release must not cancel or be cancelled.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.workflow == 'ci' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: lint and test on linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Set up toolchains
+        uses: ./.github/actions/setup
+        with:
+          cache-key: test
+
+      - name: Lint
+        run: just lint
+
+      - name: Test
+        run: just test
+
+  macos:
+    name: fast tests on macos
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Set up toolchains
+        uses: ./.github/actions/setup
+        with:
+          cache-key: test
+
+      - name: Test
+        run: just test-fast
+
+  benchmarks:
+    name: benchmarks still run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # The timings of a shared runner mean nothing, so skip the slow link.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Set up toolchains
+        uses: ./.github/actions/setup
+        with:
+          cache-key: bench
+
+      - name: Run every benchmark once
+        run: just bench-all

@@ -333,9 +333,7 @@ impl Drop for ConfigPathOverride {
 
 #[test]
 fn ui_survives_random_keys_mouse_and_tiny_resizes() {
-    let _guard = crate::test_support::env_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = crate::test_support::env_lock();
     // Settings actions persist to the config file.
     let _config_path = ConfigPathOverride::new();
     let runtime = tokio_runtime();

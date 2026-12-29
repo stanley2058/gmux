@@ -1,8 +1,18 @@
 #![allow(dead_code)]
 
+// Compile the real wire definitions so tests cannot decode a stale copy of them. Modules
+// listed here can use each other through `super`, but not the rest of the crate.
+#[path = "../../src/protocol"]
+pub mod protocol {
+    mod wire;
+
+    pub use wire::*;
+}
+
 use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once, OnceLock};
@@ -13,7 +23,7 @@ static PID_REGISTRY: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 static RUNTIME_DIR_REGISTRY: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 static INIT: Once = Once::new();
 static CLEANUP_GUARD: OnceLock<CleanupGuard> = OnceLock::new();
-pub const TEST_PROTOCOL_VERSION: u32 = 17;
+pub const TEST_PROTOCOL_VERSION: u32 = protocol::PROTOCOL_VERSION;
 const WATCHDOG_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const RUNTIME_OWNER_MARKER: &str = ".gmux-test-owner-pid";
 
@@ -106,6 +116,42 @@ pub fn wait_for_file(path: &Path, timeout: Duration) {
         thread::sleep(Duration::from_millis(25));
     }
     panic!("file did not appear at {}", path.display());
+}
+
+pub fn app_config_dir(config_home: &Path) -> PathBuf {
+    let app_dir = if cfg!(debug_assertions) {
+        "gmux-dev"
+    } else {
+        "gmux"
+    };
+    config_home.join(app_dir)
+}
+
+pub fn server_log_path(config_home: &Path) -> PathBuf {
+    app_config_dir(config_home).join("gmux-server.log")
+}
+
+pub fn count_log_occurrences(path: &Path, needle: &str) -> usize {
+    fs::read_to_string(path)
+        .ok()
+        .map(|text| text.lines().filter(|line| line.contains(needle)).count())
+        .unwrap_or(0)
+}
+
+pub fn wait_for_log_occurrence_count(
+    path: &Path,
+    needle: &str,
+    min_count: usize,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if count_log_occurrences(path, needle) >= min_count {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    false
 }
 
 pub fn encode_varint_u32(v: u32) -> Vec<u8> {
@@ -279,6 +325,20 @@ pub fn read_server_message(stream: &mut UnixStream) -> Result<(u32, Vec<u8>), St
 
     let (variant, consumed) = decode_varint_u32(&payload, 0)?;
     Ok((variant, payload[consumed..].to_vec()))
+}
+
+pub fn decode_frame_payload(payload: &[u8]) -> std::io::Result<protocol::FrameData> {
+    let invalid = |message: String| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+    let (frame, consumed): (protocol::FrameData, usize) =
+        bincode::serde::decode_from_slice(payload, bincode::config::standard())
+            .map_err(|err| invalid(err.to_string()))?;
+    if consumed != payload.len() {
+        return Err(invalid(format!(
+            "frame payload had trailing bytes: consumed={consumed}, len={}",
+            payload.len()
+        )));
+    }
+    Ok(frame)
 }
 
 pub fn send_input(stream: &mut UnixStream, data: &[u8]) -> Result<(), String> {
@@ -566,7 +626,17 @@ fn read_cmdline(pid: u32) -> std::io::Result<Vec<String>> {
 }
 
 fn process_runtime_dir(pid: u32) -> std::io::Result<Option<PathBuf>> {
-    let environ = fs::read(format!("/proc/{pid}/environ"))?;
+    let environ = match fs::read(format!("/proc/{pid}/environ")) {
+        Ok(environ) => environ,
+        // A server of a parallel test can exit between being listed and being read.
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                || err.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            return Ok(None)
+        }
+        Err(err) => return Err(err),
+    };
 
     let mut socket_path: Option<PathBuf> = None;
 
@@ -601,12 +671,19 @@ fn runtime_dir_owner_alive(runtime_dir: &Path) -> bool {
     process_exists(owner_pid)
 }
 
-fn current_checkout_root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-}
-
+/// Matches only the exact binary Cargo built for this test run, so an installed or
+/// otherwise unrelated gmux server is never considered test-owned.
 fn is_test_gmux_binary(path: &Path) -> bool {
-    path.ends_with("target/debug/gmux") && path.starts_with(current_checkout_root())
+    static TEST_BINARY: OnceLock<PathBuf> = OnceLock::new();
+    let test_binary = TEST_BINARY.get_or_init(|| {
+        let built = Path::new(env!("CARGO_BIN_EXE_gmux"));
+        // /proc/<pid>/exe is fully resolved, but the target directory may be a symlink.
+        fs::canonicalize(built).unwrap_or_else(|_| built.to_path_buf())
+    });
+
+    // Linux appends this suffix when a rebuild replaces the binary of a running server.
+    let path = path.as_os_str().as_bytes();
+    path.strip_suffix(b" (deleted)").unwrap_or(path) == test_binary.as_os_str().as_bytes()
 }
 
 extern "C" fn run_atexit_cleanup() {
@@ -729,19 +806,25 @@ mod tests {
     }
 
     #[test]
-    fn test_binary_matcher_accepts_current_checkout_debug_binary() {
-        let binary = current_checkout_root().join("target/debug/gmux");
-        assert!(
-            is_test_gmux_binary(&binary),
-            "current checkout debug binary should be considered test-owned"
-        );
-    }
+    fn test_binary_matcher_accepts_only_the_binary_under_test() {
+        let binary = fs::canonicalize(env!("CARGO_BIN_EXE_gmux")).unwrap();
+        assert!(is_test_gmux_binary(&binary));
 
-    #[test]
-    fn test_binary_matcher_rejects_installed_binary() {
-        assert!(
-            !is_test_gmux_binary(Path::new("/home/can/.local/bin/gmux")),
-            "installed binaries must not be considered test-owned"
-        );
+        let mut replaced = binary.clone().into_os_string();
+        replaced.push(" (deleted)");
+        assert!(is_test_gmux_binary(Path::new(&replaced)));
+
+        for other in [
+            PathBuf::from("/home/can/.local/bin/gmux"),
+            PathBuf::from("/other/checkout/target/debug/gmux"),
+            binary.with_file_name("gmux-other"),
+            binary.join("gmux"),
+        ] {
+            assert!(
+                !is_test_gmux_binary(&other),
+                "{} must not be considered test-owned",
+                other.display()
+            );
+        }
     }
 }

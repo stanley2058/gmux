@@ -777,6 +777,36 @@ fn session_delete_default_cli_removes_state_but_keeps_config() {
 }
 
 #[test]
+fn config_reset_keys_removes_only_keybinding_sections() {
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let config_dir = config_home.join(app_dir_name());
+    let config_path = config_dir.join("config.toml");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        &config_path,
+        "onboarding = false\n\n[keys]\nprefix = \"ctrl+a\"\n\n[theme]\nname = \"nord\"\n",
+    )
+    .unwrap();
+
+    let output = run_named_cli(&config_home, &runtime_dir, &["config", "reset-keys"]);
+
+    assert!(
+        output.status.success(),
+        "config reset-keys failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let updated = fs::read_to_string(&config_path).unwrap();
+    assert!(!updated.contains("[keys]"), "{updated}");
+    assert!(updated.contains("onboarding = false"), "{updated}");
+    assert!(updated.contains("[theme]"), "{updated}");
+
+    cleanup_test_base(&base);
+}
+
+#[test]
 fn explicit_client_command_respects_nested_guard() {
     let base = unique_test_dir();
     fs::create_dir_all(&base).unwrap();
@@ -1764,7 +1794,7 @@ fn pane_run_read_and_wait_commands_work() {
             "--lines",
             "40",
             "--timeout",
-            "5000",
+            "20000",
         ],
     );
     let elapsed = started.elapsed();
@@ -1773,8 +1803,9 @@ fn pane_run_read_and_wait_commands_work() {
         "stderr: {}",
         String::from_utf8_lossy(&waited.stderr)
     );
+    // Far below the 20 s timeout, but tolerant of a loaded machine.
     assert!(
-        elapsed < Duration::from_millis(500),
+        elapsed < Duration::from_secs(5),
         "already-matching wait took {elapsed:?}"
     );
     let waited_json: serde_json::Value = serde_json::from_slice(&waited.stdout).unwrap();

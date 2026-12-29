@@ -1540,12 +1540,7 @@ impl PaneRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard, OnceLock};
-
-    fn path_env_lock() -> MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
-    }
+    use std::sync::Mutex;
 
     fn foreground_process(pid: u32, argv: Option<Vec<&str>>) -> crate::platform::ForegroundProcess {
         crate::platform::ForegroundProcess {
@@ -1884,7 +1879,7 @@ mod tests {
 
     #[test]
     fn login_shell_builder_resolves_bare_shell_names_from_path() {
-        let _lock = path_env_lock();
+        let _lock = crate::test_support::env_lock();
         let base = std::env::temp_dir().join(format!(
             "gmux-login-shell-path-{}-{}",
             std::process::id(),
