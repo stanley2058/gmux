@@ -462,7 +462,7 @@ impl Config {
             focus_pane_right: action!("keys.focus_pane_right", &self.keys.focus_pane_right),
             last_pane: action!("keys.last_pane", &self.keys.last_pane),
             break_pane: action!("keys.break_pane", &self.keys.break_pane),
-            paste_buffers: action!("keys.paste_buffers", &self.keys.paste_buffers),
+            paste_buffers: ActionKeybinds::default(),
             synchronize_panes: action!("keys.synchronize_panes", &self.keys.synchronize_panes),
             cycle_pane_next: action!("keys.cycle_pane_next", &self.keys.cycle_pane_next),
             cycle_pane_previous: action!(
@@ -524,6 +524,22 @@ impl Config {
                 description: command.description.clone(),
             });
         }
+
+        // The default came after people had chosen their own keys, so it gives
+        // way to them without a warning.
+        let mut ignored = Vec::new();
+        let is_default = self.keys.paste_buffers == super::KeysConfig::default().paste_buffers;
+        keybinds.paste_buffers = parse_action_bindings(
+            "keys.paste_buffers",
+            &self.keys.paste_buffers,
+            false,
+            &mut registry,
+            if is_default {
+                &mut ignored
+            } else {
+                &mut diagnostics
+            },
+        );
 
         (prefix_diag, prefix, diagnostics, keybinds)
     }
@@ -1852,6 +1868,25 @@ last_tab = "prefix+9"
                 BindingTrigger::Prefix((KeyCode::Left, KeyModifiers::empty())),
             ]
         );
+    }
+
+    #[test]
+    fn default_paste_buffers_key_gives_way_to_configured_keys() {
+        for keys in [
+            "split_vertical = \"prefix+=\"",
+            "[[keys.command]]\nkey = \"prefix+=\"\ncommand = \"true\"",
+        ] {
+            let config: Config = toml::from_str(&format!("[keys]\n{keys}\n")).unwrap();
+            assert_eq!(config.collect_diagnostics(), Vec::<String>::new());
+            let kb = config.keybinds();
+            assert!(kb.paste_buffers.bindings.is_empty());
+            assert_eq!(
+                kb.split_vertical.label().as_deref() == Some("prefix+="),
+                kb.custom_commands.is_empty()
+            );
+        }
+        let defaults = Config::default().keybinds();
+        assert_eq!(defaults.paste_buffers.label().as_deref(), Some("prefix+="));
     }
 
     #[test]
