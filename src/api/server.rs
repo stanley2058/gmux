@@ -14,7 +14,7 @@ use crate::accept::AcceptLoop;
 use crate::api::schema::{
     ErrorBody, ErrorResponse, Method, Request, ResponseResult, ServerCapabilities, SuccessResponse,
 };
-use crate::api::subscriptions::ActiveSubscription;
+use crate::api::subscriptions::ActiveSubscriptions;
 use crate::api::wait::wait_for_output;
 use crate::api::{request_changes_ui, socket_path, ApiRequestMessage, ApiRequestSender, EventHub};
 use crate::ipc::{remove_socket_file_if_owned, SocketFileIdentity};
@@ -353,23 +353,11 @@ fn stream_subscriptions(
     event_hub: &EventHub,
     running: &Arc<AtomicBool>,
 ) -> std::io::Result<()> {
-    let mut subscriptions = Vec::with_capacity(params.subscriptions.len());
-    for (index, subscription) in params.subscriptions.into_iter().enumerate() {
-        let active =
-            match ActiveSubscription::new(subscription, &request_id, index, api_tx, event_hub) {
-                Ok(active) => active,
-                Err(response) => {
-                    if let Err(err) = write_json_line(&mut stream, &response) {
-                        if is_connection_closed_error(&err) {
-                            return Ok(());
-                        }
-                        return Err(err);
-                    }
-                    return Ok(());
-                }
-            };
-        subscriptions.push(active);
-    }
+    let mut subscriptions =
+        match ActiveSubscriptions::new(params.subscriptions, &request_id, api_tx) {
+            Ok(subscriptions) => subscriptions,
+            Err(response) => return write_json_line_allow_disconnect(&mut stream, &response),
+        };
 
     if let Err(err) = write_json_line(
         &mut stream,
@@ -389,14 +377,12 @@ fn stream_subscriptions(
             return Ok(());
         }
 
-        for subscription in &mut subscriptions {
-            if let Some(event) = subscription.poll(api_tx, event_hub) {
-                if let Err(err) = write_json_line(&mut stream, &event) {
-                    if is_connection_closed_error(&err) {
-                        return Ok(());
-                    }
-                    return Err(err);
+        for message in subscriptions.poll(api_tx, event_hub) {
+            if let Err(err) = write_json_line(&mut stream, &message) {
+                if is_connection_closed_error(&err) {
+                    return Ok(());
                 }
+                return Err(err);
             }
         }
         std::thread::sleep(CONNECTION_POLL_INTERVAL);

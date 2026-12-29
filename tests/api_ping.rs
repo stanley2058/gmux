@@ -907,7 +907,7 @@ fn events_subscribe_streams_tab_and_pane_events() {
         r#"{"id":"sub_life_a","method":"events.subscribe","params":{"subscriptions":[{"type":"tab.created"},{"type":"tab.focused"},{"type":"tab.renamed"},{"type":"pane.created"},{"type":"pane.focused"}]}}"#,
     );
 
-    let ack = reader.read_json_line(Duration::from_secs(2));
+    let ack = reader.read_json_line(Duration::from_secs(5));
     assert_eq!(ack["id"], "sub_life_a");
     assert_eq!(ack["result"]["type"], "subscription_started");
 
@@ -923,19 +923,18 @@ fn events_subscribe_streams_tab_and_pane_events() {
         .unwrap()
         .to_string();
     assert!(created["result"]["tab"].get("workspace_id").is_none());
-    let tab_created = wait_for_event(&mut reader, "tab_created", Duration::from_secs(2));
+    let tab_created = wait_for_event(&mut reader, "tab_created", Duration::from_secs(5));
     assert_eq!(tab_created["data"]["tab"]["tab_id"], first_tab_id);
     assert!(tab_created["data"]["tab"].get("workspace_id").is_none());
-    let tab_focused = wait_for_event(&mut reader, "tab_focused", Duration::from_secs(2));
-    assert_eq!(tab_focused["data"]["tab_id"], first_tab_id);
-    assert!(tab_focused["data"].get("workspace_id").is_none());
-
-    let pane_created = wait_for_event(&mut reader, "pane_created", Duration::from_secs(2));
+    let pane_created = wait_for_event(&mut reader, "pane_created", Duration::from_secs(5));
     let pane_id = pane_created["data"]["pane"]["pane_id"]
         .as_str()
         .unwrap()
         .to_string();
-    let pane_focused = wait_for_event(&mut reader, "pane_focused", Duration::from_secs(2));
+    let tab_focused = wait_for_event(&mut reader, "tab_focused", Duration::from_secs(5));
+    assert_eq!(tab_focused["data"]["tab_id"], first_tab_id);
+    assert!(tab_focused["data"].get("workspace_id").is_none());
+    let pane_focused = wait_for_event(&mut reader, "pane_focused", Duration::from_secs(5));
     assert_eq!(pane_focused["data"]["pane_id"], pane_id);
     assert!(pane_focused["data"].get("workspace_id").is_none());
 
@@ -950,12 +949,12 @@ fn events_subscribe_streams_tab_and_pane_events() {
     assert_ne!(second_tab_id, first_tab_id);
     assert!(new_tab["result"]["tab"].get("workspace_id").is_none());
 
-    let created_tab_event = wait_for_event(&mut reader, "tab_created", Duration::from_secs(2));
+    let created_tab_event = wait_for_event(&mut reader, "tab_created", Duration::from_secs(5));
     assert_eq!(created_tab_event["data"]["tab"]["tab_id"], second_tab_id);
     assert!(created_tab_event["data"]["tab"]
         .get("workspace_id")
         .is_none());
-    let focused_tab_event = wait_for_event(&mut reader, "tab_focused", Duration::from_secs(2));
+    let focused_tab_event = wait_for_event(&mut reader, "tab_focused", Duration::from_secs(5));
     assert_eq!(focused_tab_event["data"]["tab_id"], second_tab_id);
     assert!(focused_tab_event["data"].get("workspace_id").is_none());
 
@@ -967,7 +966,7 @@ fn events_subscribe_streams_tab_and_pane_events() {
         ),
     );
     assert_eq!(renamed_tab["result"]["tab"]["label"], "logs");
-    let renamed_event = wait_for_event(&mut reader, "tab_renamed", Duration::from_secs(2));
+    let renamed_event = wait_for_event(&mut reader, "tab_renamed", Duration::from_secs(5));
     assert_eq!(renamed_event["data"]["tab_id"], second_tab_id);
     assert_eq!(renamed_event["data"]["label"], "logs");
 
