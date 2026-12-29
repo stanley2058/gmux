@@ -49,7 +49,8 @@ impl Default for PopupGeometry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PopupPaneState {
     pub geometry: PopupGeometry,
-    pub previous_focus: PaneId,
+    /// Missing when that pane closed before a handoff.
+    pub previous_focus: Option<PaneId>,
 }
 
 pub struct NewPane {
@@ -354,7 +355,7 @@ impl Tab {
             new_id,
             PopupPaneState {
                 geometry,
-                previous_focus,
+                previous_focus: Some(previous_focus),
             },
         );
         if focus {
@@ -547,10 +548,12 @@ impl Tab {
         let pane = self.panes.remove(&pane_id)?;
         if self.focused_popup == Some(pane_id) {
             self.focused_popup = None;
-            if self.popup_panes.contains_key(&popup.previous_focus) {
-                self.focused_popup = Some(popup.previous_focus);
-            } else {
-                self.layout.focus_pane(popup.previous_focus);
+            match popup.previous_focus {
+                Some(popup) if self.popup_panes.contains_key(&popup) => {
+                    self.focused_popup = Some(popup);
+                }
+                Some(tiled) => self.layout.focus_pane(tiled),
+                None => {}
             }
         }
         Some((pane_id, pane.attached_terminal_id))

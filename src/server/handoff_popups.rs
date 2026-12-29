@@ -45,10 +45,10 @@ pub(crate) fn capture(app: &App) -> Vec<PopupHandoff> {
                 pane_id: pane_id.raw(),
                 tab_index,
                 geometry: popup.geometry,
-                previous_focus: tab
-                    .panes
-                    .contains_key(&popup.previous_focus)
-                    .then(|| popup.previous_focus.raw()),
+                previous_focus: popup
+                    .previous_focus
+                    .filter(|pane_id| tab.panes.contains_key(pane_id))
+                    .map(PaneId::raw),
                 focused: tab.focused_popup == Some(*pane_id),
                 public_number: session.public_pane_number(*pane_id),
                 cwd: tab
@@ -128,7 +128,7 @@ pub(crate) fn restore(
             pane_id,
             PopupPaneState {
                 geometry: popup.geometry,
-                previous_focus: previous_focus.unwrap_or_else(|| tab.layout.focused()),
+                previous_focus,
             },
         );
         if popup.focused {

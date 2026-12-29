@@ -4983,7 +4983,7 @@ async fn output_under_a_popup_is_never_patched_over_it() {
         popup,
         crate::workspace::PopupPaneState {
             geometry: crate::workspace::PopupGeometry::default(),
-            previous_focus: pane_id,
+            previous_focus: Some(pane_id),
         },
     );
     session.insert_test_runtime(

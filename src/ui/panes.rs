@@ -1162,7 +1162,7 @@ mod tests {
             popup_pane,
             PopupPaneState {
                 geometry: PopupGeometry::default(),
-                previous_focus: root_pane,
+                previous_focus: Some(root_pane),
             },
         );
         workspace.tabs[0].focused_popup = Some(popup_pane);
@@ -1201,7 +1201,7 @@ mod tests {
                     x: PopupPosition::Cells(2),
                     y: PopupPosition::Cells(1),
                 },
-                previous_focus: root_pane,
+                previous_focus: Some(root_pane),
             },
         );
         workspace.tabs[0].focused_popup = Some(popup_pane);

@@ -3320,7 +3320,7 @@ mod tests {
             popup_pane,
             PopupPaneState {
                 geometry: PopupGeometry::default(),
-                previous_focus: root_pane,
+                previous_focus: Some(root_pane),
             },
         );
         let public_number = state.sessions[0].next_public_pane_number;

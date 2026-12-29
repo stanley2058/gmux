@@ -944,6 +944,8 @@ fn focus_after_popup_over_a_dead_pane(handoff: bool) -> String {
         call("server.live_handoff", serde_json::json!({}));
         wait_for_api(&api_socket, Duration::from_secs(10));
     }
+    // Moves the focus below the popup, which keeps its own.
+    split(&first, "right", false);
     call("pane.close", serde_json::json!({"pane_id": popup}));
     let focused = focused().expect("a focused pane");
     call("server.stop", serde_json::json!({}));
