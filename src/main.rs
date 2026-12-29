@@ -408,6 +408,8 @@ fn main() -> io::Result<()> {
             ("gmux break-pane", "Move a pane to a new tab"),
             ("gmux select-layout", "Arrange a tab's panes"),
             ("gmux synchronize-panes", "Type into all panes of a tab"),
+            ("gmux list-buffers", "List recently copied text"),
+            ("gmux paste-buffer", "Paste copied text into a pane"),
             (
                 "gmux status [server|client]",
                 "Show local client and running server status",

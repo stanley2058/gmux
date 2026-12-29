@@ -97,7 +97,11 @@ gmux kill-session -t api
 
 **Sessions, tabs, panes.** A session contains tabs, and a tab contains panes. Panes are real PTYs running shells or commands.
 
-**Copy mode.** Press `ctrl+b [` for keyboard copy mode. Move with `h/j/k/l`, `w/b/e`, and `{`/`}`. Start selection with `v` or Space, copy with `y` or Enter, open a frozen scrollback snapshot with `o`/`O` for pager/editor, and exit with `q` or Esc. Mouse selection inside panes is supported too.
+**Copy mode.** Press `ctrl+b [` for keyboard copy mode. Move with `h/j/k/l`, `w/b/e`, and `{`/`}`. Start selection with `v` or Space, copy with `y` or Enter, open a frozen scrollback snapshot with `o`/`O` for pager/editor, and exit with `q` or Esc. Mouse selection inside panes is supported too. Search with `/` or, towards older output, `?`. `n` repeats a search in its direction and `N` reverses it. Set `copy_search_smart_case = true` under `[ui]` to ignore case in searches without an uppercase letter.
+
+**Paste buffers.** Text copied in gmux, by a pane program, or with `gmux set-buffer` goes to a list in the server's memory. Press `ctrl+b =` to pick an entry to paste, or use the pane's right-click menu. The list holds up to 50 entries and 8 MiB, is never written to disk, and is lost when the server restarts or upgrades.
+
+**Synchronized input.** `gmux synchronize-panes on` sends what you type or paste to every pane of the tab. The tab bar marks a synchronized tab. It turns off when the server restarts or upgrades.
 
 **Remote attach.** gmux can run on a remote host over SSH while preserving the local terminal experience:
 
@@ -115,7 +119,7 @@ Sessions:
 ```bash
 gmux
 gmux new -s <name>
-gmux attach -t <name>
+gmux attach -t <name> [-r|--read-only] [-d|--detach-others]
 gmux ls
 gmux kill-session -t <name>
 gmux session rename <old> <new>
@@ -123,6 +127,8 @@ gmux detach
 ```
 
 `gmux session rename` and `gmux session delete` only support stopped sessions. For the default session, they move or remove only session-owned state/socket files and leave config and logs in place.
+
+A read-only client shows the session but cannot type, resize panes, or change the theme. It accepts only the detach keys. `--detach-others` disconnects every other client.
 
 Tabs:
 
@@ -132,34 +138,60 @@ gmux list-tabs
 gmux select-tab -t <index|id>
 gmux rename-tab -t <index|id> <name>
 gmux kill-tab -t <index|id>
+gmux last-tab
+gmux move-tab [-s tab] -t <number>
+gmux select-layout [-t tab] <even-horizontal|even-vertical|main-vertical|tiled>
+gmux synchronize-panes [-t tab] [on|off]
 ```
+
+`last-tab` returns to the tab used before this one. A tab id such as `t_2` is the tab's position, so it changes when tabs move or close.
 
 Panes:
 
 ```bash
 gmux split-pane [-h|-v] [-c cwd] [command ...]
 gmux select-pane [-L|-R|-U|-D|-t pane]
+gmux last-pane
 gmux resize-pane [-L|-R|-U|-D [N]]
+gmux resize-pane -Z [-t pane]
+gmux swap-pane [-s pane] [-t pane] [-U|-D]
+gmux join-pane -s <pane> [-t pane] [-h|-v] [-d]
+gmux break-pane [-s pane] [-n name] [-d]
 gmux kill-pane -t <pane>
 gmux send-keys [-t pane] <key> [key ...]
 gmux send-text [-t pane] <text>
-gmux capture-pane [-t pane] [-S lines] [-e]
+gmux capture-pane [-t pane] [-S lines|-] [-e]
 gmux pane popup <pane_id> [--width N|N%] [--height N|N%] [--x N|N%|C] [--y N|N%|C] [--cwd PATH] [command ...]
 ```
+
+`resize-pane -Z` toggles zoom. `capture-pane -S -` prints the whole scrollback. A pane keeps its id, such as `p_3`, until it closes, also after a server restart or upgrade.
+
+Paste buffers:
+
+```bash
+gmux list-buffers
+gmux show-buffer [-b buffer]
+gmux set-buffer [-b buffer] <text>|-
+gmux delete-buffer [-b buffer]
+gmux paste-buffer [-b buffer] [-t pane]
+```
+
+Without `-b`, these commands use the newest buffer. `set-buffer -` reads the text from stdin.
 
 Scriptable namespaces remain available for lower-level automation:
 
 ```bash
 gmux session <list|attach|stop|rename|delete>
-gmux tab <list|create|get|focus|rename|close>
-gmux pane <list|get|read|rename|split|popup|close|send-text|send-keys|run>
+gmux tab <list|create|get|focus|rename|close|last|move|layout|synchronize>
+gmux pane <list|get|read|rename|split|popup|close|send-text|send-keys|run|last|zoom|swap|join|break>
+gmux buffer <list|show|set|delete|paste>
 gmux wait output <pane_id> --match <text> [--timeout MS]
 gmux terminal attach <terminal_id> [--takeover]
 gmux config reset-keys
 gmux server <stop|live-handoff|reload-config>
 ```
 
-Every public command and subcommand supports `--help`, and shell completions are available with `gmux completions <bash|zsh|fish>`.
+Every public command and subcommand supports `--help`. Errors go to stderr. Wrong usage, such as an unknown option, exits with 2. Shell completions are available with `gmux completions <bash|zsh|fish>`.
 
 ## Keybindings
 
@@ -177,10 +209,13 @@ The default prefix is `ctrl+b`.
 | `prefix+z`              | zoom pane           |
 | `prefix+r`              | resize mode         |
 | `prefix+[`              | copy mode           |
+| `prefix+=`              | paste buffers       |
 | `prefix+o` / `prefix+O` | page / edit scrollback |
 | `prefix+d`              | detach              |
 
 Mouse is supported for pane focus, pane resizing, tab selection, and scrollback. Resize mode uses `h/j/k/l` and Esc exits.
+
+`break_pane` and `synchronize_panes` have no default key. Set them under `[keys]`.
 
 ## Configuration
 
@@ -197,6 +232,8 @@ gmux --default-config
 ```
 
 gmux supports theme, terminal, remote, mouse, toast, and keybinding settings. Logs are written under `~/.config/gmux/`; in persistent session mode, `gmux-client.log` and `gmux-server.log` are usually the useful files.
+
+When clients of different sizes share a session, `window_size` under `[ui]` picks the size: `latest` follows the client used last and is the default, `largest` and `smallest` follow the largest or smallest client. With `largest`, a smaller client shows the top left part.
 
 Custom keybindings can run shell commands. For example, bind `prefix+alt+g` to open `lazygit` in a popup over the active pane:
 

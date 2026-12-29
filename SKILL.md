@@ -21,7 +21,7 @@ Use the installed `gmux` binary in `PATH`. Commands talk to the running gmux ser
 
 **Popups** are floating panes created over a target pane. Use them for transient tools such as `lazygit`, pagers, scratch shells, or quick commands.
 
-**Ids** are compact public ids for the current live session. Tab ids look like `1:1`; pane ids look like `1-1`. Re-read ids from `gmux tab list`, `gmux pane list`, or command JSON responses before targeting a pane or tab. A closed pane's id is never reused while the session runs, but tab ids shift when tabs close or move.
+**Ids** are compact public ids for the current live session. Commands print tab ids like `t_1` and pane ids like `p_1`; the forms `1:1` and `1-1` name the same tab and pane. Re-read ids from `gmux tab list`, `gmux pane list`, or command JSON responses before targeting a pane or tab. A pane keeps its id until it closes, also after a server restart or live handoff, and a closed pane's id is never reused while the session runs. Tab ids are positions, so they shift when tabs close or move.
 
 There are no public `workspace` commands and no public `wait agent-status` command in current gmux. Coordinate by reading panes and waiting for output.
 
@@ -32,6 +32,7 @@ There are no public `workspace` commands and no public `wait agent-status` comma
 - Prefer `--no-focus` when creating helper panes unless the task requires focus to move.
 - Read before you write to a pane you did not create.
 - Use `pane read` or `capture-pane` for existing output. Use `wait output` for future output you expect next.
+- Do not turn on synchronized input or paste into a pane you did not create unless the user asked for it.
 - Parse new ids from JSON responses instead of guessing them.
 
 ## discover context
@@ -100,6 +101,13 @@ gmux session delete old-name --json
 
 Use top-level `gmux attach -t work` to attach to an existing named session.
 
+Watch a session without being able to change it, or take it over from other clients:
+
+```bash
+gmux attach -t work --read-only
+gmux attach -t work --detach-others
+```
+
 Detach the current client without stopping panes:
 
 ```bash
@@ -131,6 +139,18 @@ gmux tab close 1:2
 ```
 
 `gmux tab create` prints JSON on success. The new tab is at `result.tab`, and its root pane is at `result.root_pane`.
+
+Rearrange tabs:
+
+```bash
+gmux tab last
+gmux tab move -s t_3 -t 1
+gmux tab layout -t t_1 tiled
+gmux tab synchronize -t t_1 on
+gmux tab synchronize -t t_1 off
+```
+
+`tab last` focuses the tab used before this one. Layouts are `even-horizontal`, `even-vertical`, `main-vertical`, and `tiled`. A synchronized tab sends the user's typing and pastes to all of its panes; `send-text`, `send-keys`, and `paste-buffer` still reach only their target.
 
 ## panes
 
@@ -168,6 +188,8 @@ gmux pane read 1-2 --source visible --format ansi
 gmux pane read 1-2 --source visible --raw
 ```
 
+Use `--lines -`, or `capture-pane -S -`, for the whole scrollback. It can be thousands of lines, so prefer a number.
+
 Read sources:
 
 - `visible` reads the current viewport.
@@ -196,6 +218,19 @@ gmux pane popup 1-2 --width 80% --height 80% --cwd /path/to/project lazygit
 gmux pane popup 1-2 --width 100 --height 30 --x C --y C --no-focus bash
 ```
 
+Rearrange panes:
+
+```bash
+gmux pane last
+gmux pane zoom -t p_2 --on
+gmux pane zoom -t p_2 --off
+gmux pane swap -s p_1 -t p_2
+gmux pane join -s p_4 -t p_1 -v -d
+gmux pane break -s p_2 -n logs -d
+```
+
+`pane join` moves a pane next to the target, also from another tab. `pane break` moves a pane to a new tab. `-d` leaves focus where it is. The process keeps running and the pane keeps its id.
+
 Send input:
 
 ```bash
@@ -205,6 +240,19 @@ gmux pane run 1-3 "echo hello"
 ```
 
 `pane send-text` sends literal text without Enter. `pane send-keys` sends key names. `pane run` sends text followed by a real `Enter` key.
+
+## paste buffers
+
+```bash
+gmux buffer list
+gmux buffer show
+gmux buffer set -b notes "some text"
+git diff | gmux buffer set -
+gmux buffer paste -b notes -t p_3
+gmux buffer delete -b notes
+```
+
+Without `-b`, commands use the newest buffer. Buffers hold what the user copied, which can include secrets, so do not list or show them without a reason. They live in memory and are lost when the server restarts.
 
 ## wait for output
 
@@ -300,10 +348,11 @@ gmux pane popup 1-2 --width 80% --height 80% --cwd /path/to/project lazygit
 
 ## command output notes
 
-- `gmux tab list`, `gmux tab create`, `gmux tab get`, `gmux tab focus`, `gmux tab rename`, `gmux tab close`, `gmux pane list`, `gmux pane get`, `gmux pane split`, `gmux pane popup`, `gmux pane close`, `gmux pane rename`, and `gmux wait output` print JSON on success.
+- `gmux tab list`, `gmux tab create`, `gmux tab get`, `gmux tab focus`, `gmux tab rename`, `gmux tab close`, `gmux pane list`, `gmux pane get`, `gmux pane split`, `gmux pane popup`, `gmux pane close`, `gmux pane rename`, the commands that rearrange tabs and panes, `gmux buffer list`, `gmux buffer set`, and `gmux wait output` print JSON on success.
 - `gmux status --json`, `gmux ls --json`, and session commands with `--json` print JSON.
 - `gmux pane read` and `gmux capture-pane` print pane text, not JSON.
 - `gmux pane send-text`, `gmux pane send-keys`, and `gmux pane run` print nothing on success.
 - `gmux tab create` returns `result.tab` and `result.root_pane`.
 - `gmux pane split` and `gmux pane popup` return the created pane at `result.pane`.
+- Errors go to stderr. A failed command exits with 1 and wrong usage exits with 2.
 - Use `--help` on any command or subcommand to confirm current installed behavior.
