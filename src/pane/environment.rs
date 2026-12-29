@@ -57,6 +57,8 @@ fn identifies_host_terminal(name: &OsStr) -> bool {
             || HOST_IDENTITY_PREFIXES
                 .iter()
                 .any(|prefix| name.starts_with(prefix))
+                // Users set these for their tools, and they identify nothing.
+                && !name.contains("_CONFIG_")
     })
 }
 
@@ -181,7 +183,15 @@ mod tests {
         ] {
             assert!(identifies_host_terminal(OsStr::new(name)), "{name}");
         }
-        for name in ["TERM", "TERMINFO", "PATH", "GMUX_ENV", "TMUX_TMPDIR"] {
+        for name in [
+            "TERM",
+            "TERMINFO",
+            "PATH",
+            "GMUX_ENV",
+            "TMUX_TMPDIR",
+            "KITTY_CONFIG_DIRECTORY",
+            "ZELLIJ_CONFIG_DIR",
+        ] {
             assert!(!identifies_host_terminal(OsStr::new(name)), "{name}");
         }
     }
