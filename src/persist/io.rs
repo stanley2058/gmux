@@ -274,8 +274,7 @@ fn preserve(files: &SessionFiles, source: &Path, label: &str) -> io::Result<()> 
         .map(|stamp| dir.join(format!("{stamp:015}-{label}.json")))
         .find(|copy| !copy.exists())
         .unwrap_or_else(|| dir.join(format!("{label}.json")));
-    // Not a link: the README has users copy files over the session file.
-    copy_aside_with(source, &copy, copy_synced)?;
+    copy_aside(source, &copy)?;
     warn!(
         path = %source.display(),
         copy = %copy.display(),
@@ -305,33 +304,20 @@ fn prune_preserved(dir: &Path) {
     }
 }
 
-/// Atomically makes `copy` hold the content of `source`. A hard link is enough
-/// because session files are only ever replaced, never modified.
+/// Atomically makes `copy` hold the content of `source`. Not a link, because
+/// the README has users copy files over the session file.
 fn copy_aside(source: &Path, copy: &Path) -> io::Result<()> {
-    copy_aside_with(source, copy, |source, copy| {
-        std::fs::hard_link(source, copy).or_else(|_| copy_synced(source, copy))
-    })
-}
-
-fn copy_synced(source: &Path, copy: &Path) -> io::Result<()> {
-    std::fs::copy(source, copy)?;
-    std::fs::File::open(copy)?.sync_all()
-}
-
-fn copy_aside_with(
-    source: &Path,
-    copy: &Path,
-    create: impl FnOnce(&Path, &Path) -> io::Result<()>,
-) -> io::Result<()> {
     let source = resolve_write_target(source)?;
     let dir = parent_dir(copy);
     std::fs::create_dir_all(dir)?;
     let tmp_path = temp_path(copy);
-    let result = create(&source, &tmp_path)
+    let result = std::fs::copy(&source, &tmp_path)
+        .and_then(|_| std::fs::File::open(&tmp_path)?.sync_all())
         .and_then(|()| std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)))
         .and_then(|()| std::fs::rename(&tmp_path, copy));
-    // Renaming one link over another link of the same file leaves both.
-    let _ = std::fs::remove_file(&tmp_path);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
     result?;
     sync_dir(dir)
 }
