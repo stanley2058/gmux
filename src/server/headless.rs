@@ -4019,7 +4019,7 @@ mod tests {
     }
 
     fn default_session_env_guard() -> std::sync::MutexGuard<'static, ()> {
-        let guard = crate::test_support::env_lock().lock().unwrap();
+        let guard = crate::test_support::env_lock();
         std::env::remove_var(crate::session::SESSION_ENV_VAR);
         crate::session::clear_explicit_session_for_test();
         guard
@@ -5798,7 +5798,7 @@ new_tab = "prefix+t"
                 .unwrap_or(0)
         ));
         std::fs::write(&path, "onboarding = false\n").unwrap();
-        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
         let mut server = test_headless_server();
@@ -5865,7 +5865,7 @@ next_tab = ""
             "onboarding = false\n[keys]\nnew_tab = \"x\"\n[ui.toast]\ndelivery = \"off\"\n",
         )
         .unwrap();
-        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
         let mut server = test_headless_server();

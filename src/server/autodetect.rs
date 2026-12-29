@@ -263,11 +263,6 @@ mod tests {
     use std::ffi::OsStr;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
-    use std::sync::Mutex;
-
-    fn env_lock() -> &'static Mutex<()> {
-        crate::test_support::env_lock()
-    }
 
     fn unique_test_dir(name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -286,7 +281,7 @@ mod tests {
 
     #[test]
     fn server_daemon_command_clears_socket_overrides_for_explicit_session() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, "/tmp/inherited.sock");
         std::env::set_var("GMUX_CLIENT_SOCKET_PATH", "/tmp/inherited-client.sock");
         std::env::remove_var(crate::session::SESSION_ENV_VAR);
@@ -315,7 +310,7 @@ mod tests {
 
     #[test]
     fn handoff_relaunch_request_is_consumed_once() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         let previous = std::env::var_os(HANDOFF_RELAUNCH_ENV_VAR);
         std::env::set_var(HANDOFF_RELAUNCH_ENV_VAR, "1");
 
@@ -462,7 +457,7 @@ mod tests {
 
     #[test]
     fn validate_running_server_compatibility_fails_when_status_api_missing() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         let dir = unique_test_dir("missing-api");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("api.sock");
@@ -480,7 +475,7 @@ mod tests {
 
     #[test]
     fn validate_running_server_compatibility_names_session_commands_for_protocol_mismatch() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = crate::test_support::env_lock();
         let dir = unique_test_dir("named-protocol");
         std::env::set_var("XDG_CONFIG_HOME", &dir);
         std::env::set_var(crate::session::SESSION_ENV_VAR, "work");

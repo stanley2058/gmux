@@ -70,9 +70,7 @@ mod tests {
     #[test]
     fn hangup_is_survived_and_remembered() {
         // Tests about saved sessions hold this lock and read the same state.
-        let _guard = crate::test_support::env_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = crate::test_support::env_lock();
         survive_hangup();
         assert!(!hangup_received_within(Duration::from_secs(60)));
 
