@@ -11,11 +11,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use serde::Deserialize;
+use support::wire::FrameData;
 use support::{
-    cleanup_test_base, client_handshake, read_server_message, register_runtime_dir,
-    register_spawned_gmux_pid, send_input, unregister_spawned_gmux_pid, wait_for_disconnect,
-    wait_for_socket,
+    cleanup_test_base, client_handshake, decode_frame_payload, read_server_message,
+    register_runtime_dir, register_spawned_gmux_pid, send_input, unregister_spawned_gmux_pid,
+    wait_for_disconnect, wait_for_socket,
 };
 
 struct SpawnedGmux {
@@ -26,57 +26,6 @@ struct SpawnedGmux {
 struct RequestError {
     retryable: bool,
     message: String,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct FrameWire {
-    cells: Vec<CellWire>,
-    width: u16,
-    height: u16,
-    cursor: Option<CursorWire>,
-    hyperlinks: Vec<String>,
-    graphics: Vec<u8>,
-    debug_timing: Option<FrameDebugTimingWire>,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct CellWire {
-    symbol: String,
-    fg: u32,
-    bg: u32,
-    modifier: u16,
-    underline_color: u32,
-    underline_style: u8,
-    overline: bool,
-    skip: bool,
-    hyperlink: Option<u32>,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct CursorWire {
-    x: u16,
-    y: u16,
-    visible: bool,
-    shape: u8,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct FrameDebugTimingWire {
-    server_input_queue_us: u64,
-    server_input_to_frame_us: u64,
-    server_pty_dirty_to_frame_us: Option<u64>,
-    server_render_us: Option<u64>,
-    server_frame_build_us: Option<u64>,
-    server_graphics_us: Option<u64>,
-    server_prepare_us: Option<u64>,
-    server_target_count: u16,
-    server_active_only: bool,
-    server_mirror_flush: bool,
-    server_pending_mirror: bool,
 }
 
 impl Drop for SpawnedGmux {
@@ -350,15 +299,7 @@ fn wait_for_file_contains(path: &Path, needle: &str, timeout: Duration) -> Strin
     );
 }
 
-fn decode_frame_payload(payload: &[u8]) -> FrameWire {
-    let (frame, consumed): (FrameWire, usize) =
-        bincode::serde::decode_from_slice(payload, bincode::config::standard())
-            .expect("decode frame payload");
-    assert_eq!(consumed, payload.len(), "frame payload had trailing bytes");
-    frame
-}
-
-fn find_text_in_frame(frame: &FrameWire, needle: &str) -> Option<(u16, u16)> {
+fn find_text_in_frame(frame: &FrameData, needle: &str) -> Option<(u16, u16)> {
     let width = usize::from(frame.width.max(1));
     for (row_idx, row) in frame.cells.chunks(width).enumerate() {
         let mut line = String::new();
@@ -888,7 +829,9 @@ fn live_handoff_preserves_alternate_screen_mouse_forwarding() {
             Ok((8, payload)) => {
                 mouse_capture_payload = Some(payload);
             }
-            Ok((1, payload)) => initial_frame = Some(decode_frame_payload(&payload)),
+            Ok((1, payload)) => {
+                initial_frame = Some(decode_frame_payload(&payload).expect("decode frame payload"))
+            }
             Ok(_) => {}
             Err(_) => break,
         }

@@ -1,5 +1,9 @@
 #![allow(dead_code)]
 
+// Compile the real wire definitions so tests cannot decode a stale copy of them.
+#[path = "../../src/protocol/wire.rs"]
+pub mod wire;
+
 use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
@@ -13,7 +17,7 @@ static PID_REGISTRY: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 static RUNTIME_DIR_REGISTRY: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 static INIT: Once = Once::new();
 static CLEANUP_GUARD: OnceLock<CleanupGuard> = OnceLock::new();
-pub const TEST_PROTOCOL_VERSION: u32 = 17;
+pub const TEST_PROTOCOL_VERSION: u32 = wire::PROTOCOL_VERSION;
 const WATCHDOG_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const RUNTIME_OWNER_MARKER: &str = ".gmux-test-owner-pid";
 
@@ -279,6 +283,20 @@ pub fn read_server_message(stream: &mut UnixStream) -> Result<(u32, Vec<u8>), St
 
     let (variant, consumed) = decode_varint_u32(&payload, 0)?;
     Ok((variant, payload[consumed..].to_vec()))
+}
+
+pub fn decode_frame_payload(payload: &[u8]) -> std::io::Result<wire::FrameData> {
+    let invalid = |message: String| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+    let (frame, consumed): (wire::FrameData, usize) =
+        bincode::serde::decode_from_slice(payload, bincode::config::standard())
+            .map_err(|err| invalid(err.to_string()))?;
+    if consumed != payload.len() {
+        return Err(invalid(format!(
+            "frame payload had trailing bytes: consumed={consumed}, len={}",
+            payload.len()
+        )));
+    }
+    Ok(frame)
 }
 
 pub fn send_input(stream: &mut UnixStream, data: &[u8]) -> Result<(), String> {
