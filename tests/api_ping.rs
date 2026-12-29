@@ -410,17 +410,24 @@ fn pane_methods_round_trip_over_socket() {
     );
     assert_eq!(send_enter["result"]["type"], "ok");
 
-    std::thread::sleep(Duration::from_millis(300));
-
-    let recent = send_request(
-        &socket_path,
-        &format!(
-            r#"{{"id":"req_11","method":"pane.read","params":{{"pane_id":"{}","source":"recent","lines":20}}}}"#,
-            pane_id
-        ),
+    let mut recent_text = String::new();
+    assert!(
+        support::wait_until(Duration::from_secs(5), Duration::from_millis(25), || {
+            let recent = send_request(
+                &socket_path,
+                &format!(
+                    r#"{{"id":"req_11","method":"pane.read","params":{{"pane_id":"{}","source":"recent","lines":20}}}}"#,
+                    pane_id
+                ),
+            );
+            recent_text = recent["result"]["read"]["text"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            recent_text.lines().any(|line| line.trim() == "gamma")
+        }),
+        "pane output should reach gamma: {recent_text:?}"
     );
-    let recent_text = recent["result"]["read"]["text"].as_str().unwrap();
-    assert!(recent_text.contains("beta") || recent_text.contains("gamma"));
 
     let waited = send_request(
         &socket_path,

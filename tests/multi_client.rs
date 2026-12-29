@@ -15,8 +15,9 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 use serde_json::Value;
 use support::wire::FrameData;
 use support::{
-    cleanup_test_base, decode_frame_payload, register_runtime_dir, register_spawned_gmux_pid,
-    unregister_spawned_gmux_pid, TEST_PROTOCOL_VERSION,
+    app_config_dir, cleanup_test_base, count_log_occurrences, decode_frame_payload,
+    register_runtime_dir, register_spawned_gmux_pid, server_log_path, unregister_spawned_gmux_pid,
+    wait_for_log_occurrence_count, TEST_PROTOCOL_VERSION,
 };
 
 fn unique_test_dir() -> PathBuf {
@@ -102,15 +103,6 @@ fn wait_for_file(path: &Path, timeout: Duration) {
     panic!("file did not appear at {}", path.display());
 }
 
-fn app_config_dir(config_home: &Path) -> PathBuf {
-    let app_dir = if cfg!(debug_assertions) {
-        "gmux-dev"
-    } else {
-        "gmux"
-    };
-    config_home.join(app_dir)
-}
-
 fn spawn_server(config_home: &Path, runtime_dir: &Path, api_socket_path: &Path) -> SpawnedGmux {
     let app_config_dir = app_config_dir(config_home);
     fs::create_dir_all(&app_config_dir).unwrap();
@@ -180,17 +172,6 @@ fn spawn_client_process(
     }
 }
 
-fn server_log_path(config_home: &Path) -> PathBuf {
-    app_config_dir(config_home).join("gmux-server.log")
-}
-
-fn count_log_occurrences(path: &Path, needle: &str) -> usize {
-    fs::read_to_string(path)
-        .ok()
-        .map(|text| text.lines().filter(|line| line.contains(needle)).count())
-        .unwrap_or(0)
-}
-
 fn log_tail(path: &Path, lines: usize) -> String {
     let Ok(text) = fs::read_to_string(path) else {
         return format!("could not read {}", path.display());
@@ -203,22 +184,6 @@ fn log_tail(path: &Path, lines: usize) -> String {
         tail.push_back(line.to_string());
     }
     tail.into_iter().collect::<Vec<_>>().join("\n")
-}
-
-fn wait_for_log_occurrence_count(
-    path: &Path,
-    needle: &str,
-    min_count: usize,
-    timeout: Duration,
-) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if count_log_occurrences(path, needle) >= min_count {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(40));
-    }
-    false
 }
 
 fn ping_socket(socket_path: &Path) -> String {
@@ -850,8 +815,16 @@ fn multi_client_background_disconnect_preserves_active_size() {
     // Background client disconnects; active client should continue driving size.
     send_client_detach(&mut c80);
     drop(c80);
+    assert!(
+        wait_for_log_occurrence_count(
+            &server_log_path(&config_home),
+            "client detached",
+            1,
+            Duration::from_secs(5),
+        ),
+        "server should process the background detach"
+    );
 
-    thread::sleep(Duration::from_millis(250));
     let size_after_background_disconnect =
         read_pane_tty_size(&api_socket, &pane_id, Duration::from_secs(5));
     assert_eq!(
@@ -887,8 +860,16 @@ fn multi_client_background_leaving_does_not_resize_active_client() {
 
     send_client_detach(&mut small);
     drop(small);
+    assert!(
+        wait_for_log_occurrence_count(
+            &server_log_path(&config_home),
+            "client detached",
+            1,
+            Duration::from_secs(5),
+        ),
+        "server should process the background detach"
+    );
 
-    thread::sleep(Duration::from_millis(250));
     let size_after_background_leaves =
         read_pane_tty_size(&api_socket, &pane_id, Duration::from_secs(5));
     assert_eq!(

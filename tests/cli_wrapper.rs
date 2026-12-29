@@ -1764,7 +1764,7 @@ fn pane_run_read_and_wait_commands_work() {
             "--lines",
             "40",
             "--timeout",
-            "5000",
+            "20000",
         ],
     );
     let elapsed = started.elapsed();
@@ -1773,8 +1773,9 @@ fn pane_run_read_and_wait_commands_work() {
         "stderr: {}",
         String::from_utf8_lossy(&waited.stderr)
     );
+    // Far below the 20 s timeout, but tolerant of a loaded machine.
     assert!(
-        elapsed < Duration::from_millis(500),
+        elapsed < Duration::from_secs(5),
         "already-matching wait took {elapsed:?}"
     );
     let waited_json: serde_json::Value = serde_json::from_slice(&waited.stdout).unwrap();

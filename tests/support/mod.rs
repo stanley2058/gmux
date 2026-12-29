@@ -113,6 +113,42 @@ pub fn wait_for_file(path: &Path, timeout: Duration) {
     panic!("file did not appear at {}", path.display());
 }
 
+pub fn app_config_dir(config_home: &Path) -> PathBuf {
+    let app_dir = if cfg!(debug_assertions) {
+        "gmux-dev"
+    } else {
+        "gmux"
+    };
+    config_home.join(app_dir)
+}
+
+pub fn server_log_path(config_home: &Path) -> PathBuf {
+    app_config_dir(config_home).join("gmux-server.log")
+}
+
+pub fn count_log_occurrences(path: &Path, needle: &str) -> usize {
+    fs::read_to_string(path)
+        .ok()
+        .map(|text| text.lines().filter(|line| line.contains(needle)).count())
+        .unwrap_or(0)
+}
+
+pub fn wait_for_log_occurrence_count(
+    path: &Path,
+    needle: &str,
+    min_count: usize,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if count_log_occurrences(path, needle) >= min_count {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
 pub fn encode_varint_u32(v: u32) -> Vec<u8> {
     if v < 251 {
         vec![v as u8]
