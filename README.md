@@ -260,7 +260,7 @@ gmux server live-handoff --all-sessions
 gmux --remote workbox --handoff           # the server on a remote host, then attach
 ```
 
-The new server runs the `gmux` that you call, or the one given with `--import-exe`. Attached clients exit, so start `gmux` again to reattach. If the handoff fails, the old server keeps the panes.
+The new server runs the `gmux` that you call, or the one given with `--import-exe`. Attached clients restart and reattach on their own, except those of `gmux terminal attach`, which exit. If the handoff fails, the old server keeps the panes.
 
 - Panes keep their processes, ids, and scrollback, and popups stay open.
 - All panes together can pass on 256 MiB. Beyond that the oldest lines are dropped and the new history starts later. `gmux-server.log` names the affected panes.

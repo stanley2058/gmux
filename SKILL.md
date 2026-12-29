@@ -301,7 +301,7 @@ gmux --session work server live-handoff
 gmux server live-handoff --all-sessions
 ```
 
-It moves running panes to a new server. Attached clients exit and the user has to start `gmux` again.
+It moves running panes to a new server. Attached clients restart and reattach on their own, except those of `gmux terminal attach`.
 
 Back up `config.toml` and remove custom keybindings:
 
