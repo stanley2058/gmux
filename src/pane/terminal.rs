@@ -2080,6 +2080,9 @@ fn should_probe_host_terminal_theme_restore(core: &GhosttyPaneCore) -> bool {
 }
 
 #[cfg(test)]
+mod stress_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use ratatui::{layout::Rect, style::Color};

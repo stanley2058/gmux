@@ -29,6 +29,11 @@ test: test-fast test-integration
 test-one filter:
     cargo test --locked "{{filter}}"
 
+# Stress the VT parser with random output against a build that keeps its safety checks.
+# An abort names no seed: rerun with GMUX_FUZZ_VERBOSE=1, then GMUX_FUZZ_SEED=<seed> and 1 case.
+stress-vt cases="20000":
+    LIBGHOSTTY_VT_OPTIMIZE=ReleaseSafe GMUX_FUZZ_CASES="{{cases}}" cargo test --release --locked --bin gmux random_output_and_resizes_keep_the_pane_usable -- --nocapture
+
 # Benchmark the Ghostty pane render path with a dense ANSI scene.
 bench-render-pipeline:
     cargo test --release --locked render_pipeline_complex_scene_benchmark -- --ignored --nocapture

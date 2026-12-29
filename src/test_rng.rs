@@ -34,7 +34,8 @@ impl TestRng {
 }
 
 /// Runs `case` once per seed. `GMUX_FUZZ_CASES` raises the count and `GMUX_FUZZ_SEED`
-/// moves the starting seed, which also reruns a single reported failure.
+/// moves the starting seed, which also reruns a single reported failure. Set
+/// `GMUX_FUZZ_VERBOSE` to print each seed first, to find one that aborts the process.
 pub(crate) fn for_each_seed(default_cases: u64, mut case: impl FnMut(u64, &mut TestRng)) {
     let env = |name: &str| {
         std::env::var(name)
@@ -43,7 +44,11 @@ pub(crate) fn for_each_seed(default_cases: u64, mut case: impl FnMut(u64, &mut T
     };
     let first = env("GMUX_FUZZ_SEED").unwrap_or(0);
     let cases = env("GMUX_FUZZ_CASES").unwrap_or(default_cases);
+    let verbose = std::env::var_os("GMUX_FUZZ_VERBOSE").is_some();
     for seed in first..first.saturating_add(cases) {
+        if verbose {
+            eprintln!("seed {seed}");
+        }
         case(seed, &mut TestRng::new(seed));
     }
 }
