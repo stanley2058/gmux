@@ -626,7 +626,17 @@ fn read_cmdline(pid: u32) -> std::io::Result<Vec<String>> {
 }
 
 fn process_runtime_dir(pid: u32) -> std::io::Result<Option<PathBuf>> {
-    let environ = fs::read(format!("/proc/{pid}/environ"))?;
+    let environ = match fs::read(format!("/proc/{pid}/environ")) {
+        Ok(environ) => environ,
+        // A server of a parallel test can exit between being listed and being read.
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                || err.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            return Ok(None)
+        }
+        Err(err) => return Err(err),
+    };
 
     let mut socket_path: Option<PathBuf> = None;
 

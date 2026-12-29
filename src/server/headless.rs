@@ -7747,7 +7747,7 @@ next_tab = ""
                 .render_actor
                 .as_ref()
                 .unwrap()
-                .terminal_seq()
+                .wait_for_terminal_seq(Duration::from_secs(5))
                 .unwrap(),
             1
         );
@@ -7763,7 +7763,7 @@ next_tab = ""
                 .render_actor
                 .as_ref()
                 .unwrap()
-                .terminal_seq()
+                .wait_for_terminal_seq(Duration::from_secs(5))
                 .unwrap(),
             1
         );
@@ -7949,7 +7949,7 @@ next_tab = ""
                 .render_actor
                 .as_ref()
                 .unwrap()
-                .terminal_seq()
+                .wait_for_terminal_seq(Duration::from_secs(5))
                 .unwrap(),
             1
         );
@@ -8000,7 +8000,7 @@ next_tab = ""
                 .render_actor
                 .as_ref()
                 .unwrap()
-                .terminal_seq()
+                .wait_for_terminal_seq(Duration::from_secs(5))
                 .unwrap(),
             1
         );
