@@ -15,13 +15,13 @@ use serde::{Deserialize, Serialize};
 /// Bounds the memory one handoff may use on top of the live terminals.
 const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PrimaryScreenLayout {
     /// Rows including scrollback. Trailing blank rows are missing from the
     /// replay, and without them the screen would start too far up.
     pub total_rows: usize,
-    /// Zero-based column and row on the screen.
-    pub cursor: (u16, u16),
+    /// Puts the cursor back after the rows are in place.
+    pub cursor_ansi: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +103,7 @@ impl ScreensWriter {
         if let Some(primary) = &screens.primary {
             let tail = recent_lines(&primary.ansi, share);
             if tail.len() == primary.ansi.len() {
-                entry.primary_layout = primary.layout;
+                entry.primary_layout = primary.layout.clone();
             } else {
                 tracing::warn!(
                     pane = pane_id,
@@ -166,7 +166,7 @@ impl ImportedScreens {
                 .map(|range| {
                     Ok::<_, io::Error>(PrimaryScreen {
                         ansi: self.read_range(range)?,
-                        layout: self.entry.primary_layout,
+                        layout: self.entry.primary_layout.clone(),
                     })
                 })
                 .transpose()?,
@@ -231,7 +231,7 @@ mod tests {
                 ansi: primary.into(),
                 layout: Some(PrimaryScreenLayout {
                     total_rows: 40,
-                    cursor: (3, 4),
+                    cursor_ansi: "\u{1b}[5;4H".into(),
                 }),
             }),
             alternate: alternate.map(Into::into),

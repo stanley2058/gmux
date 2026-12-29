@@ -806,7 +806,7 @@ impl GhosttyPaneTerminal {
     #[cfg(unix)]
     pub fn seed_handoff_primary_screen(&self, screen: &PrimaryScreen) {
         self.seed_history_ansi(&screen.ansi);
-        let Some(layout) = screen.layout else {
+        let Some(layout) = &screen.layout else {
             return;
         };
         let Ok(mut core) = self.core.lock() else {
@@ -819,8 +819,7 @@ impl GhosttyPaneTerminal {
         let missing_rows = layout.total_rows.saturating_sub(total_rows);
         let mut ansi = format!("\x1b[m\x1b[{rows};1H");
         ansi.extend(std::iter::repeat_n('\n', missing_rows));
-        let (column, row) = layout.cursor;
-        ansi.push_str(&format!("\x1b[{};{}H", row + 1, column + 1));
+        ansi.push_str(&layout.cursor_ansi);
         core.terminal.write(ansi.as_bytes());
     }
 
@@ -1281,12 +1280,12 @@ impl GhosttyPaneTerminal {
             .filter(|ansi| !ansi.trim().is_empty());
         // The snapshot restores tab stops last, which moves the cursor. In
         // origin mode the position would be relative to an unknown region.
-        if let (Some(ansi), Ok((column, row)), Ok(false)) = (
+        if let (Some(ansi), Ok(cursor), Ok(false)) = (
             alternate.as_mut(),
-            terminal.cursor_position(),
+            terminal.read_cursor_ansi(),
             terminal.mode_get(crate::ghostty::MODE_ORIGIN),
         ) {
-            ansi.push_str(&format!("\x1b[{};{}H", row + 1, column + 1));
+            ansi.push_str(&cursor);
         }
         let legacy_mode = terminal
             .mode_get(crate::ghostty::MODE_ALTERNATE_SCREEN_LEGACY)
@@ -1799,7 +1798,7 @@ fn handoff_primary_screen(core: &GhosttyPaneCore) -> Option<PrimaryScreen> {
         .and_then(|total_rows| {
             Ok(PrimaryScreenLayout {
                 total_rows,
-                cursor: core.terminal.cursor_position()?,
+                cursor_ansi: core.terminal.read_cursor_ansi()?,
             })
         })
         .ok();
@@ -2765,12 +2764,23 @@ mod tests {
             "$ \x1b[2J\x1b[Hcleared\r\n$ ",
             "status\x1b[2;5H",
             "a line that is longer than the forty columns of this terminal\r\n",
+            "$ \x1b[31ma command that is forty columns long!!",
+            "$ a command that ends in a wide letter 界",
+            "$ a command with its last letter erased\x1b7!\x1b[X\x1b8",
+            "status\x1b[2;1Ha full line above the end of the screen.",
         ] {
-            let source = handoff_test_terminal(6, format!("{lines}{tail}").as_bytes());
+            for alternate in ["", "\x1b[?1049h\x1b[H"] {
+                let output = format!("{lines}{alternate}{tail}");
+                let source = handoff_test_terminal(6, output.as_bytes());
 
-            let restored = rebuilt_from_handoff(&source, 6);
+                let restored = rebuilt_from_handoff(&source, 6);
 
-            assert_eq!(screen_state(&restored), screen_state(&source), "{tail:?}");
+                assert_eq!(screen_state(&restored), screen_state(&source), "{output:?}");
+                for pane in [&source, &restored] {
+                    pane.core.lock().unwrap().terminal.write(b"next");
+                }
+                assert_eq!(screen_state(&restored), screen_state(&source), "{output:?}");
+            }
         }
     }
 

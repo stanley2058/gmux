@@ -918,6 +918,69 @@ impl Terminal {
         ))
     }
 
+    /// Output that puts the cursor of another terminal with the same screen where
+    /// it is here. A line that is exactly full keeps its cursor in the last
+    /// column until the next character wraps, which moving the cursor undoes. So
+    /// this saves the cursor in that state, repairs the cell, and restores it.
+    pub fn read_cursor_ansi(&self) -> Result<String, Error> {
+        let (column, row) = self.cursor_position()?;
+        let mut pending_wrap = false;
+        // SAFETY: the value is documented as a bool.
+        unsafe {
+            ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP,
+                (&mut pending_wrap as *mut bool).cast(),
+            )
+            .into_result()?;
+        }
+        let position = |column: u16| format!("\x1b[{};{}H", row + 1, column + 1);
+        if !pending_wrap {
+            return Ok(position(column));
+        }
+        let screen_top = self.total_rows()?.saturating_sub(self.rows()?.into());
+        let point = |column| ghostty_screen_point(column, screen_top as u32 + u32::from(row));
+        let start = match self.cell_wide(point(column))? {
+            CellWide::SpacerTail => column.saturating_sub(1),
+            _ => column,
+        };
+        let selection = ffi::GhosttySelection {
+            start: self.grid_ref(point(start))?,
+            end: self.grid_ref(point(column))?,
+            rectangle: false,
+        };
+        let cell = self.format(
+            FormatterFormat::Vt,
+            false,
+            false,
+            ffi::GHOSTTY_FORMATTER_EXTRAS_NONE,
+            Some(&selection),
+        )?;
+        Ok(format!(
+            "{} \x1b7{}\x1b[m\x1b[X{cell}\x1b8",
+            position(column),
+            position(start)
+        ))
+    }
+
+    fn cell_wide(&self, point: ffi::GhosttyPoint) -> Result<CellWide, Error> {
+        let grid_ref = self.grid_ref(point)?;
+        let mut cell = ffi::GhosttyCell::default();
+        let mut wide = ffi::GhosttyCellWide_GHOSTTY_CELL_WIDE_NARROW;
+        // SAFETY: the reference is fresh and the last value is documented as a
+        // GhosttyCellWide.
+        unsafe {
+            ffi::ghostty_grid_ref_cell(&grid_ref, &mut cell).into_result()?;
+            ffi::ghostty_cell_get(
+                cell,
+                ffi::GhosttyCellData_GHOSTTY_CELL_DATA_WIDE,
+                (&mut wide as *mut ffi::GhosttyCellWide).cast(),
+            )
+            .into_result()?;
+        }
+        Ok(CellWide::from_raw(wide))
+    }
+
     pub fn total_rows(&self) -> Result<usize, Error> {
         self.get_usize(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_TOTAL_ROWS)
     }
