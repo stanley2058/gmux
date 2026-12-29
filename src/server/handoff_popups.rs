@@ -21,7 +21,8 @@ pub(crate) struct PopupHandoff {
     pane_id: u32,
     tab_index: usize,
     geometry: PopupGeometry,
-    previous_focus: u32,
+    /// Missing when that pane is gone.
+    previous_focus: Option<u32>,
     focused: bool,
     public_number: Option<usize>,
     cwd: PathBuf,
@@ -44,7 +45,10 @@ pub(crate) fn capture(app: &App) -> Vec<PopupHandoff> {
                 pane_id: pane_id.raw(),
                 tab_index,
                 geometry: popup.geometry,
-                previous_focus: popup.previous_focus.raw(),
+                previous_focus: tab
+                    .panes
+                    .contains_key(&popup.previous_focus)
+                    .then(|| popup.previous_focus.raw()),
                 focused: tab.focused_popup == Some(*pane_id),
                 public_number: session.public_pane_number(*pane_id),
                 cwd: tab
@@ -112,12 +116,10 @@ pub(crate) fn restore(
         if let Some(label) = popup.label {
             terminal.set_manual_label(label);
         }
-        let previous_focus = app
-            .state
-            .pane_id_aliases
-            .get(&popup.previous_focus)
-            .copied()
-            .unwrap_or_else(|| PaneId::from_raw(popup.previous_focus));
+        let previous_focus = popup.previous_focus.map(|raw| {
+            let restored = app.state.pane_id_aliases.get(&raw).copied();
+            restored.unwrap_or_else(|| PaneId::from_raw(raw))
+        });
         let session = app.state.session_mut().ok_or_else(missing)?;
         let tab = session.tabs.get_mut(popup.tab_index).ok_or_else(missing)?;
         tab.panes
@@ -126,7 +128,7 @@ pub(crate) fn restore(
             pane_id,
             PopupPaneState {
                 geometry: popup.geometry,
-                previous_focus,
+                previous_focus: previous_focus.unwrap_or_else(|| tab.layout.focused()),
             },
         );
         if popup.focused {

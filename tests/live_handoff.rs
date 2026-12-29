@@ -882,6 +882,84 @@ fn live_handoff_keeps_an_open_popup() {
     cleanup_test_base(&base);
 }
 
+/// Opens a popup over the first of three panes, lets that pane exit, and
+/// returns the pane that has the focus after the popup is closed.
+fn focus_after_popup_over_a_dead_pane(handoff: bool) -> String {
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("gmux.sock");
+    let _spawned = spawn_server(&config_home, &runtime_dir, &api_socket);
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    register_runtime_dir(&runtime_dir);
+    let call = |method: &str, params: serde_json::Value| {
+        let response = request(
+            &api_socket,
+            serde_json::json!({"id": "test:popup", "method": method, "params": params}),
+        );
+        assert_ok(response.clone());
+        response["result"].clone()
+    };
+    let id = |pane: &serde_json::Value| pane["pane_id"].as_str().unwrap().to_string();
+    let panes = || {
+        let list = call("pane.list", serde_json::json!({}));
+        list["panes"].as_array().unwrap().clone()
+    };
+    let focused = || panes().iter().find(|pane| pane["focused"] == true).map(id);
+
+    let created = call(
+        "tab.create",
+        serde_json::json!({"cwd": "/tmp", "focus": true}),
+    );
+    let first = id(&created["root_pane"]);
+    // The restored server numbers its panes again in the order of the layout,
+    // so the number of the dead pane goes to one that never had the focus.
+    let split = |target: &str, direction: &str, focus: bool| {
+        let split = call(
+            "pane.split",
+            serde_json::json!({"target_pane_id": target, "direction": direction, "focus": focus}),
+        );
+        id(&split["pane"])
+    };
+    let right = split(&first, "right", false);
+    let dying = split(&first, "down", true);
+    split(&right, "right", false);
+    let popup = call(
+        "pane.popup",
+        serde_json::json!({"target_pane_id": dying, "focus": true, "command": "cat"}),
+    );
+    let popup = id(&popup["pane"]);
+    call(
+        "pane.send_input",
+        serde_json::json!({"pane_id": dying, "text": "exit", "keys": ["Enter"]}),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while panes().len() > 4 {
+        assert!(Instant::now() < deadline, "the dying pane stays");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(focused(), Some(popup.clone()));
+
+    if handoff {
+        call("server.live_handoff", serde_json::json!({}));
+        wait_for_api(&api_socket, Duration::from_secs(10));
+    }
+    call("pane.close", serde_json::json!({"pane_id": popup}));
+    let focused = focused().expect("a focused pane");
+    call("server.stop", serde_json::json!({}));
+    cleanup_test_base(&base);
+    focused
+}
+
+#[test]
+fn live_handoff_keeps_the_focus_below_a_popup() {
+    let _lock = test_lock();
+    assert_eq!(
+        focus_after_popup_over_a_dead_pane(true),
+        focus_after_popup_over_a_dead_pane(false)
+    );
+}
+
 #[test]
 fn live_handoff_preserves_alternate_screen_mouse_forwarding() {
     let _lock = test_lock();
