@@ -6,6 +6,9 @@ use super::{ClipboardImage, ForegroundJob, Signal};
 pub fn raise_server_nofile_limit() {}
 
 /// Unsupported platform stub.
+pub fn restore_child_nofile_limit(_pid: u32) {}
+
+/// Unsupported platform stub.
 pub fn foreground_job(_child_pid: u32) -> Option<ForegroundJob> {
     None
 }

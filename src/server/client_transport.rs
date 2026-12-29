@@ -5,9 +5,10 @@
 //! `HeadlessServer`.
 
 use std::io::{self, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -27,6 +28,12 @@ use crate::protocol::{
 const MIN_CLIENT_COLS: u16 = 1;
 const MIN_CLIENT_ROWS: u16 = 1;
 
+/// Largest accepted client size. Render buffers are sized from it, and a failed
+/// allocation aborts the server. Covers an 8K display with a 4 px wide font.
+const MAX_CLIENT_COLS: u16 = 2000;
+const MAX_CLIENT_ROWS: u16 = 1000;
+const MAX_CELL_SIZE_PX: u32 = 1024;
+
 /// How long to wait for a client handshake before closing the connection.
 /// Set to 4 seconds (rather than 5) to guarantee the connection is closed
 /// within the 5-second deadline, even with OS timer slack, thread scheduling,
@@ -36,11 +43,97 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 /// Maximum input payload size (bytes) for a single `ClientMessage::Input`.
 const MAX_INPUT_PAYLOAD: usize = 1024 * 1024; // 1 MB
 
+/// How long a client may accept no bytes before the server drops it.
+///
+/// Suspended laptops and stopped terminals legitimately stall for a while, and
+/// a stalled client costs one blocked thread and a bounded queue.
+const CLIENT_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Control bytes a client may leave unread before it counts as gone. Must hold
+/// at least one maximum-size graphics message.
+const MAX_QUEUED_CONTROL_BYTES: usize = 2 * MAX_GRAPHICS_FRAME_SIZE;
+const MAX_QUEUED_CONTROL_MESSAGES: usize = 4096;
+
+/// Bounded queue of reliable control messages for one client writer thread.
+#[derive(Clone, Debug)]
+pub(crate) struct ControlSender {
+    messages: std::sync::mpsc::SyncSender<Vec<u8>>,
+    queued_bytes: Arc<AtomicUsize>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ControlReceiver {
+    messages: std::sync::mpsc::Receiver<Vec<u8>>,
+    queued_bytes: Arc<AtomicUsize>,
+}
+
+/// The client is disconnected, or too far behind to be worth keeping.
+#[derive(Debug)]
+pub(crate) struct ControlSendError;
+
+pub(crate) fn control_channel() -> (ControlSender, ControlReceiver) {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(MAX_QUEUED_CONTROL_MESSAGES);
+    let queued_bytes = Arc::new(AtomicUsize::new(0));
+    (
+        ControlSender {
+            messages: sender,
+            queued_bytes: queued_bytes.clone(),
+        },
+        ControlReceiver {
+            messages: receiver,
+            queued_bytes,
+        },
+    )
+}
+
+impl ControlSender {
+    /// Queues a message without ever blocking the caller.
+    pub(crate) fn send(&self, message: Vec<u8>) -> Result<(), ControlSendError> {
+        let len = message.len();
+        let queued = self.queued_bytes.fetch_add(len, Ordering::AcqRel);
+        if queued.saturating_add(len) > MAX_QUEUED_CONTROL_BYTES
+            || self.messages.try_send(message).is_err()
+        {
+            self.queued_bytes.fetch_sub(len, Ordering::AcqRel);
+            return Err(ControlSendError);
+        }
+        Ok(())
+    }
+}
+
+impl ControlReceiver {
+    pub(crate) fn try_recv(&self) -> Result<Vec<u8>, std::sync::mpsc::TryRecvError> {
+        self.messages
+            .try_recv()
+            .inspect(|message| self.note_dequeued(message))
+    }
+
+    pub(crate) fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, std::sync::mpsc::RecvTimeoutError> {
+        self.messages
+            .recv_timeout(timeout)
+            .inspect(|message| self.note_dequeued(message))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recv(&self) -> Result<Vec<u8>, std::sync::mpsc::RecvError> {
+        self.messages
+            .recv()
+            .inspect(|message| self.note_dequeued(message))
+    }
+
+    fn note_dequeued(&self, message: &[u8]) {
+        self.queued_bytes.fetch_sub(message.len(), Ordering::AcqRel);
+    }
+}
+
 /// Channels owned by the server side of a client writer thread.
 #[derive(Clone, Debug)]
 pub(crate) struct ClientWriter {
     /// Reliable control messages such as shutdown, notifications, and clipboard writes.
-    pub(crate) control: std::sync::mpsc::Sender<Vec<u8>>,
+    pub(crate) control: ControlSender,
     /// Latest-only render messages. Slow clients observe the newest frame
     /// available to the writer without feeding drain events back to the server.
     pub(crate) render: LatestRenderSender,
@@ -61,6 +154,14 @@ struct LatestRenderShared {
     state: Mutex<LatestRenderState>,
     available: Condvar,
     sender_count: AtomicUsize,
+}
+
+impl LatestRenderShared {
+    /// The slot holds one replaceable frame, so a panicked holder cannot leave
+    /// it in a state worth refusing.
+    fn lock_state(&self) -> MutexGuard<'_, LatestRenderState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -96,7 +197,7 @@ impl LatestRenderSender {
         if self.shared.sender_count.load(Ordering::Acquire) == 0 {
             return Err(LatestRenderDisconnected);
         }
-        let mut state = self.shared.state.lock().expect("render slot lock poisoned");
+        let mut state = self.shared.lock_state();
         state.frame = Some(frame);
         self.shared.available.notify_one();
         Ok(())
@@ -122,7 +223,7 @@ impl Drop for LatestRenderSender {
 
 impl LatestRenderReceiver {
     pub(crate) fn try_recv(&self) -> Result<Vec<u8>, LatestRenderRecvError> {
-        let mut state = self.shared.state.lock().expect("render slot lock poisoned");
+        let mut state = self.shared.lock_state();
         if let Some(frame) = state.frame.take() {
             return Ok(frame);
         }
@@ -134,7 +235,7 @@ impl LatestRenderReceiver {
 
     #[cfg(test)]
     pub(crate) fn recv(&self) -> Result<Vec<u8>, LatestRenderRecvError> {
-        let mut state = self.shared.state.lock().expect("render slot lock poisoned");
+        let mut state = self.shared.lock_state();
         loop {
             if let Some(frame) = state.frame.take() {
                 return Ok(frame);
@@ -146,12 +247,12 @@ impl LatestRenderReceiver {
                 .shared
                 .available
                 .wait(state)
-                .expect("render slot condvar poisoned");
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
     pub(crate) fn recv_timeout(&self, timeout: Duration) -> Result<Vec<u8>, LatestRenderRecvError> {
-        let mut state = self.shared.state.lock().expect("render slot lock poisoned");
+        let mut state = self.shared.lock_state();
         loop {
             if let Some(frame) = state.frame.take() {
                 return Ok(frame);
@@ -163,7 +264,7 @@ impl LatestRenderReceiver {
                 .shared
                 .available
                 .wait_timeout(state, timeout)
-                .expect("render slot condvar poisoned");
+                .unwrap_or_else(PoisonError::into_inner);
             state = next_state;
             if wait.timed_out() {
                 return Err(LatestRenderRecvError::Timeout);
@@ -231,10 +332,10 @@ pub(crate) enum ServerEvent {
     QuitSignal,
 }
 
-/// Clamp client-reported terminal dimensions to a minimum viable size.
+/// Clamp client-reported terminal dimensions to a viable size.
 pub(crate) fn clamp_terminal_size(cols: u16, rows: u16) -> (u16, u16) {
-    let clamped_cols = cols.max(MIN_CLIENT_COLS);
-    let clamped_rows = rows.max(MIN_CLIENT_ROWS);
+    let clamped_cols = cols.clamp(MIN_CLIENT_COLS, MAX_CLIENT_COLS);
+    let clamped_rows = rows.clamp(MIN_CLIENT_ROWS, MAX_CLIENT_ROWS);
     (clamped_cols, clamped_rows)
 }
 
@@ -342,8 +443,8 @@ pub(crate) fn handle_client_handshake(
             (
                 clamped_cols,
                 clamped_rows,
-                cell_width_px,
-                cell_height_px,
+                cell_width_px.min(MAX_CELL_SIZE_PX),
+                cell_height_px.min(MAX_CELL_SIZE_PX),
                 requested_encoding,
                 keybindings,
                 launch_mode == ClientLaunchMode::TerminalAttach,
@@ -374,12 +475,21 @@ pub(crate) fn handle_client_handshake(
     stream.set_read_timeout(None)?;
 
     // Create separate channels for reliable control messages and droppable renders.
-    let (control_tx, control_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (control_tx, control_rx) = control_channel();
     let (render_tx, render_rx) = LatestRenderSender::channel();
     let writer = ClientWriter {
         control: control_tx,
         render: render_tx,
     };
+
+    // Start the writer before announcing the client, so that running out of
+    // descriptors or threads rejects this connection instead of registering a
+    // client that never receives anything.
+    let write_stream = stream.try_clone()?;
+    write_stream.set_write_timeout(Some(CLIENT_WRITE_STALL_TIMEOUT))?;
+    std::thread::Builder::new()
+        .name(format!("gmux-client-{client_id}-writer"))
+        .spawn(move || client_writer_loop(write_stream, client_id, control_rx, render_rx))?;
 
     // Notify the main loop about the new client.
     let _ = server_event_tx.blocking_send(ServerEvent::ClientConnected {
@@ -392,12 +502,6 @@ pub(crate) fn handle_client_handshake(
         keybindings,
         direct_attach_requested,
         writer,
-    });
-
-    // Spawn a writer thread that forwards messages from the channels to the stream.
-    let write_stream = stream.try_clone()?;
-    std::thread::spawn(move || {
-        client_writer_loop(write_stream, client_id, control_rx, render_rx);
     });
 
     // Enter read loop — read client messages and forward to main loop.
@@ -414,7 +518,7 @@ pub(crate) fn handle_client_handshake(
 fn client_writer_loop(
     mut stream: UnixStream,
     client_id: u64,
-    control_rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    control_rx: ControlReceiver,
     render_rx: LatestRenderReceiver,
 ) {
     let mut control_closed = false;
@@ -469,12 +573,21 @@ fn client_writer_loop(
             }
         }
     }
+    // End the stream once the server has dropped this client, so the peer sees
+    // EOF after the last queued message.
+    let _ = stream.shutdown(Shutdown::Write);
     debug!(client_id, "client writer thread exiting");
 }
 
 fn write_framed_bytes(stream: &mut UnixStream, data: &[u8]) -> bool {
     if let Err(err) = stream.write_all(data) {
-        debug!(err = %err, "client write failed, closing writer");
+        if err.kind() == io::ErrorKind::WouldBlock {
+            warn!("client stopped reading, dropping connection");
+        } else {
+            debug!(err = %err, "client write failed, closing writer");
+        }
+        // Unblocks the read loop, which reports the disconnect to the main loop.
+        let _ = stream.shutdown(Shutdown::Both);
         return false;
     }
     if let Err(err) = stream.flush() {
@@ -568,8 +681,8 @@ fn client_read_loop(
                     client_id,
                     cols: clamped_cols,
                     rows: clamped_rows,
-                    cell_width_px,
-                    cell_height_px,
+                    cell_width_px: cell_width_px.min(MAX_CELL_SIZE_PX),
+                    cell_height_px: cell_height_px.min(MAX_CELL_SIZE_PX),
                 }
             }
             ClientMessage::Detach => ServerEvent::ClientDetach { client_id },
@@ -638,6 +751,69 @@ mod tests {
     #[test]
     fn clamp_terminal_size_one_one() {
         assert_eq!(clamp_terminal_size(1, 1), (1, 1));
+    }
+
+    #[test]
+    fn clamp_terminal_size_caps_huge_clients() {
+        assert_eq!(
+            clamp_terminal_size(u16::MAX, u16::MAX),
+            (MAX_CLIENT_COLS, MAX_CLIENT_ROWS)
+        );
+    }
+
+    #[test]
+    fn stalled_client_is_dropped_and_its_reader_unblocked() {
+        let (client_stream, server_stream) = UnixStream::pair().expect("socket pair");
+        let mut read_side = server_stream.try_clone().expect("clone");
+        server_stream
+            .set_write_timeout(Some(Duration::from_millis(50)))
+            .expect("write timeout");
+        let (control_tx, control_rx) = control_channel();
+        let (_render_tx, render_rx) = LatestRenderSender::channel();
+        control_tx
+            .send(vec![0; 8 * 1024 * 1024])
+            .expect("queue message");
+
+        client_writer_loop(server_stream, 7, control_rx, render_rx);
+
+        assert_eq!(io::Read::read(&mut read_side, &mut [0u8; 1]).unwrap(), 0);
+        assert!(control_tx.send(vec![0]).is_err());
+        drop(client_stream);
+    }
+
+    #[test]
+    fn dropping_a_client_flushes_control_messages_then_ends_the_stream() {
+        let (mut client_stream, server_stream) = UnixStream::pair().expect("socket pair");
+        let _read_side = server_stream.try_clone().expect("clone");
+        let (control_tx, control_rx) = control_channel();
+        let (render_tx, render_rx) = LatestRenderSender::channel();
+        control_tx.send(b"bye".to_vec()).expect("queue message");
+        drop((control_tx, render_tx));
+
+        client_writer_loop(server_stream, 7, control_rx, render_rx);
+
+        let mut received = Vec::new();
+        io::Read::read_to_end(&mut client_stream, &mut received).unwrap();
+        assert_eq!(received, b"bye");
+    }
+
+    #[test]
+    fn control_queue_rejects_messages_past_its_limits() {
+        let (control_tx, control_rx) = control_channel();
+        for _ in 0..MAX_QUEUED_CONTROL_MESSAGES {
+            control_tx.send(vec![0]).expect("within message limit");
+        }
+        assert!(control_tx.send(vec![0]).is_err());
+        control_rx.recv().expect("queued message");
+        assert!(control_tx.send(vec![0]).is_ok());
+
+        let (control_tx, control_rx) = control_channel();
+        control_tx
+            .send(vec![0; MAX_QUEUED_CONTROL_BYTES])
+            .expect("within byte limit");
+        assert!(control_tx.send(vec![0]).is_err());
+        control_rx.recv().expect("queued message");
+        assert!(control_tx.send(vec![0]).is_ok());
     }
 
     #[test]

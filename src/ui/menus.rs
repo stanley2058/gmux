@@ -16,6 +16,10 @@ fn prefix_rhs_label(bindings: &crate::config::ActionKeybinds) -> String {
 }
 
 fn render_bottom_bar(frame: &mut Frame, area: Rect, line: Line<'_>, bg: ratatui::style::Color) {
+    let area = area.intersection(frame.area());
+    if area.is_empty() {
+        return;
+    }
     frame.render_widget(Clear, area);
     let buf = frame.buffer_mut();
     for x in area.x..area.x + area.width {

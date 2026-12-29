@@ -5,18 +5,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 #[cfg(test)]
 use std::fs;
 
+use crate::accept::AcceptLoop;
 use crate::api::schema::{
     ErrorBody, ErrorResponse, Method, Request, ResponseResult, ServerCapabilities, SuccessResponse,
 };
 use crate::api::subscriptions::ActiveSubscription;
 use crate::api::wait::wait_for_output;
 use crate::api::{request_changes_ui, socket_path, ApiRequestMessage, ApiRequestSender, EventHub};
-use crate::ipc::{remove_socket_file_if_owned, socket_file_identity, SocketFileIdentity};
+use crate::ipc::{remove_socket_file_if_owned, SocketFileIdentity};
 
 const SOCKET_PERMISSION_MODE: u32 = 0o600;
 pub(super) const CONNECTION_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -26,7 +27,7 @@ const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_INITIAL_REQUEST_BYTES: usize = 1024 * 1024;
 
 pub struct ServerHandle {
-    _thread: std::thread::JoinHandle<()>,
+    _accept_loop: AcceptLoop,
     path: PathBuf,
     identity: SocketFileIdentity,
     running: Arc<AtomicBool>,
@@ -67,63 +68,46 @@ pub fn start_server_with_capabilities(
     capabilities: Option<ServerCapabilities>,
 ) -> std::io::Result<ServerHandle> {
     let path = socket_path();
-    prepare_socket_path(&path)?;
-
-    let listener = UnixListener::bind(&path)?;
-    restrict_socket_permissions(&path)?;
-    let identity = socket_file_identity(&path)?;
+    let (listener, identity) = bind_api_socket(&path)?;
     info!(path = %path.display(), "api server listening");
 
     let running = Arc::new(AtomicBool::new(true));
-    let listener_running = Arc::clone(&running);
-    let thread = std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            match stream {
-                Ok(stream) => {
-                    let api_tx = api_tx.clone();
-                    let event_hub = event_hub.clone();
-                    let capabilities = capabilities.clone();
-                    let connection_running = Arc::clone(&listener_running);
-                    std::thread::spawn(move || {
-                        if let Err(err) = handle_connection(
-                            stream,
-                            &api_tx,
-                            &event_hub,
-                            &connection_running,
-                            capabilities,
-                        ) {
-                            warn!(err = %err, "api connection failed");
-                        }
-                    });
+    let connection_running = Arc::clone(&running);
+    let accept_loop = AcceptLoop::spawn("api", listener, move |stream| {
+        let api_tx = api_tx.clone();
+        let event_hub = event_hub.clone();
+        let capabilities = capabilities.clone();
+        let running = Arc::clone(&connection_running);
+        // Dropping the stream on failure closes this connection only.
+        let spawned = std::thread::Builder::new()
+            .name("gmux-api-conn".into())
+            .spawn(move || {
+                if let Err(err) =
+                    handle_connection(stream, &api_tx, &event_hub, &running, capabilities)
+                {
+                    warn!(err = %err, "api connection failed");
                 }
-                Err(err) => {
-                    error!(err = %err, "api listener accept failed");
-                    break;
-                }
-            }
+            });
+        if let Err(err) = spawned {
+            warn!(err = %err, "rejected api connection: failed to start thread");
         }
-        debug!("api server thread exiting");
-    });
+    })?;
 
     Ok(ServerHandle {
-        _thread: thread,
+        _accept_loop: accept_loop,
         path,
         identity,
         running,
     })
 }
 
-fn prepare_socket_path(path: &Path) -> std::io::Result<()> {
-    crate::ipc::prepare_socket_path(path, |path| {
+fn bind_api_socket(path: &Path) -> std::io::Result<(UnixListener, SocketFileIdentity)> {
+    crate::ipc::bind_socket(path, SOCKET_PERMISSION_MODE, |path| {
         format!(
             "gmux is already running (socket busy at {})",
             path.display()
         )
     })
-}
-
-fn restrict_socket_permissions(path: &Path) -> std::io::Result<()> {
-    crate::ipc::restrict_socket_permissions(path, SOCKET_PERMISSION_MODE)
 }
 
 fn handle_connection(
@@ -637,7 +621,7 @@ mod tests {
         let path = dir.join("api.sock");
         let _listener = UnixListener::bind(&path).unwrap();
 
-        restrict_socket_permissions(&path).unwrap();
+        crate::ipc::restrict_socket_permissions(&path, SOCKET_PERMISSION_MODE).unwrap();
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, SOCKET_PERMISSION_MODE);

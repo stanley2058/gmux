@@ -1,7 +1,9 @@
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::io;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::protocol::{
     self, FrameData, FrameDebugTiming, RenderEncoding, ServerMessage, MAX_FRAME_SIZE,
@@ -10,6 +12,9 @@ use crate::protocol::{
 use crate::server::client_transport::{LatestRenderDisconnected, LatestRenderSender};
 use crate::server::render_snapshot::{fit_frame_to_client_size, AppFrameSnapshot};
 use crate::server::render_stream::ClientRenderState;
+
+/// Keeps a frame that always panics from turning the worker into a busy loop.
+const PANIC_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 pub(crate) struct ClientRenderActor {
     control_tx: std::sync::mpsc::Sender<ClientRenderControl>,
@@ -36,7 +41,10 @@ pub(crate) enum ClientRenderPublish {
 }
 
 impl ClientRenderActor {
-    pub(crate) fn new(render_encoding: RenderEncoding, writer: LatestRenderSender) -> Self {
+    pub(crate) fn new(
+        render_encoding: RenderEncoding,
+        writer: LatestRenderSender,
+    ) -> io::Result<Self> {
         let (control_tx, control_rx) = std::sync::mpsc::channel();
         let (frame_tx, frame_rx) = LatestClientFrameSender::channel();
         let shared = Arc::new(Mutex::new(ClientRenderSharedState {
@@ -44,14 +52,22 @@ impl ClientRenderActor {
             ..ClientRenderSharedState::default()
         }));
         let worker_shared = shared.clone();
-        std::thread::spawn(move || {
-            client_render_worker_loop(render_encoding, writer, control_rx, frame_rx, worker_shared);
-        });
-        Self {
+        std::thread::Builder::new()
+            .name("gmux-client-render".to_owned())
+            .spawn(move || {
+                client_render_worker_loop(
+                    render_encoding,
+                    writer,
+                    control_rx,
+                    frame_rx,
+                    worker_shared,
+                );
+            })?;
+        Ok(Self {
             control_tx,
             frame_tx,
             shared,
-        }
+        })
     }
 
     pub(crate) fn reset_baseline(&mut self) {
@@ -68,7 +84,7 @@ impl ClientRenderActor {
     pub(crate) fn last_frame(&self) -> Option<FrameData> {
         self.shared
             .lock()
-            .expect("client render shared state lock poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .last_frame
             .clone()
     }
@@ -117,7 +133,7 @@ impl ClientRenderActor {
     pub(crate) fn terminal_seq(&self) -> Option<u64> {
         self.shared
             .lock()
-            .expect("client render shared state lock poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .terminal_seq
     }
 
@@ -153,7 +169,7 @@ impl ClientRenderActor {
     pub(crate) fn processed_jobs(&self) -> u64 {
         self.shared
             .lock()
-            .expect("client render shared state lock poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .processed_jobs
     }
 
@@ -260,7 +276,7 @@ impl LatestClientFrameSender {
             .shared
             .state
             .lock()
-            .expect("client render slot lock poisoned");
+            .unwrap_or_else(PoisonError::into_inner);
         state.frame = Some(frame);
         self.shared.available.notify_one();
         Ok(())
@@ -286,7 +302,7 @@ impl LatestClientFrameReceiver {
             .shared
             .state
             .lock()
-            .expect("client render slot lock poisoned");
+            .unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(frame) = state.frame.take() {
                 return Some(frame);
@@ -303,7 +319,7 @@ impl LatestClientFrameReceiver {
                 .shared
                 .available
                 .wait(state)
-                .expect("client render slot condvar poisoned");
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 }
@@ -322,15 +338,26 @@ fn client_render_worker_loop(
             break;
         };
         drain_render_controls(&mut render_state, &control_rx, &shared);
-        match publish_frame_now(
-            &mut render_state,
-            &writer,
-            job.client_id,
-            job.source,
-            job.target_size,
-            job.debug_timing,
-            job.debug_context,
-        ) {
+        let client_id = job.client_id;
+        let published = catch_unwind(AssertUnwindSafe(|| {
+            publish_frame_now(
+                &mut render_state,
+                &writer,
+                job.client_id,
+                job.source,
+                job.target_size,
+                job.debug_timing,
+                job.debug_context,
+            )
+        }));
+        let Ok(published) = published else {
+            error!(client_id, "dropped a client frame after a panic");
+            // The baseline may be half updated, so the next frame is a full one.
+            render_state = ClientRenderState::new(render_encoding);
+            std::thread::sleep(PANIC_RETRY_DELAY);
+            continue;
+        };
+        match published {
             ClientRenderPublish::Sent | ClientRenderPublish::SkippedUnchanged => {
                 update_shared_render_state_after_job(&render_state, &shared);
             }
@@ -455,9 +482,7 @@ fn update_shared_render_state(
     render_state: &ClientRenderState,
     shared: &Arc<Mutex<ClientRenderSharedState>>,
 ) {
-    let mut shared = shared
-        .lock()
-        .expect("client render shared state lock poisoned");
+    let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
     shared.is_semantic = render_state.is_semantic();
     shared.last_frame = render_state.last_frame().cloned();
     shared.terminal_seq = render_state.terminal_seq();
@@ -467,9 +492,7 @@ fn update_shared_render_state_after_job(
     render_state: &ClientRenderState,
     shared: &Arc<Mutex<ClientRenderSharedState>>,
 ) {
-    let mut shared = shared
-        .lock()
-        .expect("client render shared state lock poisoned");
+    let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
     shared.is_semantic = render_state.is_semantic();
     shared.last_frame = render_state.last_frame().cloned();
     shared.terminal_seq = render_state.terminal_seq();
@@ -540,7 +563,8 @@ mod tests {
     #[test]
     fn semantic_actor_skips_unchanged_frames() {
         let (tx, rx) = LatestRenderSender::channel();
-        let mut actor = ClientRenderActor::new(RenderEncoding::SemanticFrame, tx);
+        let mut actor =
+            ClientRenderActor::new(RenderEncoding::SemanticFrame, tx).expect("render actor");
 
         assert_eq!(
             actor.publish_frame(
@@ -575,7 +599,8 @@ mod tests {
     #[test]
     fn terminal_actor_commits_sequence_after_publish() {
         let (tx, rx) = LatestRenderSender::channel();
-        let mut actor = ClientRenderActor::new(RenderEncoding::TerminalAnsi, tx);
+        let mut actor =
+            ClientRenderActor::new(RenderEncoding::TerminalAnsi, tx).expect("render actor");
 
         assert_eq!(
             actor.publish_frame(
@@ -601,7 +626,8 @@ mod tests {
     #[test]
     fn actor_fits_app_snapshot_to_target_size() {
         let (tx, rx) = LatestRenderSender::channel();
-        let mut actor = ClientRenderActor::new(RenderEncoding::SemanticFrame, tx);
+        let mut actor =
+            ClientRenderActor::new(RenderEncoding::SemanticFrame, tx).expect("render actor");
         let frame = FrameData {
             cells: vec![
                 CellData {

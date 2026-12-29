@@ -213,6 +213,7 @@ impl App {
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
+        crate::platform::restore_nofile_limit_on_exec(&mut command);
         command.spawn()?;
         Ok(())
     }

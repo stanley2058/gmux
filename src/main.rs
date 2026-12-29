@@ -18,6 +18,7 @@ const NESTED_GMUX_MESSAGES: [&str; 6] = [
     "recursion detected. base case not found. aborting.",
 ];
 
+mod accept;
 mod api;
 mod app;
 mod build_info;
@@ -43,6 +44,7 @@ mod render_prof;
 mod selection;
 mod server;
 mod session;
+mod sync;
 mod terminal;
 mod terminal_notify;
 mod terminal_theme;

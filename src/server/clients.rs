@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -81,6 +82,7 @@ impl ClientConnection {
             false,
             writer,
         )
+        .expect("start client render thread")
     }
 
     pub(crate) fn new_with_mode(
@@ -94,8 +96,12 @@ impl ClientConnection {
         render_encoding: RenderEncoding,
         pending_terminal_attach: bool,
         writer: Option<ClientWriter>,
-    ) -> Self {
-        Self {
+    ) -> io::Result<Self> {
+        let render_actor = writer
+            .as_ref()
+            .map(|writer| ClientRenderActor::new(render_encoding, writer.render.clone()))
+            .transpose()?;
+        Ok(Self {
             mode,
             pending_terminal_attach,
             keybindings,
@@ -105,16 +111,14 @@ impl ClientConnection {
             outer_terminal_focus,
             raw_input: crate::raw_input::RawInputFramer::default(),
             last_activity,
-            render_actor: writer
-                .as_ref()
-                .map(|writer| ClientRenderActor::new(render_encoding, writer.render.clone())),
+            render_actor,
             graphics_cache: crate::kitty_graphics::HostGraphicsCache::default(),
             graphics_surface_reset_pending: false,
             debug_timing: None,
             host_mouse_capture_active: None,
             staged_clipboard_files: Vec::new(),
             writer,
-        }
+        })
     }
 
     pub(crate) fn record_debug_input_received(
