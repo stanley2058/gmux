@@ -1,6 +1,7 @@
 mod encode;
 mod model;
 mod parse;
+mod paste;
 
 #[allow(unused_imports)]
 pub use encode::{
@@ -11,3 +12,4 @@ pub use model::{
     MouseProtocolEncoding, MouseProtocolMode, TerminalKey,
 };
 pub use parse::{parse_kitty_composed_text, parse_terminal_key_sequence};
+pub use paste::bracketed_paste;

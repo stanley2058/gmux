@@ -1320,7 +1320,7 @@ impl PaneRuntime {
             .input_state()
             .is_some_and(|state| state.bracketed_paste)
         {
-            format!("\x1b[200~{text}\x1b[201~")
+            crate::input::bracketed_paste(text)
         } else {
             // Enter sends a carriage return. Programs that read keys instead of
             // lines take a line feed for Ctrl+J.
