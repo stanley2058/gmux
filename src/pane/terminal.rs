@@ -2915,6 +2915,21 @@ mod tests {
         assert_eq!(screen_state(&restored), screen_state(&source));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn handoff_keeps_the_character_set_of_an_alternate_screen() {
+        for charset in ["\x1b(0", "\x1b)0\x0e"] {
+            let output = format!("$ editor\x1b[?1049h\x1b[H{}{charset}", "q".repeat(40));
+            let source = handoff_test_terminal(6, output.as_bytes());
+            let restored = rebuilt_from_handoff(&source, 6);
+            for pane in [&source, &restored] {
+                pane.core.lock().unwrap().terminal.write(b"q");
+            }
+            assert!(source.visible_text().contains("q\n─"));
+            assert_eq!(screen_state(&restored), screen_state(&source));
+        }
+    }
+
     #[test]
     fn ghostty_seed_handoff_alternate_screen_ansi_restores_visible_content() {
         let (tx, _rx) = mpsc::channel(4);

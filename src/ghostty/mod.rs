@@ -957,7 +957,7 @@ impl Terminal {
             Some(&selection),
         )?;
         Ok(format!(
-            "{} \x1b7{}\x1b[m\x1b[X{cell}\x1b8",
+            "{} \x1b7{}\x1b[m\x1b(B\x0f\x1b[X{cell}\x1b8",
             position(column),
             position(start)
         ))
