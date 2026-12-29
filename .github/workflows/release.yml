@@ -12,7 +12,10 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,6 +24,8 @@ jobs:
   prepare:
     name: prepare release
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     outputs:
       tag: ${{ steps.release.outputs.tag }}
     steps:
@@ -95,6 +100,13 @@ jobs:
           git tag "$TAG" "$GITHUB_SHA"
           git push origin "refs/tags/$TAG"
 
+  test:
+    name: test
+    needs: prepare
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.prepare.outputs.tag }}
+
   build:
     name: build ${{ matrix.asset_platform }}
     needs: prepare
@@ -117,33 +129,12 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ needs.prepare.outputs.tag }}
+          persist-credentials: false
 
-      - name: Install Rust toolchain
-        run: rustup toolchain install
-
-      - name: Read Zig version
-        id: zig
-        run: printf 'version=%s\n' "$(cat vendor/zig-version)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Zig
-        uses: actions/cache@v5
+      - name: Set up toolchains
+        uses: ./.github/actions/setup
         with:
-          path: vendor/zig-${{ steps.zig.outputs.version }}
-          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vendor/zig-version', 'vendor/zig-checksums.txt') }}
-
-      - name: Bootstrap Zig
-        run: scripts/bootstrap_zig.sh
-
-      - name: Cache Cargo
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-${{ matrix.target }}-
+          cache-key: release
 
       - name: Build release binary
         env:
@@ -179,8 +170,13 @@ jobs:
     name: publish release
     needs:
       - prepare
+      - test
       - build
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download archives
         uses: actions/download-artifact@v8
@@ -192,7 +188,12 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum -- *.tar.gz > SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/*.tar.gz
 
       - name: Create or update GitHub release
         env:

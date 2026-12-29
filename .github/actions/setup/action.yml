@@ -1,0 +1,52 @@
+name: setup
+description: Install the pinned Rust and Zig toolchains and just, and restore caches
+
+inputs:
+  cache-key:
+    description: Name of the Cargo cache, one per kind of build
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust toolchain
+      shell: bash
+      run: rustup toolchain install
+
+    - name: Install just
+      shell: bash
+      run: |
+        if [ "$RUNNER_OS" = "macOS" ]; then
+          brew install just
+        else
+          sudo apt-get update
+          sudo apt-get install --yes just
+        fi
+
+    - name: Read Zig version
+      id: zig
+      shell: bash
+      run: printf 'version=%s\n' "$(cat vendor/zig-version)" >> "$GITHUB_OUTPUT"
+
+    - name: Cache Zig
+      uses: actions/cache@v5
+      with:
+        path: vendor/zig-${{ steps.zig.outputs.version }}
+        key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vendor/zig-version', 'vendor/zig-checksums.txt') }}
+
+    - name: Bootstrap Zig
+      shell: bash
+      run: scripts/bootstrap_zig.sh
+
+    - name: Cache Cargo and Zig builds
+      uses: actions/cache@v5
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          ~/.cache/zig
+          target
+          vendor/libghostty-vt/.zig-cache
+        key: cargo-${{ inputs.cache-key }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'vendor/zig-version') }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: |
+          cargo-${{ inputs.cache-key }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'vendor/zig-version') }}-

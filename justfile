@@ -58,6 +58,9 @@ bench-host-scroll-latency:
 bench-copy-scrollback-latency:
     cargo test --release --locked complex_copy_mode_scrollback_latency_benchmark -- --ignored --nocapture
 
+# Run every benchmark
+bench-all: bench-render-pipeline bench-input-latency bench-input-latency-synthetic bench-cursor-latency-synthetic bench-host-scroll-latency bench-copy-scrollback-latency
+
 # Run fast local lint checks
 lint:
     cargo fmt --check
@@ -80,7 +83,7 @@ install-hooks:
 build:
     cargo build --release --locked
 
-# Bump Cargo version, run fast tests, commit, and tag a release
+# Bump Cargo version, run all checks, commit, and tag a release
 release version:
     @scripts/release.sh "{{version}}"
 
