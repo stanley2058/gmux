@@ -981,6 +981,18 @@ impl Terminal {
         Ok(CellWide::from_raw(wide))
     }
 
+    /// Follows a row, counted from the top of the scrollback, while rows above
+    /// it are dropped.
+    pub fn track_row(&mut self, row: u32) -> Result<TrackedRow, Error> {
+        let mut raw = ptr::null_mut();
+        // SAFETY: valid out pointer, and the point is checked by the library.
+        unsafe {
+            ffi::ghostty_terminal_grid_ref_track(self.raw, ghostty_screen_point(0, row), &mut raw)
+                .into_result()?;
+        }
+        Ok(TrackedRow(raw))
+    }
+
     pub fn total_rows(&self) -> Result<usize, Error> {
         self.get_usize(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_TOTAL_ROWS)
     }
@@ -1674,6 +1686,38 @@ impl Drop for KittyPlacementIteratorGuard {
 
 // SAFETY: these opaque handles are only used behind external synchronization in pane runtime.
 unsafe impl Send for Terminal {}
+
+/// A row that [`Terminal::track_row`] follows. Use and drop it only while
+/// nobody else uses the terminal.
+pub struct TrackedRow(ffi::GhosttyTrackedGridRef);
+
+impl TrackedRow {
+    /// Where the row is now, or `None` when it is gone.
+    pub fn row(&self) -> Option<u32> {
+        let mut point = ffi::GhosttyPointCoordinate::default();
+        // SAFETY: the handle is live, and the library reports a freed terminal.
+        unsafe {
+            ffi::ghostty_tracked_grid_ref_point(
+                self.0,
+                ffi::GhosttyPointTag_GHOSTTY_POINT_TAG_SCREEN,
+                &mut point,
+            )
+            .into_result()
+            .ok()?;
+        }
+        Some(point.y)
+    }
+}
+
+// SAFETY: like the terminal, the handle has no ties to a thread.
+unsafe impl Send for TrackedRow {}
+
+impl Drop for TrackedRow {
+    fn drop(&mut self) {
+        // SAFETY: the handle is live and owned by this value.
+        unsafe { ffi::ghostty_tracked_grid_ref_free(self.0) }
+    }
+}
 
 impl Drop for Terminal {
     fn drop(&mut self) {

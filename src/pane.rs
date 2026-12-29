@@ -45,7 +45,9 @@ pub(crate) use self::environment::resolve_pane_term;
 use self::environment::{apply_pane_terminal_env, normalized_pane_term};
 use self::render_hold::HoldWatch;
 pub(crate) use self::shutdown::wait_for_pane_shutdowns;
-pub(crate) use self::terminal::{DrawnDetails, TerminalDirtyPatch, TerminalDirtyPatchOutcome};
+pub(crate) use self::terminal::{
+    DrawnDetails, PinnedRows, TerminalDirtyPatch, TerminalDirtyPatchOutcome,
+};
 use self::terminal::{GhosttyPaneTerminal, PaneTerminal};
 pub use self::{
     state::PaneState,
@@ -259,8 +261,8 @@ impl PaneHistorySource {
         self.0.content_revision()
     }
 
-    pub(crate) fn rows_text(&self, first: usize, count: usize) -> Option<String> {
-        self.0.rows_text(first, count)
+    pub(crate) fn pin_rows(&self) -> Option<PinnedRows> {
+        self.0.pin_rows()
     }
 
     pub(crate) fn total_rows(&self) -> usize {

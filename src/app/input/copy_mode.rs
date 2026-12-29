@@ -873,12 +873,16 @@ impl AppState {
     pub(crate) fn finish_copy_search_scan(
         &mut self,
         terminal_runtimes: &TerminalRuntimeRegistry,
-        scan: CopySearchScan,
+        mut scan: CopySearchScan,
     ) {
         let search = &mut self.copy_mode_search;
         let Some(mut pending) = search.pending.take_if(|pending| pending.is_for_scan(&scan)) else {
             return;
         };
+        if !scan.catch_up() {
+            search.clear_matches();
+            return;
+        }
         search.matches = scan.matches;
         search.current_match = None;
         search.searched = Some(scan.key);

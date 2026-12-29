@@ -12,7 +12,7 @@ use regex::{Regex, RegexBuilder};
 use unicode_width::UnicodeWidthChar;
 
 use crate::layout::PaneId;
-use crate::pane::PaneHistorySource;
+use crate::pane::{PaneHistorySource, PinnedRows};
 
 /// How long a scan may hold up the main loop before it moves to a thread.
 const INLINE_BUDGET: Duration = Duration::from_millis(2);
@@ -56,6 +56,8 @@ pub(crate) struct CopySearchScan {
     pub matches: Vec<CopySearchMatch>,
     regex: Regex,
     source: PaneHistorySource,
+    /// Missing until the first slice, and after the rows were replaced.
+    rows: Option<PinnedRows>,
     next_row: usize,
     cancelled: Arc<AtomicBool>,
 }
@@ -118,6 +120,7 @@ impl CopySearchScan {
             matches: Vec::new(),
             regex,
             source,
+            rows: None,
             next_row: 0,
             cancelled: Arc::default(),
         })
@@ -150,7 +153,20 @@ impl CopySearchScan {
 
     /// Returns whether there is more to scan.
     fn scan_slice(&mut self) -> bool {
-        let Some(text) = self.source.rows_text(self.next_row, ROWS_PER_SLICE) else {
+        if self.rows.is_none() {
+            self.rows = self.source.pin_rows();
+        }
+        let Some(pinned) = &mut self.rows else {
+            return false;
+        };
+        let Ok((dropped, text)) = pinned.read(self.next_row, ROWS_PER_SLICE) else {
+            self.rows = None;
+            self.matches.clear();
+            self.next_row = 0;
+            return true;
+        };
+        self.forget_rows(dropped);
+        let Some(text) = text else {
             return false;
         };
         let mut rows = 0;
@@ -162,6 +178,32 @@ impl CopySearchScan {
         }
         self.next_row += ROWS_PER_SLICE;
         rows >= ROWS_PER_SLICE
+    }
+
+    fn forget_rows(&mut self, dropped: usize) {
+        if dropped == 0 {
+            return;
+        }
+        self.next_row = self.next_row.saturating_sub(dropped);
+        let dropped = u32::try_from(dropped).unwrap_or(u32::MAX);
+        self.matches.retain_mut(|found| {
+            let row = found.row.checked_sub(dropped);
+            found.row = row.unwrap_or_default();
+            row.is_some()
+        });
+    }
+
+    /// Moves the matches to where their rows are now. Returns `false` when they
+    /// are gone and only another scan can find them.
+    pub(crate) fn catch_up(&mut self) -> bool {
+        match self.rows.as_mut().map(PinnedRows::dropped) {
+            Some(Ok(dropped)) => {
+                self.forget_rows(dropped);
+                true
+            }
+            Some(Err(_)) => false,
+            None => self.matches.is_empty(),
+        }
     }
 
     fn scan_row(&mut self, row: usize, text: &str) {
@@ -278,6 +320,94 @@ mod tests {
         assert_eq!(matches_on_rows(&matches, 2, 3), 1..3);
         assert_eq!(matches_on_rows(&matches, 3, 3), 1..4);
         assert_eq!(matches_on_rows(&matches, 6, 3), 4..4);
+    }
+
+    fn slow_scan(runtime: &crate::terminal::TerminalRuntime) -> CopySearchScan {
+        let key = CopySearchKey {
+            pane_id: PaneId::from_raw(1),
+            query: "needle".into(),
+            ignore_case: false,
+            width: 40,
+            revision: 0,
+        };
+        CopySearchScan::new(key, runtime.history_source()).unwrap()
+    }
+
+    /// The text of each row that has a match.
+    fn matched_rows(
+        runtime: &crate::terminal::TerminalRuntime,
+        scan: &CopySearchScan,
+    ) -> Vec<String> {
+        let mut rows = runtime.history_source().pin_rows().unwrap();
+        let mut text = |row: u32| rows.read(row as usize, 1).unwrap().1.unwrap();
+        scan.matches.iter().map(|found| text(found.row)).collect()
+    }
+
+    #[tokio::test]
+    async fn matches_follow_their_rows_when_old_ones_are_dropped() {
+        let lines = |range: std::ops::Range<u32>| {
+            range
+                .map(|line| match line % 100 {
+                    0 => format!("needle {line}\r\n"),
+                    _ => format!("line {line}\r\n"),
+                })
+                .collect::<String>()
+        };
+        // Fills the scrollback, so that more output drops rows.
+        let runtime = crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
+            40,
+            5,
+            10_000_000,
+            lines(0..40_000).as_bytes(),
+        );
+        let total = runtime.history_source().total_rows();
+        assert!((5_000..40_000).contains(&total), "{total}");
+
+        let mut scan = slow_scan(&runtime);
+        let mut next_line = 40_000;
+        let mut print = |count: u32| {
+            runtime.test_process_pty_bytes(lines(next_line..next_line + count).as_bytes());
+            next_line += count;
+        };
+        for _ in 0..10 {
+            assert!(scan.scan_slice());
+            print(150);
+        }
+        assert!(scan.run_to_end());
+        print(1000);
+        assert!(scan.catch_up());
+
+        let found = matched_rows(&runtime, &scan);
+        assert!(found.len() > 50);
+        let numbers: Vec<u32> = found
+            .iter()
+            .map(|row| row.strip_prefix("needle ").unwrap().parse().unwrap())
+            .collect();
+        assert!(numbers.windows(2).all(|pair| pair[1] == pair[0] + 100));
+        assert!(*numbers.last().unwrap() >= 41_400);
+    }
+
+    #[tokio::test]
+    async fn a_scan_starts_again_when_the_width_changes() {
+        let runtime = crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
+            40,
+            5,
+            1_000_000,
+            "a needle in a line of more than twenty columns\r\n"
+                .repeat(1000)
+                .as_bytes(),
+        );
+        let mut scan = slow_scan(&runtime);
+        assert!(scan.scan_slice());
+        runtime.resize(5, 20, 0, 0);
+        assert!(scan.run_to_end());
+        assert_eq!(scan.matches.len(), 1000);
+        assert!(matched_rows(&runtime, &scan)
+            .iter()
+            .all(|row| row.contains("needle")));
+
+        runtime.resize(5, 40, 0, 0);
+        assert!(!scan.catch_up());
     }
 
     #[test]

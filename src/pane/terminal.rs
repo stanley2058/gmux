@@ -172,6 +172,88 @@ pub(crate) struct PaneTerminal {
     content_revision: AtomicU64,
 }
 
+/// What decides which row a line of text is on, apart from dropped rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RowLayout {
+    columns: u16,
+    screen: crate::ghostty::ActiveScreen,
+}
+
+impl RowLayout {
+    fn of(core: &GhosttyPaneCore) -> Option<Self> {
+        Some(Self {
+            columns: core.terminal.cols().ok()?,
+            screen: core.terminal.active_screen().ok()?,
+        })
+    }
+}
+
+/// Row numbers of a pane, counted from the top of the scrollback. A full
+/// scrollback drops its oldest rows on output, and that moves every other row.
+pub(crate) struct PinnedRows {
+    pane: Arc<PaneTerminal>,
+    /// The newest row of the scrollback, which is dropped last, and its number.
+    newest: Option<(crate::ghostty::TrackedRow, u32)>,
+    layout: RowLayout,
+}
+
+/// The rows are no longer the ones that were pinned.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RowsReplaced;
+
+impl PinnedRows {
+    /// How many rows were dropped since the last call.
+    pub(crate) fn dropped(&mut self) -> Result<usize, RowsReplaced> {
+        let core = self.pane.ghostty.core.lock().map_err(|_| RowsReplaced)?;
+        Self::count_dropped(&core, &mut self.newest, self.layout)
+    }
+
+    /// The text of up to `count` rows from `first` on, one line per row, and how
+    /// many rows were dropped since the last call. `first` still counts them.
+    /// The text is `None` past the last row.
+    pub(crate) fn read(
+        &mut self,
+        first: usize,
+        count: usize,
+    ) -> Result<(usize, Option<String>), RowsReplaced> {
+        self.pane.compression.touch();
+        let core = self.pane.ghostty.core.lock().map_err(|_| RowsReplaced)?;
+        let dropped = Self::count_dropped(&core, &mut self.newest, self.layout)?;
+        let text = ghostty_rows_text(&core, first.saturating_sub(dropped), count);
+        Ok((dropped, text))
+    }
+
+    fn count_dropped(
+        core: &GhosttyPaneCore,
+        newest: &mut Option<(crate::ghostty::TrackedRow, u32)>,
+        layout: RowLayout,
+    ) -> Result<usize, RowsReplaced> {
+        if RowLayout::of(core) != Some(layout) {
+            return Err(RowsReplaced);
+        }
+        let Some((tracked, row)) = newest else {
+            return Ok(0);
+        };
+        let now = tracked.row().ok_or(RowsReplaced)?;
+        let dropped = row.checked_sub(now).ok_or(RowsReplaced)?;
+        *row = now;
+        Ok(dropped as usize)
+    }
+}
+
+impl Drop for PinnedRows {
+    fn drop(&mut self) {
+        // The terminal must not be in use while it forgets the row.
+        let _core = self
+            .pane
+            .ghostty
+            .core
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.newest = None;
+    }
+}
+
 impl PaneTerminal {
     pub(crate) fn new(ghostty: GhosttyPaneTerminal) -> Self {
         Self {
@@ -192,11 +274,21 @@ impl PaneTerminal {
         self.content_revision.fetch_add(1, Ordering::Release);
     }
 
-    /// Text of up to `count` screen rows from `first` on, one line per row.
-    /// `None` past the last row.
-    pub fn rows_text(&self, first: usize, count: usize) -> Option<String> {
-        self.compression.touch();
-        self.ghostty.rows_text(first, count)
+    /// Row numbers that stay valid while the pane prints. See [`PinnedRows`].
+    pub(crate) fn pin_rows(self: &Arc<Self>) -> Option<PinnedRows> {
+        let mut core = self.ghostty.core.lock().ok()?;
+        let newest = core.terminal.scrollback_rows().ok()?.checked_sub(1);
+        let newest = match newest.and_then(|row| u32::try_from(row).ok()) {
+            Some(row) => Some((core.terminal.track_row(row).ok()?, row)),
+            None => None,
+        };
+        let layout = RowLayout::of(&core)?;
+        drop(core);
+        Some(PinnedRows {
+            pane: self.clone(),
+            newest,
+            layout,
+        })
     }
 
     /// Compress scrollback in the background whenever the pane is quiet.
@@ -776,17 +868,6 @@ impl GhosttyPaneTerminal {
             .lock()
             .map(|mut writes| std::mem::take(&mut *writes))
             .unwrap_or_default()
-    }
-
-    fn rows_text(&self, first: usize, count: usize) -> Option<String> {
-        let core = self.core.lock().ok()?;
-        let end = core.terminal.total_rows().ok()?.min(first + count);
-        if first >= end {
-            return None;
-        }
-        core.terminal
-            .read_text_rows(first as u32, end as u32 - 1)
-            .ok()
     }
 
     pub fn seed_history_ansi(&self, ansi: &str) {
@@ -1826,6 +1907,16 @@ fn ghostty_detection_text(core: &GhosttyPaneCore) -> Result<String, crate::ghost
         .map(|rows| usize::from(rows).max(1))
         .unwrap_or(DEFAULT_DETECTION_ROWS);
     ghostty_recent_text(core, lines)
+}
+
+fn ghostty_rows_text(core: &GhosttyPaneCore, first: usize, count: usize) -> Option<String> {
+    let end = core.terminal.total_rows().ok()?.min(first + count);
+    if first >= end {
+        return None;
+    }
+    core.terminal
+        .read_text_rows(first as u32, end as u32 - 1)
+        .ok()
 }
 
 fn ghostty_recent_text(
