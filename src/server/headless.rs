@@ -1836,6 +1836,38 @@ impl HeadlessServer {
 
     /// Handles a server event. Returns true if the event requires a re-render.
     fn handle_server_event(&mut self, ev: ServerEvent) -> bool {
+        let admitted = match &ev {
+            ServerEvent::ClientInput { client_id, .. }
+            | ServerEvent::ClientAttachScroll { client_id, .. } => {
+                self.admit_input_sender(*client_id)
+            }
+            _ => false,
+        };
+        self.apply_server_event(ev) || admitted
+    }
+
+    /// Input has its own channel and can overtake the event that registers its
+    /// sender, or that attaches it to a terminal. Handle those events first so
+    /// that a new client's first keystrokes are not dropped.
+    fn admit_input_sender(&mut self, client_id: u64) -> bool {
+        let mut changed = false;
+        for _ in 0..self.server_event_rx.len() {
+            if self
+                .clients
+                .get(&client_id)
+                .is_some_and(|client| !client.pending_terminal_attach)
+            {
+                break;
+            }
+            let Ok(event) = self.server_event_rx.try_recv() else {
+                break;
+            };
+            changed |= self.apply_server_event(event);
+        }
+        changed
+    }
+
+    fn apply_server_event(&mut self, ev: ServerEvent) -> bool {
         if self.handoff_in_progress && Self::ignore_client_event_during_handoff(&ev) {
             return false;
         }
@@ -4033,6 +4065,31 @@ mod tests {
         server.drain_api_requests_with_shutdown_check();
 
         assert!(server.app.api_rx.is_empty());
+    }
+
+    #[test]
+    fn input_that_overtakes_its_connect_event_still_reaches_the_client() {
+        let mut server = test_headless_server();
+        let (writer, _control_rx, _render_rx) = test_client_writer();
+        server
+            .server_event_tx
+            .try_send(ServerEvent::ClientConnected {
+                client_id: 1,
+                cols: 80,
+                rows: 24,
+                cell_width_px: 8,
+                cell_height_px: 16,
+                render_encoding: RenderEncoding::SemanticFrame,
+                keybindings: None,
+                direct_attach_requested: false,
+                writer,
+            })
+            .unwrap();
+        queue_priority_input(&server);
+
+        server.drain_priority_input_events();
+
+        assert!(server.clients[&1].debug_timing.is_some());
     }
 
     #[test]
