@@ -104,6 +104,10 @@ mod helper_process;
 mod anonymous_file;
 #[cfg(unix)]
 pub use anonymous_file::anonymous_file;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod process_exit;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use process_exit::wait_for_process_exit;
 mod spawn;
 pub use spawn::{spawn_and_reap, start_new_session};
 mod signals;

@@ -575,9 +575,39 @@ fn pane_shell_command_builder(shell_config: PaneShellConfig<'_>) -> io::Result<C
 
 /// Shells that catch the signal exit with the conventional code instead.
 fn exit_was_interrupted(status: &portable_pty::ExitStatus) -> bool {
+    status.signal().is_some() || exit_code_was_interrupted(status.exit_code())
+}
+
+fn exit_code_was_interrupted(code: u32) -> bool {
     const HANGUP_EXIT: u32 = 128 + libc::SIGHUP as u32;
     const TERMINATE_EXIT: u32 = 128 + libc::SIGTERM as u32;
-    status.signal().is_some() || matches!(status.exit_code(), HANGUP_EXIT | TERMINATE_EXIT)
+    matches!(code, HANGUP_EXIT | TERMINATE_EXIT)
+}
+
+/// Reports the exit of a shell that another server started. A status nobody can
+/// tell counts as interrupted, because losing a saved session is worse than
+/// restoring a pane that the user closed.
+fn watch_handed_off_shell(
+    pane_id: PaneId,
+    child_pid: u32,
+    events: mpsc::Sender<AppEvent>,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name(format!("gmux-wait-{}", pane_id.raw()))
+        .stack_size(CHILD_WATCHER_STACK_BYTES)
+        .spawn(move || {
+            let status = crate::platform::wait_for_process_exit(child_pid);
+            crate::logging::pane_exited(pane_id.raw(), &format!("{status:?}"));
+            let interrupted = status.is_none_or(|status| {
+                !libc::WIFEXITED(status)
+                    || exit_code_was_interrupted(libc::WEXITSTATUS(status) as u32)
+            });
+            let _ = events.blocking_send(AppEvent::PaneDied {
+                pane_id,
+                interrupted,
+            });
+        })?;
+    Ok(())
 }
 
 impl PaneRuntime {
@@ -897,6 +927,10 @@ impl PaneRuntime {
         }
         let terminal = Arc::new(PaneTerminal::new(pane_terminal));
         terminal.start_idle_compression();
+        let shell_is_watched = child_pid != 0;
+        if shell_is_watched {
+            watch_handed_off_shell(pane_id, child_pid, events.clone())?;
+        }
         let child_pid = Arc::new(AtomicU32::new(child_pid));
         let kitty_keyboard_flags = Arc::new(AtomicU16::new(keyboard_protocol_flags));
         let pty_debug_timings = Arc::new(Mutex::new(PtyDebugTimings::default()));
@@ -917,10 +951,12 @@ impl PaneRuntime {
             );
             let exit_events = events.clone();
             let on_reader_exit = Box::new(move || {
-                let _ = rt.block_on(exit_events.send(AppEvent::PaneDied {
-                    pane_id,
-                    interrupted: false,
-                }));
+                if !shell_is_watched {
+                    let _ = rt.block_on(exit_events.send(AppEvent::PaneDied {
+                        pane_id,
+                        interrupted: true,
+                    }));
+                }
                 debug!(pane = pane_id.raw(), "handoff PTY actor exiting");
             });
             PaneRuntimeIo::Actor(PtyIoActor::spawn(PtyIoActorConfig {

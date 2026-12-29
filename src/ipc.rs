@@ -3,7 +3,8 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,11 +90,50 @@ fn probe_socket(path: &Path, timeout: Duration) -> io::Result<()> {
 /// The lock file is never removed: unlinking it would let two processes hold
 /// locks on different inodes at the same path.
 struct SocketPathLock {
-    _file: File,
+    /// `None` when this process has reserved the path and so holds the lock.
+    _file: Option<File>,
+}
+
+static RESERVED_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn reserved_paths() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    RESERVED_PATHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Keeps other processes from binding these sockets while this one waits for
+/// their current owner to give them up.
+pub(crate) struct SocketReservation {
+    paths: Vec<PathBuf>,
+    _locks: Vec<SocketPathLock>,
+}
+
+impl SocketReservation {
+    pub(crate) fn acquire(paths: &[PathBuf]) -> io::Result<Self> {
+        let locks = paths
+            .iter()
+            .map(|path| SocketPathLock::acquire(path, SOCKET_LOCK_TIMEOUT))
+            .collect::<io::Result<Vec<_>>>()?;
+        reserved_paths().extend_from_slice(paths);
+        Ok(Self {
+            paths: paths.to_vec(),
+            _locks: locks,
+        })
+    }
+}
+
+impl Drop for SocketReservation {
+    fn drop(&mut self) {
+        reserved_paths().retain(|path| !self.paths.contains(path));
+    }
 }
 
 impl SocketPathLock {
     fn acquire(socket_path: &Path, timeout: Duration) -> io::Result<Self> {
+        if reserved_paths().iter().any(|path| path == socket_path) {
+            return Ok(Self { _file: None });
+        }
         let mut file_name = socket_path.file_name().unwrap_or_default().to_os_string();
         file_name.push(".lock");
         let file = OpenOptions::new()
@@ -107,7 +147,7 @@ impl SocketPathLock {
         loop {
             // SAFETY: the descriptor is owned by `file` for the whole call.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(Self { _file: file });
+                return Ok(Self { _file: Some(file) });
             }
             let err = io::Error::last_os_error();
             match err.kind() {
@@ -148,6 +188,16 @@ pub(crate) fn remove_socket_file_if_owned(
         .parent()
         .is_some_and(Path::exists)
         .then(|| SocketPathLock::acquire(path, SOCKET_LOCK_TIMEOUT));
+    remove_socket_file_with_identity(path, identity)
+}
+
+/// Removes a socket this process still listens on. No other process replaces a
+/// live socket, so this needs no lock, which a handoff replacement may hold.
+pub(crate) fn remove_live_socket_file(path: &Path, identity: SocketFileIdentity) -> io::Result<()> {
+    remove_socket_file_with_identity(path, identity)
+}
+
+fn remove_socket_file_with_identity(path: &Path, identity: SocketFileIdentity) -> io::Result<()> {
     let current = match socket_file_identity(path) {
         Ok(current) => current,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -174,7 +224,6 @@ pub(crate) fn restrict_socket_permissions(path: &Path, mode: u32) -> io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::sync::{Arc, Barrier};
 
     struct TestDir(PathBuf);
@@ -296,6 +345,23 @@ mod tests {
             .unwrap();
 
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[test]
+    fn reserved_socket_can_only_be_bound_by_the_reserving_process() {
+        let dir = TestDir::new("reserved");
+        let reservation = SocketReservation::acquire(&[dir.socket()]).unwrap();
+
+        let lock_file = File::open(dir.0.join("s.sock.lock")).unwrap();
+        let try_lock =
+            || unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(try_lock(), -1);
+        let _bound = bind(&dir.socket()).unwrap();
+        assert_eq!(try_lock(), -1);
+
+        drop(reservation);
+        assert_eq!(try_lock(), 0);
+        assert!(reserved_paths().iter().all(|path| *path != dir.socket()));
     }
 
     #[test]

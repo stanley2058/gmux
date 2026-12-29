@@ -726,6 +726,8 @@ impl App {
     #[cfg(unix)]
     pub fn assume_handoff_ownership(&mut self) {
         self.terminal_runtimes.assume_handoff_ownership();
+        // The old server dropped its pending save, so the file may be outdated.
+        self.state.session_dirty = true;
     }
 
     fn request_full_redraw(&mut self) {

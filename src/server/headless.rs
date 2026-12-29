@@ -243,6 +243,8 @@ pub struct HeadlessServer {
     latency_background_render_at: Option<Instant>,
     /// True when background pane updates were skipped during focused rendering.
     latency_background_dirty: bool,
+    /// Set while another server holds the public sockets after a failed handoff.
+    public_sockets_retry_at: Option<Instant>,
 }
 
 fn apply_terminal_attach_scroll(
@@ -397,6 +399,7 @@ impl HeadlessServer {
             focused_input_deadline: None,
             latency_background_render_at: None,
             latency_background_dirty: false,
+            public_sockets_retry_at: None,
         })
     }
 
@@ -571,6 +574,7 @@ impl HeadlessServer {
                 self.stream_host_state();
 
                 self.app.sync_headless_animation_timer(now);
+                self.retry_public_sockets_if_due(now);
                 now
             });
             let Some(now) = handled else {
@@ -611,6 +615,7 @@ impl HeadlessServer {
                 .next_headless_loop_deadline(now, needs_render && render_blocked_until.is_none())
                 .into_iter()
                 .chain(render_blocked_until)
+                .chain(self.public_sockets_retry_at)
                 .chain(self.next_focused_latency_deadline(now))
                 .min()
                 .map(|deadline| deadline.min(now + IDLE_WAKE_INTERVAL))
@@ -1005,6 +1010,7 @@ impl HeadlessServer {
             listener,
             &socket_path,
             &token,
+            &mut import_child,
             manifest,
             screens_file.as_ref(),
         ) {
@@ -1030,11 +1036,14 @@ impl HeadlessServer {
         }
 
         if let Some(api_server) = &self.api_server {
-            let _ = api_server.remove_socket_file_if_owned();
+            let _ = api_server.remove_live_socket_file();
         } else {
             let _ = std::fs::remove_file(crate::api::socket_path());
         }
-        let _ = remove_socket_file_if_owned(&self.client_socket_path, self.client_socket_identity);
+        let _ = crate::ipc::remove_live_socket_file(
+            &self.client_socket_path,
+            self.client_socket_identity,
+        );
         if let Err(err) = crate::server::handoff::wait_ready(&mut stream) {
             crate::server::handoff::cleanup_failed_import_child(&mut import_child);
             match self.wait_then_restore_public_sockets_after_failed_handoff() {
@@ -1129,10 +1138,37 @@ impl HeadlessServer {
 
     #[cfg(unix)]
     fn wait_then_restore_public_sockets_after_failed_handoff(&mut self) -> io::Result<()> {
-        let timeout = crate::server::handoff::COMMIT_TIMEOUT + Duration::from_secs(2);
-        wait_for_old_public_sockets_to_close(timeout)?;
-        self.restore_public_sockets_after_failed_handoff()
+        // The replacement is gone by now, so its sockets close at once. What
+        // still listens is another server, which only the user can stop.
+        let restored = wait_for_old_public_sockets_to_close(Duration::from_secs(2))
+            .and_then(|()| self.restore_public_sockets_after_failed_handoff());
+        self.public_sockets_retry_at = restored
+            .is_err()
+            .then(|| Instant::now() + PUBLIC_SOCKETS_RETRY_INTERVAL);
+        restored
     }
+
+    /// Without its sockets this server cannot be reached, but it still owns the
+    /// panes, so it takes the sockets back as soon as they are free.
+    #[cfg(unix)]
+    fn retry_public_sockets_if_due(&mut self, now: Instant) {
+        if self.public_sockets_retry_at.is_none_or(|at| now < at) {
+            return;
+        }
+        match self.restore_public_sockets_after_failed_handoff() {
+            Ok(()) => {
+                self.public_sockets_retry_at = None;
+                info!("restored the public sockets after a failed handoff");
+            }
+            Err(err) => {
+                debug!(err = %err, "public sockets are still taken");
+                self.public_sockets_retry_at = Some(now + PUBLIC_SOCKETS_RETRY_INTERVAL);
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn retry_public_sockets_if_due(&mut self, _now: Instant) {}
 
     #[cfg(unix)]
     fn rollback_handoff_before_commit(
@@ -3567,6 +3603,8 @@ fn is_keybinding_config_diagnostic(diagnostic: &str) -> bool {
 /// Longer than one pane takes to go from hangup to kill.
 const PANE_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1500);
 
+const PUBLIC_SOCKETS_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Run the headless server. This is the entry point called from main.rs.
 pub fn run_server() -> io::Result<()> {
     crate::platform::survive_hangup();
@@ -3707,6 +3745,10 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             &mut imports,
         )?;
         app.local_terminal_notifications = false;
+        // The old server removes its sockets once it hears that the panes are
+        // restored. A client starting then would otherwise start a second server.
+        let reservation =
+            crate::ipc::SocketReservation::acquire(&[api::socket_path(), client_socket_path()])?;
         crate::server::handoff::report_restored(&mut received.stream)?;
         if std::env::var("GMUX_TEST_HANDOFF_IMPORT_FAIL").as_deref() == Ok("after_restored") {
             return Err(io::Error::other(
@@ -3722,6 +3764,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             Some(api_tx.clone()),
             Some(api_server),
         )?;
+        drop(reservation);
         crate::server::handoff::report_ready(&mut received.stream)?;
         crate::server::handoff::wait_committed(&mut received.stream)?;
         start_scope_isolation(&loaded_config.config);
@@ -3871,6 +3914,7 @@ mod tests {
             focused_input_deadline: None,
             latency_background_render_at: None,
             latency_background_dirty: false,
+            public_sockets_retry_at: None,
         }
     }
 

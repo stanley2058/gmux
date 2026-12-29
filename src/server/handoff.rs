@@ -42,8 +42,6 @@ const VALIDATED_WITH_SCREENS: &str = "validated-with-screens";
 pub(crate) const MAX_HISTORY_REPLAY_BYTES_PER_PANE: usize = 8 * 1024;
 #[cfg(unix)]
 pub(crate) const MAX_ALT_SCREEN_REPLAY_BYTES_PER_PANE: usize = 1024 * 1024;
-#[cfg(unix)]
-pub(crate) const COMMIT_TIMEOUT: Duration = READY_TIMEOUT;
 
 #[cfg(unix)]
 #[derive(Serialize, Deserialize)]
@@ -180,10 +178,11 @@ pub(crate) fn accept_and_validate_on(
     listener: UnixListener,
     socket_path: &Path,
     token: &str,
+    import_child: &mut Child,
     manifest: HandoffManifest,
     screens: Option<&File>,
 ) -> io::Result<UnixStream> {
-    let (mut stream, _) = accept_with_timeout(&listener, READY_TIMEOUT)?;
+    let (mut stream, _) = accept_with_timeout(&listener, READY_TIMEOUT, import_child)?;
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(READY_TIMEOUT))?;
     stream.set_write_timeout(Some(READY_TIMEOUT))?;
@@ -382,12 +381,18 @@ fn restrict_socket_permissions(path: &Path) -> io::Result<()> {
 fn accept_with_timeout(
     listener: &UnixListener,
     timeout: Duration,
+    import_child: &mut Child,
 ) -> io::Result<(UnixStream, std::os::unix::net::SocketAddr)> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match listener.accept() {
             Ok(accepted) => return Ok(accepted),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                if let Some(status) = import_child.try_wait()? {
+                    return Err(io::Error::other(format!(
+                        "the replacement server exited before it connected: {status}"
+                    )));
+                }
                 if std::time::Instant::now() >= deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -631,6 +636,35 @@ mod tests {
         writer.finish()
     }
 
+    /// Stands in for the replacement server. It ends when its stdin closes.
+    fn running_child() -> Child {
+        Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_replacement_that_exits_at_once_fails_the_handoff_at_once() {
+        let Listener { listener, path } = listener("handoff-exited");
+        let mut child = Command::new("false").spawn().unwrap();
+        let started = std::time::Instant::now();
+
+        let err = accept_and_validate_on(
+            listener,
+            &path,
+            "token",
+            &mut child,
+            manifest(1, None),
+            None,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("exited"), "{err}");
+        assert!(started.elapsed() < READY_TIMEOUT / 2);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn descriptors_and_screens_arrive_in_order() {
         const PANES: u32 = 150;
@@ -646,6 +680,7 @@ mod tests {
             listener,
             &path,
             "token",
+            &mut running_child(),
             manifest(PANES, Some(entries)),
             Some(&file),
         )
@@ -693,6 +728,7 @@ mod tests {
             listener,
             &path,
             "token",
+            &mut running_child(),
             manifest(1, Some(entries)),
             Some(&file),
         )

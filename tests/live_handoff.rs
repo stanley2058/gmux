@@ -1653,6 +1653,79 @@ fn live_handoff_keeps_complete_history_of_both_screens() {
 }
 
 #[test]
+fn handed_off_pane_closes_with_its_shell_and_the_session_is_saved_at_once() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("gmux.sock");
+    let job_pid = base.join("job.pid");
+
+    let spawned = spawn_server(&config_home, &runtime_dir, &api_socket);
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    register_runtime_dir(&runtime_dir);
+    let kept_pane = create_tab(&api_socket);
+    let closed_pane = create_tab(&api_socket);
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({
+            "id": "test:rename",
+            "method": "pane.rename",
+            "params": {"pane_id": kept_pane, "label": "named-before-handoff"}
+        }),
+    ));
+
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({"id":"test:handoff","method":"server.live_handoff","params":{}}),
+    ));
+    drop(spawned);
+    wait_for_api(&api_socket, Duration::from_secs(10));
+    let session_file = support::app_config_dir(&config_home).join("session.json");
+    support::wait_for_file(&session_file, Duration::from_secs(10));
+    wait_for_file_contains(
+        &session_file,
+        "named-before-handoff",
+        Duration::from_secs(10),
+    );
+
+    // The background job keeps the terminal open after the shell is gone.
+    run_in_pane(
+        &api_socket,
+        &closed_pane,
+        &format!(
+            "trap '' HUP; sleep 60 & echo $! > {}; exit",
+            job_pid.display()
+        ),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let panes = || {
+        request(
+            &api_socket,
+            serde_json::json!({"id":"test:list","method":"pane.list","params":{}}),
+        )
+        .to_string()
+    };
+    while panes().contains(&format!("\"{closed_pane}\"")) {
+        assert!(Instant::now() < deadline, "pane outlived its shell");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(panes().contains(&format!("\"{kept_pane}\"")));
+
+    let job: libc::pid_t = fs::read_to_string(&job_pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(job, libc::SIGKILL) }, 0);
+    let _ = request(
+        &api_socket,
+        serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
+    );
+    cleanup_test_base(&base);
+}
+
+#[test]
 fn live_handoff_moves_more_panes_than_fit_in_one_message() {
     let _lock = test_lock();
     let base = unique_test_dir();

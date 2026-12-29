@@ -49,6 +49,11 @@ impl ServerHandle {
     pub(crate) fn remove_socket_file_if_owned(&self) -> std::io::Result<()> {
         remove_socket_file_if_owned(&self.path, self.identity)
     }
+
+    #[cfg(unix)]
+    pub(crate) fn remove_live_socket_file(&self) -> std::io::Result<()> {
+        crate::ipc::remove_live_socket_file(&self.path, self.identity)
+    }
 }
 
 pub fn start_server(
