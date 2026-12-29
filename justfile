@@ -31,7 +31,7 @@ test-one filter:
 
 # Benchmark the Ghostty pane render path with a dense ANSI scene.
 bench-render-pipeline:
-    cargo test --locked render_pipeline_complex_scene_benchmark -- --ignored --nocapture
+    cargo test --release --locked render_pipeline_complex_scene_benchmark -- --ignored --nocapture
 
 # Benchmark interaction latency through the headless server render path.
 bench-input-latency:
