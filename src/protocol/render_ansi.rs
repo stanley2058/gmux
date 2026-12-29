@@ -133,7 +133,11 @@ impl<'a> Glyph<'a> {
         width: 1,
     };
 
-    fn of(cell: &'a CellData, available_columns: usize) -> Self {
+    /// The glyph in the first of `cells`, which end at the edge of the row.
+    fn of(cells: &'a [CellData]) -> Self {
+        let Some(cell) = cells.first() else {
+            return Self::BLANK;
+        };
         let text = cell.symbol.as_str();
         if let [byte] = text.as_bytes() {
             return if (0x20..0x7F).contains(byte) {
@@ -142,21 +146,42 @@ impl<'a> Glyph<'a> {
                 Self::BLANK
             };
         }
-        let width = text.width();
+        let mut width = crate::ghostty::grapheme_width(text);
+        let is_cluster = text.chars().nth(1).is_some();
+        if width == 2 && is_cluster {
+            // Whether a cluster is wide depends on the modes of the program that
+            // wrote it. A wide one never has anything in its second column.
+            let covers_next = cells
+                .get(1)
+                .is_none_or(|next| matches!(next.symbol.as_str(), "" | " "));
+            width = if covers_next { 2 } else { 1 };
+        }
         // A wide glyph clipped by the edge shows nothing. Writing it would make
         // the terminal wrap or shift it.
-        if width == 0 || width > available_columns || text.chars().any(char::is_control) {
+        if width == 0 || usize::from(width) > cells.len() || text.chars().any(char::is_control) {
             return Self::BLANK;
         }
-        Self {
-            text,
-            width: width.min(usize::from(u8::MAX)) as u8,
-        }
+        Self { text, width }
     }
 
     /// Whether every terminal advances the cursor by exactly one column.
     fn is_ascii(&self) -> bool {
         self.text.len() == 1
+    }
+
+    /// Columns the glyph may take on a terminal that measures it another way.
+    fn reach(&self) -> usize {
+        if self.is_ascii() {
+            return 1;
+        }
+        self.text.width().max(usize::from(self.width))
+    }
+
+    /// Whether terminals are known to disagree about the width.
+    fn is_ambiguous(&self) -> bool {
+        !self.is_ascii()
+            && (self.text.width() != usize::from(self.width)
+                || self.width == 2 && self.text.chars().nth(1).is_some())
     }
 
     fn is_blank(&self) -> bool {
@@ -173,7 +198,7 @@ fn layout_row(row: Option<&FrameRow>, columns: usize, widths: &mut Vec<u8>) {
     };
     while widths.len() < columns {
         let column = widths.len();
-        let width = Glyph::of(&row[column], columns - column).width;
+        let width = Glyph::of(&row[column..]).width;
         widths.push(width);
         widths.resize(column + usize::from(width), COVERED);
     }
@@ -255,21 +280,23 @@ impl<'a> Painter<'a> {
         layout_row(Some(row), columns, &mut self.widths);
         layout_row(shown, columns, &mut self.shown_widths);
         self.dirty.clear();
-        for (x, cell) in row.iter().enumerate() {
+        for x in 0..columns {
+            let cell = &row[x];
             // Writing over part of a wide glyph erases the rest of it, and the
             // layouts differ in every column that can be affected.
             let dirty = self.widths[x] != COVERED
                 && !cell.skip
                 && !(self.widths[x] == self.shown_widths[x]
-                    && self.shows_cell(shown.map(|shown| &shown[x]), cell, columns - x));
+                    && self.shows_cell(shown.map(|shown| &shown[x..]), &row[x..]));
             self.dirty.push(dirty);
         }
+        self.redraw_clobbered(row, shown);
         let Some(last_dirty) = self.dirty.iter().rposition(|dirty| *dirty) else {
             return;
         };
         let blank_from = (0..columns)
             .rev()
-            .take_while(|x| self.is_erased(&row[*x], columns - x))
+            .take_while(|x| self.is_erased(&row[*x..]))
             .last()
             .unwrap_or(columns);
 
@@ -286,7 +313,7 @@ impl<'a> Painter<'a> {
                 return;
             }
             let run = (x..=last_dirty)
-                .take_while(|x| self.is_erased(&row[*x], columns - x))
+                .take_while(|x| self.is_erased(&row[*x..]))
                 .count();
             if run >= MIN_ERASED_RUN {
                 self.prepare_erase(x, y, row);
@@ -295,20 +322,52 @@ impl<'a> Painter<'a> {
                 continue;
             }
             self.move_to(x, y, row);
-            self.draw_cell(x, y, &row[x], columns);
+            self.draw_cell(x, y, row);
             x += 1;
         }
     }
 
-    fn draw_cell(&mut self, x: usize, y: usize, cell: &CellData, columns: usize) {
-        let glyph = Glyph::of(cell, columns - x);
+    /// Marks what is right of a changed glyph if a terminal that takes the glyph
+    /// for wider than it is overwrites it.
+    fn redraw_clobbered(&mut self, row: &FrameRow, shown: Option<&FrameRow>) {
+        for x in 0..row.len() {
+            if !self.dirty[x] {
+                continue;
+            }
+            let mut reach = Glyph::of(&row[x..]).reach();
+            if let Some(shown) = shown.filter(|_| self.shown_widths[x] != COVERED) {
+                reach = reach.max(Glyph::of(&shown[x..]).reach());
+            }
+            let first = x + usize::from(self.widths[x]);
+            for next in first..(x + reach).min(row.len()) {
+                self.dirty[next] |= self.widths[next] != COVERED && !row[next].skip;
+            }
+        }
+    }
+
+    fn draw_cell(&mut self, x: usize, y: usize, row: &'a FrameRow) {
+        let (cell, columns) = (&row[x], row.len());
+        let glyph = Glyph::of(&row[x..]);
         let link = cell_link(self.links, cell);
         self.set_link(link);
         let style = Style::of(cell);
         if !(glyph.is_blank() && self.style.leaves_blanks_plain() && style.leaves_blanks_plain()) {
             self.set_style(style);
         }
+        let ambiguous = glyph.is_ambiguous();
+        if ambiguous && glyph.width == 2 {
+            // The second column would keep its old content where the glyph is
+            // narrower.
+            let _ = write!(self.out, "  \x1b[{};{}H", y + 1, x + 1);
+        }
+        let may_wrap = ambiguous && x + glyph.reach() > columns;
+        if may_wrap {
+            self.out.extend_from_slice(b"\x1b[?7l");
+        }
         self.out.extend_from_slice(glyph.text.as_bytes());
+        if may_wrap {
+            self.out.extend_from_slice(b"\x1b[?7h");
+        }
 
         let end = x + usize::from(glyph.width);
         self.column = (glyph.is_ascii() && end < columns).then_some(end);
@@ -352,7 +411,7 @@ impl<'a> Painter<'a> {
     /// Whether writing the unchanged cell at `x` needs nothing but its text.
     fn can_rewrite(&self, x: usize, row: &FrameRow) -> bool {
         let cell = &row[x];
-        let glyph = Glyph::of(cell, row.len() - x);
+        let glyph = Glyph::of(&row[x..]);
         let style = Style::of(cell);
         self.widths[x] == 1
             && !cell.skip
@@ -379,9 +438,10 @@ impl<'a> Painter<'a> {
         self.link = link;
     }
 
-    /// Whether an erased default cell looks like `cell`.
-    fn is_erased(&self, cell: &CellData, available_columns: usize) -> bool {
-        Glyph::of(cell, available_columns).is_blank()
+    /// Whether an erased default cell looks like the first of `cells`.
+    fn is_erased(&self, cells: &[CellData]) -> bool {
+        let cell = &cells[0];
+        Glyph::of(cells).is_blank()
             && cell_link(self.links, cell).is_none()
             && Style::of(cell).leaves_blanks_plain()
     }
@@ -390,20 +450,17 @@ impl<'a> Painter<'a> {
         shown == Some(row) && (self.same_links || row.iter().all(|cell| cell.hyperlink.is_none()))
     }
 
-    fn shows_cell(
-        &self,
-        shown: Option<&CellData>,
-        cell: &CellData,
-        available_columns: usize,
-    ) -> bool {
-        let Some(shown) = shown else {
-            return self.is_erased(cell, available_columns);
+    /// Compares the first cell of both rests of a row.
+    fn shows_cell(&self, shown: Option<&[CellData]>, cells: &[CellData]) -> bool {
+        let Some(shown_cells) = shown else {
+            return self.is_erased(cells);
         };
+        let (shown, cell) = (&shown_cells[0], &cells[0]);
         if self.same_links && shown == cell {
             return true;
         }
-        let glyph = Glyph::of(cell, available_columns);
-        if glyph.text != Glyph::of(shown, available_columns).text
+        let glyph = Glyph::of(cells);
+        if glyph.text != Glyph::of(shown_cells).text
             || cell_link(self.links, cell) != cell_link(self.previous_links, shown)
         {
             return false;
@@ -495,10 +552,9 @@ impl Painter<'_> {
             if self.shows_row(shown, &rows[y]) {
                 return 0;
             }
-            let columns = rows[y].len();
-            let redrawn = rows[y].iter().enumerate().filter(|(x, cell)| {
-                !self.shows_cell(shown.map(|shown| &shown[*x]), cell, columns - x)
-            });
+            let row = &rows[y];
+            let redrawn = (0..row.len())
+                .filter(|x| !self.shows_cell(shown.map(|shown| &shown[*x..]), &row[*x..]));
             redrawn.count() as isize
         };
         // The run of rows that gains most from the move. Rows may still need
@@ -1448,6 +1504,14 @@ mod tests {
                     *cell = self.cell();
                 }
             }
+            // Panes leave the second column of a wide cluster empty.
+            for row in &mut frame.rows {
+                for x in 1..width {
+                    if row[x - 1].symbol.as_str() == "👨‍👩‍👧" {
+                        row.cells_mut()[x].symbol = "".into();
+                    }
+                }
+            }
             frame.hyperlinks = self.pick(&[
                 vec![
                     "https://a.example".to_owned(),
@@ -1483,7 +1547,7 @@ mod tests {
                 let _ = write!(out, "\x1b[{};{}H\x1b[m", y + 1, x + 1);
                 Style::default().write_transition(Style::of(cell), &mut out);
                 let link = cell_link(&links, cell).unwrap_or_default();
-                let text = Glyph::of(cell, row.len() - x).text;
+                let text = Glyph::of(&row[x..]).text;
                 let _ = write!(out, "\x1b]8;;{link}\x1b\\{text}\x1b]8;;\x1b\\");
             }
         }
@@ -1505,7 +1569,7 @@ mod tests {
                         if widths[x] == COVERED {
                             return String::new();
                         }
-                        let text = Glyph::of(cell, row.len() - x).text;
+                        let text = Glyph::of(&row[x..]).text;
                         describe(text, Style::of(cell), cell_link(&links, cell))
                     })
                     .collect()
@@ -1535,6 +1599,117 @@ mod tests {
             &terminal.visible_decorations(area),
         );
         (visible_columns(&shown), shown.cursor)
+    }
+
+    /// Clusters whose width terminals and libraries disagree about.
+    const CORPUS: [&str; 26] = [
+        "स्त्र",
+        "क्षि",
+        "क्ष",
+        "नमस्ते",
+        "हिन्दी",
+        "தமிழ்",
+        "ภาษาไทย",
+        "⸻",
+        "🇧",
+        "🇧🇷",
+        "🇧🇷🇹🇼",
+        "👨‍👩‍👧",
+        "👩🏽‍💻",
+        "🏴‍☠️",
+        "❤️",
+        "⌨️",
+        "☁︎",
+        "1️⃣",
+        "漢字かなカナ",
+        "한국어",
+        "한",
+        "e\u{301}\u{302}",
+        "ﷺ",
+        "\u{17a4}",
+        "\u{17d8}",
+        "ｱｲ",
+    ];
+
+    fn screen(width: u16, bytes: &[u8]) -> (FrameData, String) {
+        let pane = crate::terminal::TerminalRuntime::test_with_screen_bytes(width, 1, bytes);
+        let area = ratatui::layout::Rect::new(0, 0, width, 1);
+        let (buffer, _) = crate::server::render_stream::render_terminal_virtual(&pane, area);
+        (
+            FrameData::from_ratatui_buffer(&buffer, None),
+            pane.visible_text(),
+        )
+    }
+
+    fn pane_frame(width: u16, text: &str) -> FrameData {
+        screen(width, text.as_bytes()).0
+    }
+
+    #[tokio::test]
+    async fn text_of_every_script_reaches_the_terminal_with_what_follows_it() {
+        for mode in ["", "\x1b[?2027l"] {
+            for text in CORPUS {
+                let (frame, shown) = screen(30, format!("{mode}{text}|end").as_bytes());
+                let mut encoded = mode.as_bytes().to_vec();
+                blit_frame_to(&mut encoded, &frame, None);
+                let (_, on_host) = screen(30, &encoded);
+                assert_eq!(on_host, shown);
+                // Readers of the screen see the second column of a glyph as a space.
+                let plain = |text: &str| text.replace([' ', '\n'], "");
+                if mode.is_empty() {
+                    assert_eq!(plain(&on_host), plain(&format!("{text}|end")));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn text_after_an_ambiguous_glyph_is_placed_on_its_own() {
+        for text in ["स्त्र", "⸻", "🇧", "❤️", "\u{17a4}"] {
+            let frame = pane_frame(10, &format!("{text}|"));
+            let column = frame.rows[0]
+                .iter()
+                .position(|cell| cell.symbol.as_str() == "|")
+                .unwrap();
+            let mut encoded = Vec::new();
+            blit_frame_to(&mut encoded, &frame, None);
+            let encoded = String::from_utf8(encoded).unwrap();
+            assert!(
+                encoded.contains(&format!("\x1b[{}G|", column + 1)),
+                "{text}: {encoded:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_glyph_cannot_wrap_or_leave_its_neighbour_behind() {
+        let mut encoder = BlitEncoder::new();
+        encoder.encode(Arc::new(pane_frame(4, "ab❤️")), false);
+        let redrawn = encoder.encode(Arc::new(pane_frame(4, "ab🇧")), false);
+        let redrawn = String::from_utf8(redrawn.bytes).unwrap();
+        assert!(redrawn.contains("  \x1b[1;3H🇧"), "{redrawn:?}");
+
+        // Unicode gives this two columns and Ghostty one.
+        let narrow = CellData::plain("\u{17a4}");
+        assert_eq!(
+            (narrow.symbol.width(), Glyph::of(&[narrow.clone()]).width),
+            (2, 1)
+        );
+        let cells = |glyph: CellData| vec![glyph, CellData::plain("x"), CellData::plain(" ")];
+        let mut encoder = BlitEncoder::new();
+        encoder.encode(
+            Arc::new(make_frame(3, 1, cells(CellData::plain("a")))),
+            false,
+        );
+        let next = encoder.encode(Arc::new(make_frame(3, 1, cells(narrow.clone()))), false);
+        let next = String::from_utf8(next.bytes).unwrap();
+        assert!(next.contains("\u{17a4}\x1b[2Gx"), "{next:?}");
+
+        let last = make_frame(2, 1, vec![CellData::plain("a"), narrow]);
+        let mut encoded = Vec::new();
+        blit_frame_to(&mut encoded, &last, None);
+        let encoded = String::from_utf8(encoded).unwrap();
+        assert!(encoded.contains("\x1b[?7l\u{17a4}\x1b[?7h"), "{encoded:?}");
     }
 
     #[tokio::test]

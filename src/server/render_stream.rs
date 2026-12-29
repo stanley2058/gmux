@@ -300,7 +300,7 @@ pub(crate) fn render_virtual_with_runtime_registry(
     crate::render_prof::duration_since("render_virtual.terminal_new", terminal_new_started);
 
     let draw_started = crate::render_prof::timer();
-    terminal
+    let drawn = terminal
         .draw(|frame| {
             crate::ui::render_with_runtime_registry(app_state, terminal_runtimes, frame);
         })
@@ -308,7 +308,9 @@ pub(crate) fn render_virtual_with_runtime_registry(
     crate::render_prof::duration_since("render_virtual.draw", draw_started);
 
     let buffer_clone_started = crate::render_prof::timer();
-    let buffer = terminal.backend().buffer().clone();
+    // Not the backend's buffer: Ratatui leaves out what follows a glyph that it
+    // takes for wider than its pane does.
+    let buffer = drawn.buffer.clone();
     crate::render_prof::duration_since("render_virtual.buffer_clone", buffer_clone_started);
     let cursor_started = crate::render_prof::timer();
     let cursor = focused_terminal_cursor(app_state, terminal_runtimes)
@@ -396,13 +398,13 @@ pub(crate) fn render_terminal_virtual(
     let backend = CursorTrackingBackend::new(area.width, area.height);
     let mut terminal = ratatui::Terminal::new(backend).expect("TestBackend::new should never fail");
 
-    terminal
+    let buffer = terminal
         .draw(|frame| {
             runtime.render(frame, area, true);
         })
-        .expect("render to TestBackend should never fail");
-
-    let buffer = terminal.backend().buffer().clone();
+        .expect("render to TestBackend should never fail")
+        .buffer
+        .clone();
     let cursor = runtime
         .cursor_state(area, true)
         .map(|cursor| CursorState {

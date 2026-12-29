@@ -24,7 +24,7 @@ pub use memory::{CompressionProgress, MemoryUsage};
 #[allow(unused_imports)]
 pub use search::{Search, SearchMatch, SearchStatus};
 #[allow(unused_imports)]
-pub use unicode::{codepoint_width, text_width};
+pub use unicode::{codepoint_width, grapheme_width, text_width};
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;

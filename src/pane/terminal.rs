@@ -9,7 +9,6 @@ use ratatui::{layout::Rect, Frame};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::{debug, error};
-use unicode_width::UnicodeWidthStr;
 
 use crate::layout::PaneId;
 use crate::protocol::{self, CellData, CellSymbol};
@@ -1904,28 +1903,9 @@ pub(super) fn ghostty_blank_symbol_for_width(wide: crate::ghostty::CellWide) -> 
     }
 }
 
-#[cfg(test)]
-pub(super) fn ghostty_normalize_buffer_symbol(
-    symbol: &str,
-    wide: crate::ghostty::CellWide,
-) -> String {
-    let expected_width = match wide {
-        crate::ghostty::CellWide::Wide => 2,
-        crate::ghostty::CellWide::Narrow | crate::ghostty::CellWide::SpacerHead => 1,
-        crate::ghostty::CellWide::SpacerTail => 0,
-    };
-    let actual_width = symbol.width();
-    if actual_width == expected_width {
-        return symbol.to_string();
-    }
-
-    if wide == crate::ghostty::CellWide::Narrow && actual_width == 2 {
-        return symbol.to_string();
-    }
-
-    ghostty_blank_symbol_for_width(wide).to_string()
-}
-
+/// The text of a cell, exactly as wide as Ghostty laid it out. Nothing else in
+/// gmux or the outer terminal has to agree with that width, so whoever draws the
+/// text must not derive the position of the next cell from it.
 fn ghostty_buffer_symbol_into<'a>(
     cells: &crate::ghostty::RowCellIter<'_>,
     basic: &crate::ghostty::CellBasicData,
@@ -1946,23 +1926,9 @@ fn ghostty_buffer_symbol_into<'a>(
                 ghostty_basic_cell_text_into(cells, basic, grapheme_codepoints, symbol_scratch)?;
             }
             if symbol_scratch.is_empty() {
-                symbol_scratch.clear();
                 symbol_scratch.push(' ');
             }
         }
-    }
-
-    let expected_width = match basic.wide {
-        crate::ghostty::CellWide::Wide => 2,
-        crate::ghostty::CellWide::Narrow | crate::ghostty::CellWide::SpacerHead => 1,
-        crate::ghostty::CellWide::SpacerTail => 0,
-    };
-    let actual_width = symbol_scratch.width();
-    if actual_width != expected_width
-        && !(basic.wide == crate::ghostty::CellWide::Narrow && actual_width == 2)
-    {
-        symbol_scratch.clear();
-        symbol_scratch.push_str(ghostty_blank_symbol_for_width(basic.wide));
     }
 
     Ok(symbol_scratch.as_str())
@@ -2034,11 +2000,7 @@ struct TerminalCellStyle {
 
 fn cell_data_from_terminal_style(symbol: CellSymbol, cell_style: TerminalCellStyle) -> CellData {
     CellData {
-        symbol: if symbol.is_empty() {
-            CellSymbol::SPACE
-        } else {
-            symbol
-        },
+        symbol,
         fg: protocol::color_to_u32(cell_style.style.fg.unwrap_or(Color::Reset)),
         bg: protocol::color_to_u32(cell_style.style.bg.unwrap_or(Color::Reset)),
         modifier: protocol::modifier_to_u16(cell_style.style.add_modifier),
@@ -3107,52 +3069,6 @@ mod tests {
         );
 
         assert_eq!(encoded.as_deref(), Some(&b"\x1b[<35;5;7M"[..]));
-    }
-
-    #[test]
-    fn ghostty_normalize_buffer_symbol_prefers_grapheme_width_when_metadata_disagrees() {
-        const WIDE_GRAPHEME: &str = "🙂";
-        const FLAG_GRAPHEME: &str = "🇧🇷";
-        const FAMILY_GRAPHEME: &str = "👨‍👩‍👧";
-        const VS16_GRAPHEME: &str = "⚠️";
-        const EMOJI_GRAPHEME: &str = "💳";
-
-        assert_eq!(
-            ghostty_normalize_buffer_symbol(WIDE_GRAPHEME, crate::ghostty::CellWide::Wide),
-            WIDE_GRAPHEME
-        );
-        assert_eq!(
-            ghostty_normalize_buffer_symbol("a", crate::ghostty::CellWide::Wide),
-            "  "
-        );
-        assert_eq!(
-            ghostty_normalize_buffer_symbol(FLAG_GRAPHEME, crate::ghostty::CellWide::Wide),
-            FLAG_GRAPHEME
-        );
-        assert_eq!(
-            ghostty_normalize_buffer_symbol(FAMILY_GRAPHEME, crate::ghostty::CellWide::Wide),
-            FAMILY_GRAPHEME
-        );
-        assert_eq!(
-            ghostty_normalize_buffer_symbol("⌨️", crate::ghostty::CellWide::Narrow),
-            "⌨️"
-        );
-        assert_eq!(
-            ghostty_normalize_buffer_symbol(VS16_GRAPHEME, crate::ghostty::CellWide::Narrow),
-            VS16_GRAPHEME
-        );
-        assert_eq!(
-            ghostty_normalize_buffer_symbol(EMOJI_GRAPHEME, crate::ghostty::CellWide::Narrow),
-            EMOJI_GRAPHEME
-        );
-        assert_eq!(
-            ghostty_normalize_buffer_symbol(" ", crate::ghostty::CellWide::SpacerTail),
-            ""
-        );
-        assert_eq!(
-            ghostty_normalize_buffer_symbol("xx", crate::ghostty::CellWide::SpacerHead),
-            " "
-        );
     }
 
     fn render_cells_to_symbols(

@@ -270,6 +270,28 @@ pub struct App {
 pub(crate) const APP_EVENT_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const APP_EVENT_DRAIN_LIMIT: usize = 64;
 
+/// Clients place every glyph by the width its pane gave it. Ratatui draws by its
+/// own idea of the width instead, so glyphs it measures differently would shift
+/// or hide what follows them.
+fn blank_misaligned_glyphs(buffer: &mut ratatui::buffer::Buffer) {
+    use unicode_width::UnicodeWidthStr;
+
+    for index in 0..buffer.content.len() {
+        let symbol = buffer.content[index].symbol();
+        if symbol.len() <= 1 {
+            continue;
+        }
+        let wide = buffer
+            .content
+            .get(index + 1)
+            .is_some_and(|next| next.symbol().is_empty());
+        let width = symbol.width();
+        if wide && width != 2 || width > 2 {
+            buffer.content[index].set_symbol(" ");
+        }
+    }
+}
+
 fn write_to_outer_terminal(bytes: &[u8]) -> io::Result<()> {
     if bytes.is_empty() {
         return Ok(());
@@ -929,6 +951,7 @@ impl App {
                         &self.terminal_runtimes,
                         frame,
                     );
+                    blank_misaligned_glyphs(frame.buffer_mut());
                 })?;
                 if kitty_graphics_enabled {
                     crate::kitty_graphics::paint_local_pane_graphics(
