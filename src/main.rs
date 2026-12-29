@@ -325,6 +325,17 @@ fn exit_if_nested_disabled(config: &config::Config) {
     }
 }
 
+/// Whether the keyboard mode of the terminal is ours. Popping it twice would
+/// take away the mode of the program that started gmux.
+static KEYBOARD_MODE_PUSHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn pop_keyboard_mode(out: &mut impl io::Write) {
+    if KEYBOARD_MODE_PUSHED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+}
+
 /// Undoes everything the local mode changes in the terminal. A step that fails
 /// must not keep the others from running.
 fn restore_local_terminal(reset_modify_other_keys: bool) {
@@ -339,9 +350,9 @@ fn restore_local_terminal(reset_modify_other_keys: bool) {
     }
     let _ = crate::host_state::write_reset(&mut stdout);
     let _ = stdout.write_all(crate::terminal_theme::DISABLE_APPEARANCE_REPORTS);
+    pop_keyboard_mode(&mut stdout);
     let _ = execute!(
         stdout,
-        PopKeyboardEnhancementFlags,
         DisableFocusChange,
         DisableBracketedPaste,
         DisableMouseCapture
@@ -619,10 +630,10 @@ fn main() -> io::Result<()> {
         } else {
             execute!(io::stdout(), DisableMouseCapture)?;
         }
+        execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange)?;
+        KEYBOARD_MODE_PUSHED.store(true, std::sync::atomic::Ordering::Relaxed);
         execute!(
             io::stdout(),
-            EnableBracketedPaste,
-            EnableFocusChange,
             PushKeyboardEnhancementFlags(crate::input::ime_compatible_keyboard_enhancement_flags())
         )?;
         std::io::Write::write_all(
@@ -669,6 +680,19 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_mode_is_popped_once_and_only_after_a_push() {
+        let popped = || {
+            let mut out = Vec::new();
+            pop_keyboard_mode(&mut out);
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(popped(), "");
+        KEYBOARD_MODE_PUSHED.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(popped(), "\x1b[<1u");
+        assert_eq!(popped(), "");
+    }
 
     #[test]
     fn nested_gmux_blocks_when_env_is_set() {
