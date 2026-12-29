@@ -395,7 +395,7 @@ impl PaneTerminal {
     }
 
     #[cfg(unix)]
-    pub fn handoff_screens(&self) -> PaneScreens {
+    pub fn handoff_screens(&self) -> std::io::Result<PaneScreens> {
         self.ghostty.handoff_screens()
     }
 
@@ -1362,16 +1362,16 @@ impl GhosttyPaneTerminal {
 
     /// Everything needed to rebuild both screens in another process.
     #[cfg(unix)]
-    pub fn handoff_screens(&self) -> PaneScreens {
-        let Ok(mut core) = self.core.lock() else {
-            return PaneScreens::default();
+    pub fn handoff_screens(&self) -> std::io::Result<PaneScreens> {
+        let Ok(core) = self.core.lock() else {
+            return Ok(PaneScreens::default());
         };
-        let terminal = &mut core.terminal;
+        let terminal = &core.terminal;
         if terminal.active_screen().ok() != Some(crate::ghostty::ActiveScreen::Alternate) {
-            return PaneScreens {
+            return Ok(PaneScreens {
                 primary: handoff_primary_screen(terminal),
                 alternate: None,
-            };
+            });
         }
 
         let mut alternate = terminal
@@ -1387,31 +1387,14 @@ impl GhosttyPaneTerminal {
         ) {
             ansi.push_str(&cursor);
         }
-        // Only the active screen can be read. Mode 47 switches without erasing.
-        // The cursor is taken from what the application saved when it entered the
-        // alternate screen.
-        let read_primary = |terminal: &mut crate::ghostty::Terminal| {
-            terminal.write(b"\x1b[?47l\x1b8");
-            handoff_primary_screen(terminal)
-        };
-        // Switching here would overwrite the cursor the application saved, and it
-        // goes on if the handoff fails. A terminal in the middle of an escape
-        // sequence cannot be copied, and its scrollback matters more.
-        let primary = match terminal.copy_text_state() {
-            Ok(mut copy) => read_primary(&mut copy),
-            Err(_) => {
-                let legacy_mode = terminal
-                    .mode_get(crate::ghostty::MODE_ALTERNATE_SCREEN_LEGACY)
-                    .unwrap_or(false);
-                terminal.write(b"\x1b7");
-                let primary = read_primary(terminal);
-                terminal.write(b"\x1b[?47h\x1b8");
-                let _ =
-                    terminal.mode_set(crate::ghostty::MODE_ALTERNATE_SCREEN_LEGACY, legacy_mode);
-                primary
-            }
-        };
-        PaneScreens { primary, alternate }
+        // Only the active screen can be read, and mode 47 switches without
+        // erasing. The program goes on here if the handoff fails, so that is done
+        // on a copy. The cursor is the one the application saved when it entered
+        // the alternate screen.
+        let mut copy = terminal.copy_text_state().map_err(std::io::Error::other)?;
+        copy.write(b"\x1b[?47l\x1b8");
+        let primary = handoff_primary_screen(&copy);
+        Ok(PaneScreens { primary, alternate })
     }
 
     #[cfg(test)]
@@ -2853,7 +2836,7 @@ mod tests {
 
     #[cfg(unix)]
     fn rebuilt_from_handoff(source: &GhosttyPaneTerminal, rows: u16) -> GhosttyPaneTerminal {
-        let screens = source.handoff_screens();
+        let screens = source.handoff_screens().unwrap();
         let restored = handoff_test_terminal(rows, b"");
         restored.seed_handoff_primary_screen(screens.primary.as_ref().unwrap());
         restored.seed_handoff_input_state(source.input_state().unwrap());
@@ -2945,7 +2928,7 @@ mod tests {
         let output = b"$ editor\x1b[?1049h\x1b[3;4H\x1b[31m\x1b7\x1b[m\x1b[1;1Hready";
         let source = handoff_test_terminal(6, output);
         let untouched = handoff_test_terminal(6, output);
-        source.handoff_screens();
+        source.handoff_screens().unwrap();
         for pane in [&source, &untouched] {
             pane.core.lock().unwrap().terminal.write(b"!\x1b8Z");
         }
@@ -2955,13 +2938,31 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_pane_in_the_middle_of_a_sequence_keeps_its_scrollback() {
+    fn a_handoff_that_fails_in_the_middle_of_a_sequence_leaves_no_trace() {
         let lines: String = (0..200).map(|line| format!("line {line}\r\n")).collect();
-        let source =
-            handoff_test_terminal(6, format!("{lines}\x1b[?1049hediting\x1b[3").as_bytes());
-        let primary = source.handoff_screens().primary.expect("primary screen");
-        assert!(primary.ansi.contains("line 0\r\n"));
-        assert!(source.visible_text().contains("editing"));
+        let sequences: [(&[u8], &[u8]); 4] = [
+            (b"\x1b[3", b"1m"),
+            (b"\x1b]0;ti", b"tle\x07"),
+            (b"\x1b_Ga=t,f=24,s=1,v=1;AA", b"AA\x1b\\"),
+            (&"é".as_bytes()[..1], &"é".as_bytes()[1..]),
+        ];
+        for (start, rest) in sequences {
+            let mut output =
+                format!("{lines}\x1b[?1049h\x1b[3;4H\x1b[7m\x1b7\x1b[m\x1b[1;1Hediting")
+                    .into_bytes();
+            output.extend(start);
+            let source = handoff_test_terminal(6, &output);
+            let untouched = handoff_test_terminal(6, &output);
+            let primary = source.handoff_screens().unwrap().primary.unwrap();
+            assert!(primary.ansi.contains("line 0\r\n"));
+            for pane in [&source, &untouched] {
+                let mut core = pane.core.lock().unwrap();
+                core.terminal.write(rest);
+                core.terminal.write(b"Z\x1b8Q");
+            }
+            assert_eq!(screen_state(&source), screen_state(&untouched));
+            assert_eq!(source.visible_ansi(), untouched.visible_ansi());
+        }
     }
 
     #[test]

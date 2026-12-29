@@ -942,11 +942,18 @@ impl HeadlessServer {
         let mut screens_writer =
             crate::server::handoff_screens::ScreensWriter::new(pane_by_terminal.len());
         let mut handoff_entries = Vec::new();
+        let mut unreadable = None;
         for (terminal_id, runtime) in self.app.terminal_runtimes.iter() {
             let Some(pane_id) = pane_by_terminal.get(terminal_id).copied() else {
                 continue;
             };
-            let screens = runtime.handoff_screens();
+            let screens = match runtime.handoff_screens() {
+                Ok(screens) => screens,
+                Err(err) => {
+                    unreadable = Some((pane_id, err));
+                    break;
+                }
+            };
             let handoff_runtime = runtime
                 .handoff_runtime_state(pane_id)
                 .with_recent_screens(&screens);
@@ -955,6 +962,16 @@ impl HeadlessServer {
                 writer.push(pane_id, &screens)?;
                 Ok(writer)
             });
+        }
+        if let Some((pane_id, err)) = unreadable {
+            self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
+            let pane = self.app.state.session().and_then(|session| {
+                session.public_pane_number(crate::layout::PaneId::from_raw(pane_id))
+            });
+            return Err(io::Error::other(format!(
+                "cannot read pane p_{} right now: {err}",
+                pane.unwrap_or_default()
+            )));
         }
         let (screens_file, screens_entries) = match screens_writer {
             Ok(writer) => {

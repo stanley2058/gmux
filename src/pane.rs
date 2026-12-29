@@ -688,7 +688,7 @@ impl PaneRuntime {
     /// Both screens with their complete scrollback. Only valid while the reader
     /// is paused for a handoff.
     #[cfg(unix)]
-    pub fn handoff_screens(&self) -> crate::server::handoff_screens::PaneScreens {
+    pub fn handoff_screens(&self) -> std::io::Result<crate::server::handoff_screens::PaneScreens> {
         self.terminal.handoff_screens()
     }
 

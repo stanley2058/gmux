@@ -54,7 +54,7 @@ impl TerminalRuntime {
     }
 
     #[cfg(unix)]
-    pub fn handoff_screens(&self) -> crate::server::handoff_screens::PaneScreens {
+    pub fn handoff_screens(&self) -> std::io::Result<crate::server::handoff_screens::PaneScreens> {
         self.0.handoff_screens()
     }
 

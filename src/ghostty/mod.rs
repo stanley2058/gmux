@@ -135,6 +135,10 @@ impl FocusEvent {
     }
 }
 
+/// The library keeps an unfinished sequence only up to a limit. Longer ones are
+/// rare: they carry images or clipboard contents.
+const MAX_UNFINISHED_SEQUENCE_BYTES: usize = 1024 * 1024;
+
 pub const MOD_SHIFT: u16 = ffi::GHOSTTY_MODS_SHIFT as u16;
 pub const MOD_CTRL: u16 = ffi::GHOSTTY_MODS_CTRL as u16;
 pub const MOD_ALT: u16 = ffi::GHOSTTY_MODS_ALT as u16;
@@ -629,12 +633,18 @@ impl Terminal {
             &max_scrollback,
         )?;
         terminal.set_kitty_image_storage_limit(0)?;
+        // Lets a snapshot be taken in the middle of an escape sequence.
+        terminal.set_option(
+            ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
+            &MAX_UNFINISHED_SEQUENCE_BYTES,
+        )?;
         terminal.enable_grapheme_cluster_mode()?;
         Ok(terminal)
     }
 
     /// A second terminal with the same screens, cursors and modes, but without
-    /// images and callbacks. Fails while an escape sequence is unfinished.
+    /// images and callbacks. Fails in the middle of an escape sequence of more
+    /// than `MAX_UNFINISHED_SEQUENCE_BYTES`.
     pub fn copy_text_state(&self) -> Result<Self, Error> {
         struct Encoded(*mut u8, usize);
         impl Drop for Encoded {
