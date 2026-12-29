@@ -39,7 +39,21 @@ fn server_stop(args: &[String]) -> std::io::Result<i32> {
         return Ok(2);
     }
 
-    super::send_ok_request(Method::ServerStop(EmptyParams::default()))
+    let status = super::send_ok_request(Method::ServerStop(EmptyParams::default()))?;
+    if status != 0 {
+        return Ok(status);
+    }
+    // The server answers before it saves the session and closes its panes.
+    // Without this wait, a server started next would still find the old one.
+    let sockets = [
+        crate::api::socket_path(),
+        crate::server::socket_paths::client_socket_path(),
+    ];
+    if !crate::session::wait_until_stopped(&sockets) {
+        eprintln!("gmux server accepted the stop request but is still running");
+        return Ok(1);
+    }
+    Ok(0)
 }
 
 fn server_reload_config(args: &[String]) -> std::io::Result<i32> {

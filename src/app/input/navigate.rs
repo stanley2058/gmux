@@ -213,9 +213,7 @@ impl App {
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
-        crate::platform::restore_nofile_limit_on_exec(&mut command);
-        command.spawn()?;
-        Ok(())
+        crate::platform::spawn_and_reap(&mut command)
     }
 
     pub(super) fn launch_focused_scrollback(&mut self, opener: ScrollbackOpener) {

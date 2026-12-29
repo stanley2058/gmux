@@ -265,6 +265,12 @@ pane_history = false
 # Maximum scrollback buffer size in bytes retained per pane terminal.
 # Matches Ghostty's default scrollback-limit behavior.
 # scrollback_limit_bytes = 10000000
+# Run the server and each pane in their own systemd user scope, so that a
+# program running out of memory in one pane cannot take the server or other
+# panes down with it. Linux only. Has no effect without a systemd user manager,
+# or when the server is started from a login session outside of it (for example
+# over SSH) and the user does not linger. Applies when the server starts.
+# systemd_scopes = true
 "##;
 
 fn should_block_nested(config: &config::Config) -> bool {

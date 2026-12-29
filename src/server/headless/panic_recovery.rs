@@ -172,7 +172,10 @@ impl HeadlessServer {
                 .session()
                 .is_some_and(|session| !session.tabs.is_empty());
             if has_tabs {
-                self.app.save_session_now();
+                self.app.finish_session_persistence();
+            } else {
+                self.app.release_session_files();
+                self.app.no_session = true;
             }
         });
         catch(|| self.initiate_shutdown());

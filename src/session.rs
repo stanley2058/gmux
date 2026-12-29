@@ -8,7 +8,8 @@ pub const SESSION_ENV_VAR: &str = "GMUX_SESSION";
 pub const DEFAULT_SESSION_NAME: &str = "default";
 
 const MAX_SESSION_NAME_LEN: usize = 64;
-const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+/// A server can need seconds to write the screen history of many panes.
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_WAIT_POLL: Duration = Duration::from_millis(25);
 const MIN_SOCKET_TIMEOUT: Duration = Duration::from_millis(1);
 const SESSION_OWNED_FILES: &[&str] = &[
@@ -443,10 +444,38 @@ fn move_session_owned_files(from: Option<&str>, to: Option<&str>) -> Result<(), 
             std::fs::rename(from_path, to_path).map_err(|err| err.to_string())?;
         }
     }
-    Ok(())
+    move_session_backups(from, to)
+}
+
+/// Recovery copies stay behind when a session is closed, so they do not count
+/// as an existing session and are merged into those of the new name.
+fn move_session_backups(from: Option<&str>, to: Option<&str>) -> Result<(), String> {
+    let from_dir = session_backup_dir(from);
+    let entries = match std::fs::read_dir(&from_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.to_string()),
+    };
+    let to_dir = session_backup_dir(to);
+    std::fs::create_dir_all(&to_dir).map_err(|err| err.to_string())?;
+    for entry in entries {
+        let entry = entry.map_err(|err| err.to_string())?;
+        std::fs::rename(entry.path(), to_dir.join(entry.file_name()))
+            .map_err(|err| err.to_string())?;
+    }
+    std::fs::remove_dir(&from_dir).map_err(|err| err.to_string())
+}
+
+fn session_backup_dir(name: Option<&str>) -> PathBuf {
+    data_dir_for(name).join(crate::persist::BACKUP_DIR_NAME)
 }
 
 fn clear_session_owned_files(name: Option<&str>) -> Result<(), String> {
+    match std::fs::remove_dir_all(session_backup_dir(name)) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.to_string()),
+    }
     for path in session_owned_paths(name) {
         match std::fs::remove_file(&path) {
             Ok(()) => {}
@@ -531,6 +560,14 @@ fn stop_request_error_allows_wait(err: &std::io::Error) -> bool {
 
 fn is_running_at(socket_path: &Path) -> bool {
     socket_path.exists() && UnixStream::connect(socket_path).is_ok()
+}
+
+/// Waits until nothing accepts connections on these sockets.
+pub(crate) fn wait_until_stopped(sockets: &[PathBuf]) -> bool {
+    let deadline = Instant::now() + STOP_WAIT_TIMEOUT;
+    sockets
+        .iter()
+        .all(|socket| wait_until_stopped_until(socket, deadline))
 }
 
 fn wait_until_stopped_until(socket_path: &Path, deadline: Instant) -> bool {
@@ -1209,6 +1246,8 @@ mod tests {
         std::fs::create_dir_all(&default_dir).unwrap();
         std::fs::write(default_dir.join("session.json"), "{}").unwrap();
         std::fs::write(default_dir.join("session-history.json"), "{}").unwrap();
+        std::fs::create_dir_all(session_backup_dir(None)).unwrap();
+        std::fs::write(session_backup_dir(None).join("last-good.json"), "{}").unwrap();
         std::fs::write(default_dir.join("gmux.log"), "keep").unwrap();
         std::fs::write(default_dir.join("config.toml"), "onboarding = false\n").unwrap();
 
@@ -1217,8 +1256,31 @@ mod tests {
         assert_eq!(info.name, DEFAULT_SESSION_NAME);
         assert!(!default_dir.join("session.json").exists());
         assert!(!default_dir.join("session-history.json").exists());
+        assert!(!session_backup_dir(None).exists());
         assert!(default_dir.join("gmux.log").exists());
         assert!(default_dir.join("config.toml").exists());
+        std::fs::remove_dir_all(&config_home).unwrap();
+        std::env::remove_var("XDG_CONFIG_HOME");
+    }
+
+    #[test]
+    fn rename_to_default_merges_backups_left_by_a_closed_default_session() {
+        let _guard = env_lock().lock().unwrap();
+        let config_home =
+            std::env::temp_dir().join(format!("gmux-session-backups-{}", std::process::id()));
+        std::env::set_var("XDG_CONFIG_HOME", &config_home);
+        for name in [None, Some("work")] {
+            std::fs::create_dir_all(session_backup_dir(name)).unwrap();
+        }
+        std::fs::write(session_backup_dir(None).join("1-old.json"), "old").unwrap();
+        std::fs::write(session_backup_dir(Some("work")).join("2-work.json"), "work").unwrap();
+        std::fs::write(data_dir_for(Some("work")).join("session.json"), "{}").unwrap();
+
+        rename_session("work", DEFAULT_SESSION_NAME).unwrap();
+
+        assert!(data_dir_for(None).join("session.json").exists());
+        assert!(session_backup_dir(None).join("1-old.json").exists());
+        assert!(session_backup_dir(None).join("2-work.json").exists());
         std::fs::remove_dir_all(&config_home).unwrap();
         std::env::remove_var("XDG_CONFIG_HOME");
     }

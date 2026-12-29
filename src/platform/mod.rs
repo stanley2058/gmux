@@ -18,6 +18,16 @@ pub struct ForegroundJob {
     pub processes: Vec<ForegroundProcess>,
 }
 
+/// Identifies which process currently leads the foreground group of a terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForegroundLeaderIdentity {
+    pub process_group_id: u32,
+    /// Kernel start time, which tells a reused PID from the original process.
+    pub start_time: Option<u64>,
+    /// Kernel name of the leader. `None` when the leader already exited.
+    pub name: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signal {
     Hangup,
@@ -81,6 +91,17 @@ pub(crate) fn read_limited_reader(
     }
 }
 
+#[cfg(unix)]
+mod anonymous_file;
+#[cfg(unix)]
+pub use anonymous_file::anonymous_file;
+mod spawn;
+pub use spawn::{spawn_and_reap, start_new_session};
+mod signals;
+pub use signals::{
+    hangup_received_within, record_window_changes, survive_hangup, take_window_change,
+};
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -90,6 +111,17 @@ pub use linux::*;
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 mod nofile;
 pub use nofile::restore_nofile_limit_on_exec;
+
+#[cfg(target_os = "linux")]
+mod scope;
+#[cfg(target_os = "linux")]
+pub use scope::{isolate_pane, start_scope_isolation};
+
+#[cfg(not(target_os = "linux"))]
+pub fn start_scope_isolation(_server_key: &str) {}
+
+#[cfg(not(target_os = "linux"))]
+pub fn isolate_pane(_shell_pid: u32) {}
 
 #[cfg(target_os = "macos")]
 mod macos;

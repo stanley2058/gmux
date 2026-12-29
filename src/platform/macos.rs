@@ -8,8 +8,8 @@ use std::ptr::NonNull;
 use std::sync::OnceLock;
 
 use super::{
-    read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess,
-    LimitedRead, Signal,
+    read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundLeaderIdentity,
+    ForegroundProcess, LimitedRead, Signal,
 };
 
 const PROC_PGRP_ONLY: u32 = 2;
@@ -244,6 +244,23 @@ pub fn foreground_job(child_pid: u32) -> Option<ForegroundJob> {
     })
 }
 
+/// `foreground_job` already lists the whole group through `proc_listpids`.
+pub fn foreground_job_members(child_pid: u32) -> Option<ForegroundJob> {
+    foreground_job(child_pid)
+}
+
+pub fn foreground_leader_identity(child_pid: u32) -> Option<ForegroundLeaderIdentity> {
+    let process_group_id = foreground_process_group_id(child_pid)?;
+    let leader = process_bsdinfo(process_group_id);
+    Some(ForegroundLeaderIdentity {
+        process_group_id,
+        start_time: leader
+            .as_ref()
+            .map(|info| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec),
+        name: leader.as_ref().and_then(comm_from_bsdinfo),
+    })
+}
+
 fn process_group_pids(process_group_id: u32) -> Vec<u32> {
     let mut capacity = 16usize;
 
@@ -406,13 +423,13 @@ pub fn write_clipboard(bytes: &[u8]) -> bool {
 }
 
 pub fn open_url(url: &str) -> std::io::Result<()> {
-    Command::new("open")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    Ok(())
+    super::spawn_and_reap(
+        Command::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
 }
 
 pub fn read_clipboard_image() -> Option<ClipboardImage> {
@@ -760,19 +777,13 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     Some(PathBuf::from(OsStr::from_bytes(&vip_path[..nul])))
 }
 
-pub fn session_processes(child_pid: u32) -> Vec<u32> {
-    if child_pid == 0 {
+pub fn session_processes(shell_pid: u32) -> Vec<u32> {
+    if shell_pid == 0 {
         return Vec::new();
     }
-
-    let target_session = unsafe { libc::getsid(child_pid as libc::c_int) };
-    if target_session <= 0 {
-        return Vec::new();
-    }
-
     all_pids()
         .into_iter()
-        .filter(|pid| unsafe { libc::getsid(*pid as libc::pid_t) } == target_session)
+        .filter(|pid| unsafe { libc::getsid(*pid as libc::pid_t) } == shell_pid as libc::pid_t)
         .collect()
 }
 

@@ -164,6 +164,8 @@ impl ServerFrameDebugContext {
 const MIN_COLS: u16 = 80;
 const MIN_ROWS: u16 = 24;
 
+/// Longer than the API server's own write timeout.
+const HANDOFF_RESPONSE_TIMEOUT: Duration = Duration::from_secs(6);
 /// Timeout for in-flight API requests during shutdown.
 #[allow(dead_code)]
 const SHUTDOWN_API_TIMEOUT: Duration = Duration::from_secs(5);
@@ -409,7 +411,7 @@ impl HeadlessServer {
     pub async fn run(&mut self) -> io::Result<()> {
         crate::logging::startup("server");
 
-        // Register SIGINT handler for graceful shutdown.
+        // Register signal handlers for graceful shutdown.
         let should_quit = self.should_quit.clone();
         let quit_notify = self.server_event_tx.clone();
         ctrlc_handler(should_quit, quit_notify);
@@ -549,7 +551,11 @@ impl HeadlessServer {
                     crate::render_prof::event("full_render_cause.self_update");
                 }
 
-                if latest_app_client(&self.clients).is_some() && self.app.ensure_default_session() {
+                if latest_app_client(&self.clients).is_some()
+                    && self
+                        .app
+                        .without_ending_interrupted_hold(|app| app.ensure_default_session())
+                {
                     needs_render = true;
                     needs_full_render = true;
                     crate::render_prof::event("full_render_cause.default_session");
@@ -692,10 +698,7 @@ impl HeadlessServer {
             }
         }
 
-        // Save session on exit.
-        if !self.app.no_session {
-            catch(|| self.app.save_session_now());
-        }
+        catch(|| self.app.finish_session_persistence());
 
         info!("headless server exiting");
         Ok(())
@@ -924,18 +927,9 @@ impl HeadlessServer {
                 pane_by_terminal.insert(pane.attached_terminal_id.clone(), pane_id.raw());
             }
         }
-        if pane_by_terminal.len() > crate::server::handoff::MAX_FDS_PER_HANDOFF {
-            let _ = std::fs::remove_file(&socket_path);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "live handoff supports at most {} panes in one update; close panes or restart gmux normally",
-                    crate::server::handoff::MAX_FDS_PER_HANDOFF
-                ),
-            ));
-        }
 
         self.handoff_in_progress = true;
+        self.app.release_session_files();
         self.disconnect_all_clients_for_handoff();
         self.client_acceptor.set_rejecting(true);
 
@@ -958,15 +952,33 @@ impl HeadlessServer {
             self.app.state.restore_processes,
         );
 
+        let mut screens_writer =
+            crate::server::handoff_screens::ScreensWriter::new(pane_by_terminal.len());
         let mut handoff_entries = Vec::new();
         for (terminal_id, runtime) in self.app.terminal_runtimes.iter() {
             let Some(pane_id) = pane_by_terminal.get(terminal_id).copied() else {
                 continue;
             };
-            let mut handoff_runtime = runtime.handoff_runtime_state(pane_id);
-            handoff_runtime.initial_history_ansi = runtime.handoff_history_ansi();
+            let screens = runtime.handoff_screens();
+            let handoff_runtime = runtime
+                .handoff_runtime_state(pane_id)
+                .with_recent_screens(&screens);
             handoff_entries.push((terminal_id.clone(), handoff_runtime));
+            screens_writer = screens_writer.and_then(|mut writer| {
+                writer.push(pane_id, &screens)?;
+                Ok(writer)
+            });
         }
+        let (screens_file, screens_entries) = match screens_writer {
+            Ok(writer) => {
+                let (file, entries) = writer.finish();
+                (Some(file), Some(entries))
+            }
+            Err(err) => {
+                warn!(err = %err, "handing off only the most recent lines of each pane");
+                (None, None)
+            }
+        };
 
         let panes = handoff_entries
             .iter()
@@ -975,6 +987,7 @@ impl HeadlessServer {
         let manifest = crate::server::handoff::manifest_for(
             snapshot,
             panes,
+            screens_entries,
             params.expected_protocol,
             params.expected_version,
         );
@@ -1015,7 +1028,8 @@ impl HeadlessServer {
             listener,
             &socket_path,
             &token,
-            &manifest,
+            manifest,
+            screens_file.as_ref(),
         ) {
             Ok(stream) => stream,
             Err(err) => {
@@ -1086,12 +1100,14 @@ impl HeadlessServer {
             runtime.preserve_for_handoff();
         }
         crate::server::handoff::wait_owned_ack(&mut stream);
+        Ok(())
+    }
 
+    fn finish_live_handoff(&mut self) {
         self.shutting_down = true;
         self.app.state.should_quit = true;
         self.app.no_session = true;
         info!("live handoff completed; old server exiting");
-        Ok(())
     }
 
     #[cfg(not(unix))]
@@ -1154,6 +1170,7 @@ impl HeadlessServer {
         }
         self.handoff_in_progress = false;
         self.client_acceptor.set_rejecting(false);
+        self.app.state.session_dirty = true;
         let _ = std::fs::remove_file(socket_path);
     }
 
@@ -1207,7 +1224,6 @@ impl HeadlessServer {
         changed
     }
 
-    #[cfg(test)]
     fn app_client_count(&self) -> usize {
         self.clients
             .values()
@@ -1215,7 +1231,6 @@ impl HeadlessServer {
             .count()
     }
 
-    #[cfg(test)]
     fn has_app_client(&self) -> bool {
         self.app_client_count() > 0
     }
@@ -1592,7 +1607,10 @@ impl HeadlessServer {
                 }
                 true
             }
-            AppEvent::PaneDied { pane_id } => {
+            AppEvent::PaneDied {
+                pane_id,
+                interrupted,
+            } => {
                 let pane_id_val = pane_id;
                 let terminal_id = self.app.state.session_tab_entries().find_map(|entry| {
                     entry
@@ -1602,8 +1620,10 @@ impl HeadlessServer {
                         .map(|pane| pane.attached_terminal_id.to_string())
                 });
 
-                self.app
-                    .handle_internal_event(AppEvent::PaneDied { pane_id });
+                self.app.handle_internal_event(AppEvent::PaneDied {
+                    pane_id,
+                    interrupted,
+                });
 
                 if self.app.find_pane(pane_id_val).is_none() {
                     if let Some(terminal_id) = terminal_id {
@@ -1624,16 +1644,21 @@ impl HeadlessServer {
                     expected_protocol: None,
                     expected_version: Some(success.version.clone()),
                 };
-                if let Err(err) = self.perform_guarded_live_handoff(params) {
-                    self.app
-                        .handle_internal_event(AppEvent::UpdateInstallFinished(
-                            crate::update::UpdateInstallResult::Failed {
-                                message: format!("updated binary but relaunch failed: {err}"),
-                            },
-                        ));
+                match self.perform_guarded_live_handoff(params) {
+                    Ok(()) => self.finish_live_handoff(),
+                    Err(err) => {
+                        self.app
+                            .handle_internal_event(AppEvent::UpdateInstallFinished(
+                                crate::update::UpdateInstallResult::Failed {
+                                    message: format!("updated binary but relaunch failed: {err}"),
+                                },
+                            ));
+                    }
                 }
                 true
             }
+            // The name lives in the pane runtime; only a redraw is needed.
+            AppEvent::ForegroundProgramChanged => true,
             AppEvent::UpdateCheckFinished(_)
             | AppEvent::UpdateInstallFinished(_)
             | AppEvent::NavigatorDirectoryCandidates { .. }
@@ -2356,7 +2381,9 @@ impl HeadlessServer {
         }
 
         if let api::schema::Method::ServerLiveHandoff(params) = &msg.request.method {
-            let response = match self.perform_guarded_live_handoff(params.clone()) {
+            let result = self.perform_guarded_live_handoff(params.clone());
+            let handed_off = result.is_ok();
+            let response = match result {
                 Ok(()) => serde_json::to_string(&api::schema::SuccessResponse {
                     id: msg.request.id,
                     result: api::schema::ResponseResult::Ok {},
@@ -2371,6 +2398,18 @@ impl HeadlessServer {
             }
             .unwrap_or_else(|_| "{}".to_string());
             let _ = msg.respond_to.send(response);
+            if handed_off {
+                // Exiting right away would cut the connection before the
+                // caller learns that the handoff worked.
+                if let Some(written) = msg.response_written {
+                    if written.recv_timeout(HANDOFF_RESPONSE_TIMEOUT)
+                        == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    {
+                        warn!("timed out sending the live handoff response");
+                    }
+                }
+                self.finish_live_handoff();
+            }
             return true;
         }
 
@@ -3522,13 +3561,11 @@ impl HeadlessServer {
 
         changed |= self.app.clear_due_selection_highlight(now);
 
-        if self
+        self.app.save_session_if_due(now);
+
+        changed |= self
             .app
-            .session_save_deadline
-            .is_some_and(|deadline| now >= deadline)
-        {
-            self.app.save_session_now();
-        }
+            .refresh_shown_foreground_name(now, self.has_app_client());
 
         self.app.sync_headless_animation_timer(now);
         changed
@@ -3541,6 +3578,7 @@ impl HeadlessServer {
         }
         info!("server shutdown initiated");
         self.shutting_down = true;
+        self.app.finish_session_persistence();
 
         // Clear client-local host graphics, then send ServerShutdown to all connected clients.
         self.send_all_clients_graphics_cleanup();
@@ -3626,14 +3664,18 @@ impl Drop for HeadlessServer {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Installs a Ctrl+C handler that sets the should_quit flag and wakes up
+/// Installs a SIGINT and SIGTERM handler that sets the should_quit flag and wakes up
 /// the event loop by sending a QuitSignal on the server event channel.
 fn ctrlc_handler(should_quit: Arc<AtomicBool>, server_event_tx: mpsc::Sender<ServerEvent>) {
-    let _ = ctrlc::set_handler(move || {
+    if let Err(err) = ctrlc::set_handler(move || {
         should_quit.store(true, Ordering::Release);
         // Wake up the event loop so the quit flag is checked promptly.
         let _ = server_event_tx.try_send(ServerEvent::QuitSignal);
-    });
+    }) {
+        warn!(err = %err, "failed to handle termination signals");
+    }
+    // ctrlc also claims SIGHUP, but the server outlives its login session.
+    crate::platform::survive_hangup();
 }
 
 /// Sleep until a deadline, or return pending if none.
@@ -3664,8 +3706,12 @@ fn is_keybinding_config_diagnostic(diagnostic: &str) -> bool {
 // Entry point
 // ---------------------------------------------------------------------------
 
+/// Longer than one pane takes to go from hangup to kill.
+const PANE_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1500);
+
 /// Run the headless server. This is the entry point called from main.rs.
 pub fn run_server() -> io::Result<()> {
+    crate::platform::survive_hangup();
     init_logging();
     crate::server::crash_report::install_panic_hook();
     crate::platform::raise_server_nofile_limit();
@@ -3705,6 +3751,9 @@ pub fn run_server() -> io::Result<()> {
         .map_err(io::Error::other)?;
 
     let result = rt.block_on(async {
+        // Before the panes are restored, so that they are included.
+        start_scope_isolation(&loaded_config.config);
+
         // Create the App (with AppState, event channels, etc.).
         let mut app = app::App::new(
             &loaded_config.config,
@@ -3747,8 +3796,15 @@ pub fn run_server() -> io::Result<()> {
     });
 
     rt.shutdown_timeout(Duration::from_millis(100));
+    crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     crate::logging::shutdown("server");
     result
+}
+
+fn start_scope_isolation(config: &config::Config) {
+    if config.advanced.systemd_scopes {
+        crate::platform::start_scope_isolation(&api::socket_path().to_string_lossy());
+    }
 }
 
 #[cfg(unix)]
@@ -3760,6 +3816,11 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
     let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let event_hub = api::EventHub::default();
 
+    let mut screens: HashMap<_, _> = received
+        .screens
+        .into_iter()
+        .map(|screens| (screens.pane_id(), screens))
+        .collect();
     let mut imports = HashMap::new();
     for (pane, fd) in received.manifest.panes.into_iter().zip(received.fds) {
         let pane_id = pane.pane_id;
@@ -3768,6 +3829,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             crate::handoff_runtime::ImportedHandoffRuntime {
                 master_fd: fd,
                 state: pane,
+                screens: screens.remove(&pane_id),
             },
         );
     }
@@ -3804,6 +3866,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         )?;
         crate::server::handoff::report_ready(&mut received.stream)?;
         crate::server::handoff::wait_committed(&mut received.stream)?;
+        start_scope_isolation(&loaded_config.config);
         server.app.assume_handoff_ownership();
         server.app.unpause_handoff_readers();
         server.handoff_restored = true;
@@ -3817,6 +3880,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
     });
 
     rt.shutdown_timeout(Duration::from_millis(100));
+    crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     crate::logging::shutdown("server");
     result
 }
@@ -4162,6 +4226,7 @@ mod tests {
                         method: api::schema::Method::Ping(api::schema::PingParams::default()),
                     },
                     respond_to,
+                    response_written: None,
                 })
                 .unwrap();
         }
@@ -4276,6 +4341,7 @@ mod tests {
                     method: api::schema::Method::ServerStop(api::schema::EmptyParams::default()),
                 },
                 respond_to,
+                response_written: None,
             })
         );
         let response = response_rx
@@ -6006,7 +6072,12 @@ next_tab = ""
         );
         assert_eq!(server.terminal_attach_owners.get(&terminal_id), Some(&7));
 
-        assert!(server.handle_internal_event_with_forwarding(AppEvent::PaneDied { pane_id }));
+        assert!(
+            server.handle_internal_event_with_forwarding(AppEvent::PaneDied {
+                pane_id,
+                interrupted: false
+            })
+        );
 
         assert!(!server.clients.contains_key(&7));
         assert!(!server.terminal_attach_owners.contains_key(&terminal_id));
@@ -6056,6 +6127,7 @@ next_tab = ""
         drop(runtime);
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+        crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     }
 
     #[test]
@@ -6131,6 +6203,7 @@ next_tab = ""
 
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+        crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     }
 
     #[test]
@@ -6200,6 +6273,7 @@ next_tab = ""
 
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+        crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     }
 
     #[test]
@@ -6266,6 +6340,7 @@ next_tab = ""
 
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+        crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     }
 
     #[test]
@@ -6309,6 +6384,7 @@ next_tab = ""
         drop(runtime);
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+        crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     }
 
     #[test]
@@ -6366,6 +6442,7 @@ next_tab = ""
         drop(server);
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+        crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     }
 
     #[test]
@@ -6408,6 +6485,7 @@ next_tab = ""
         drop(runtime);
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+        crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     }
 
     #[test]
@@ -6454,6 +6532,7 @@ next_tab = ""
         drop(runtime);
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+        crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     }
 
     #[test]
@@ -7592,6 +7671,7 @@ next_tab = ""
         drop(server);
         drop(_runtime_guard);
         rt.shutdown_timeout(Duration::from_millis(100));
+        crate::pane::wait_for_pane_shutdowns(PANE_SHUTDOWN_TIMEOUT);
     }
 
     #[test]

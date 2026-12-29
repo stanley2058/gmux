@@ -1044,7 +1044,14 @@ impl AppState {
         let Some(tab) = self.session().and_then(|ws| ws.active_tab()) else {
             return false;
         };
-        let panes = if tab.zoomed {
+        // An API request can arrive before a changed layout is drawn.
+        let drawn = self.view.pane_infos.iter();
+        let view_is_current = drawn.clone().map(|pane| pane.id).eq(tab.layout.pane_ids())
+            && drawn
+                .filter(|pane| pane.is_focused)
+                .map(|pane| pane.id)
+                .eq([tab.layout.focused()]);
+        let panes = if tab.zoomed || !view_is_current {
             tab.layout.panes(self.view.terminal_area)
         } else {
             self.view.pane_infos.clone()
@@ -1661,12 +1668,13 @@ fn is_trailing_token_wrapper(ch: char) -> bool {
 impl AppState {
     pub fn handle_app_event(&mut self, event: AppEvent) {
         match event {
-            AppEvent::PaneDied { pane_id } => {
+            AppEvent::PaneDied { pane_id, .. } => {
                 self.handle_pane_died(pane_id);
             }
             // Intercepted in App::handle_internal_event before reaching this
             // dispatch; never touches AppState.
             AppEvent::ClipboardWrite { .. } => {}
+            AppEvent::ForegroundProgramChanged => {}
             AppEvent::UpdateCheckFinished(result) => {
                 self.update.checking = false;
                 if result.release.is_some() {
@@ -3030,6 +3038,19 @@ mod tests {
     }
 
     #[test]
+    fn navigate_pane_sees_a_split_that_was_not_drawn_yet() {
+        let mut state = app_with_workspaces(&["test"]);
+        let left = state.sessions[0].tabs[0].root_pane;
+        crate::ui::compute_view(&mut state, ratatui::layout::Rect::new(0, 0, 100, 30));
+        let right = state.sessions[0].test_split(Direction::Horizontal);
+        state.sessions[0].layout.focus_pane(left);
+
+        assert!(state.navigate_pane(NavDirection::Right));
+
+        assert_eq!(state.sessions[0].focused_pane_id(), Some(right));
+    }
+
+    #[test]
     fn navigate_pane_returns_to_previous_edge_position() {
         let mut state = app_with_workspaces(&["test"]);
         let left = state.sessions[0].tabs[0].root_pane;
@@ -3168,7 +3189,10 @@ mod tests {
             TerminalState::new(popup_terminal_id.clone(), std::path::PathBuf::from("/tmp")),
         );
 
-        state.handle_app_event(AppEvent::PaneDied { pane_id: root_pane });
+        state.handle_app_event(AppEvent::PaneDied {
+            pane_id: root_pane,
+            interrupted: false,
+        });
 
         assert_eq!(state.sessions[0].tabs.len(), 1);
         assert!(!state.terminals.contains_key(&root_terminal_id));

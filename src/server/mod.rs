@@ -8,6 +8,8 @@ pub(crate) mod clipboard_image;
 pub(crate) mod crash_report;
 #[cfg(unix)]
 pub(crate) mod handoff;
+#[cfg(unix)]
+pub(crate) mod handoff_screens;
 pub mod headless;
 pub(crate) mod keybindings;
 pub(crate) mod notifications;
