@@ -419,6 +419,11 @@ comptime {
 pub const std_options: std.Options = opts: {
     var options: std.Options = .{};
 
+    // The standard library reserves this as a threadlocal, which costs every
+    // thread of the embedding program 256 KiB in safe builds. The library
+    // installs no signal handlers and starts no threads that need it.
+    options.signal_stack_size = null;
+
     if (native_freestanding) {
         // Freestanding targets don't have an OS page size. We still need an
         // alignment for terminal page allocations, and 16 covers everything
