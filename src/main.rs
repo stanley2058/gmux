@@ -490,21 +490,9 @@ fn main() -> io::Result<()> {
     }
 
     // Reject unknown flags
-    let known_flags = [
-        "--no-session",
-        "--session",
-        "--remote",
-        "--remote-keybindings",
-        "--version",
-        "-V",
-        "--default-config",
-        "--help",
-        "-h",
-    ];
     for arg in &args[1..] {
-        let arg_name = arg.split_once('=').map(|(name, _)| name).unwrap_or(arg);
-        if arg.starts_with('-') && !known_flags.contains(&arg_name) {
-            eprintln!("unknown option: {arg}");
+        if let Some(message) = cli::invalid_global_option(arg) {
+            eprintln!("{message}");
             eprintln!("run 'gmux --help' for usage");
             std::process::exit(2);
         }

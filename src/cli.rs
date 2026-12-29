@@ -25,6 +25,29 @@ pub(crate) fn is_known_top_level_command(command: &str) -> bool {
     spec::is_top_level_command(command)
 }
 
+/// What is wrong with an option before the command, if anything.
+pub(crate) fn invalid_global_option(arg: &str) -> Option<String> {
+    if !arg.starts_with('-') {
+        return None;
+    }
+    let (name, value) = match arg.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (arg, None),
+    };
+    let known = spec::GLOBAL_OPTIONS
+        .iter()
+        .find(|option| option.names.contains(&name));
+    match known {
+        // With --remote, the remote launch has already taken it.
+        Some(_) if name == "--handoff" => Some("--handoff requires --remote".to_string()),
+        None => Some(format!("unknown option: {arg}")),
+        Some(option) if option.value.is_none() && value.is_some() => {
+            Some(format!("{name} takes no value"))
+        }
+        Some(_) => None,
+    }
+}
+
 /// A mistake in how a command was typed, reported with exit code 2.
 #[derive(Debug)]
 struct UsageError(String);
@@ -1429,6 +1452,20 @@ mod tests {
     use std::path::Path;
 
     use crate::api::client::ApiClientError;
+
+    #[test]
+    fn options_before_a_command_are_checked() {
+        let error = |arg: &str| super::invalid_global_option(arg);
+        for valid in ["tab", "--no-session", "--session=work", "--help"] {
+            assert_eq!(error(valid), None, "{valid}");
+        }
+        assert_eq!(error("--bogus=1").unwrap(), "unknown option: --bogus=1");
+        assert_eq!(
+            error("--no-session=1").unwrap(),
+            "--no-session takes no value"
+        );
+        assert_eq!(error("--handoff").unwrap(), "--handoff requires --remote");
+    }
 
     #[test]
     fn api_client_io_errors_include_socket_path() {
