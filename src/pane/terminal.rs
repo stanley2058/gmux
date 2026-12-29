@@ -1062,7 +1062,7 @@ impl GhosttyPaneTerminal {
                 == Some(crate::ghostty::ActiveScreen::Primary)
                 && bottom_before_resize
             {
-                ghostty_recent_ansi(&core, resize_recovery_probe_lines, true)
+                ghostty_recent_ansi(&core.terminal, resize_recovery_probe_lines, true)
                     .ok()
                     .filter(|ansi| !ansi.trim().is_empty())
             } else {
@@ -1360,8 +1360,7 @@ impl GhosttyPaneTerminal {
             .unwrap_or_default()
     }
 
-    /// Everything needed to rebuild both screens in another process. Output must
-    /// be paused, because the primary screen is briefly made active to read it.
+    /// Everything needed to rebuild both screens in another process.
     #[cfg(unix)]
     pub fn handoff_screens(&self) -> PaneScreens {
         let Ok(mut core) = self.core.lock() else {
@@ -1370,7 +1369,7 @@ impl GhosttyPaneTerminal {
         let terminal = &mut core.terminal;
         if terminal.active_screen().ok() != Some(crate::ghostty::ActiveScreen::Alternate) {
             return PaneScreens {
-                primary: handoff_primary_screen(&core),
+                primary: handoff_primary_screen(terminal),
                 alternate: None,
             };
         }
@@ -1388,18 +1387,30 @@ impl GhosttyPaneTerminal {
         ) {
             ansi.push_str(&cursor);
         }
-        let legacy_mode = terminal
-            .mode_get(crate::ghostty::MODE_ALTERNATE_SCREEN_LEGACY)
-            .unwrap_or(false);
-        // Mode 47 switches without erasing. It carries the cursor along, so the
-        // alternate one is saved here, and the primary one is taken from what
-        // the application saved when it entered the alternate screen.
-        terminal.write(b"\x1b7\x1b[?47l\x1b8");
-        let primary = handoff_primary_screen(&core);
-        core.terminal.write(b"\x1b[?47h\x1b8");
-        let _ = core
-            .terminal
-            .mode_set(crate::ghostty::MODE_ALTERNATE_SCREEN_LEGACY, legacy_mode);
+        // Only the active screen can be read. Mode 47 switches without erasing.
+        // The cursor is taken from what the application saved when it entered the
+        // alternate screen.
+        let read_primary = |terminal: &mut crate::ghostty::Terminal| {
+            terminal.write(b"\x1b[?47l\x1b8");
+            handoff_primary_screen(terminal)
+        };
+        // Switching here would overwrite the cursor the application saved, and it
+        // goes on if the handoff fails. A terminal in the middle of an escape
+        // sequence cannot be copied, and its scrollback matters more.
+        let primary = match terminal.copy_text_state() {
+            Ok(mut copy) => read_primary(&mut copy),
+            Err(_) => {
+                let legacy_mode = terminal
+                    .mode_get(crate::ghostty::MODE_ALTERNATE_SCREEN_LEGACY)
+                    .unwrap_or(false);
+                terminal.write(b"\x1b7");
+                let primary = read_primary(terminal);
+                terminal.write(b"\x1b[?47h\x1b8");
+                let _ =
+                    terminal.mode_set(crate::ghostty::MODE_ALTERNATE_SCREEN_LEGACY, legacy_mode);
+                primary
+            }
+        };
         PaneScreens { primary, alternate }
     }
 
@@ -1424,7 +1435,7 @@ impl GhosttyPaneTerminal {
         self.core
             .lock()
             .ok()
-            .and_then(|core| ghostty_recent_ansi(&core, lines, false).ok())
+            .and_then(|core| ghostty_recent_ansi(&core.terminal, lines, false).ok())
             .unwrap_or_default()
     }
 
@@ -1440,7 +1451,7 @@ impl GhosttyPaneTerminal {
         self.core
             .lock()
             .ok()
-            .and_then(|core| ghostty_recent_ansi(&core, lines, true).ok())
+            .and_then(|core| ghostty_recent_ansi(&core.terminal, lines, true).ok())
             .unwrap_or_default()
     }
 
@@ -1888,18 +1899,17 @@ fn ghostty_visible_text(core: &mut GhosttyPaneCore) -> Result<String, crate::gho
 }
 
 #[cfg(unix)]
-fn handoff_primary_screen(core: &GhosttyPaneCore) -> Option<PrimaryScreen> {
-    let ansi = ghostty_recent_ansi(core, usize::MAX, true).ok()?;
+fn handoff_primary_screen(terminal: &crate::ghostty::Terminal) -> Option<PrimaryScreen> {
+    let ansi = ghostty_recent_ansi(terminal, usize::MAX, true).ok()?;
     if ansi.trim().is_empty() {
         return None;
     }
-    let layout = core
-        .terminal
+    let layout = terminal
         .total_rows()
         .and_then(|total_rows| {
             Ok(PrimaryScreenLayout {
                 total_rows,
-                cursor_ansi: core.terminal.read_cursor_ansi()?,
+                cursor_ansi: terminal.read_cursor_ansi()?,
             })
         })
         .ok();
@@ -1998,19 +2008,18 @@ fn ghostty_recent_text_unwrapped(
 }
 
 fn ghostty_recent_ansi(
-    core: &GhosttyPaneCore,
+    terminal: &crate::ghostty::Terminal,
     lines: usize,
     unwrap: bool,
 ) -> Result<String, crate::ghostty::Error> {
-    let total_rows = core.terminal.total_rows()?;
-    let cols = core.terminal.cols()?;
+    let total_rows = terminal.total_rows()?;
+    let cols = terminal.cols()?;
     if total_rows == 0 || cols == 0 {
         return Ok(String::new());
     }
     let start = total_rows.saturating_sub(lines) as u32;
     let end = total_rows.saturating_sub(1) as u32;
-    core.terminal
-        .read_ansi_screen((0, start), (cols.saturating_sub(1), end), false, unwrap)
+    terminal.read_ansi_screen((0, start), (cols.saturating_sub(1), end), false, unwrap)
 }
 
 fn ghostty_restore_scroll_offset_from_bottom(
@@ -2928,6 +2937,31 @@ mod tests {
             assert!(source.visible_text().contains("q\n─"));
             assert_eq!(screen_state(&restored), screen_state(&source));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_handoff_that_fails_leaves_the_saved_cursor_alone() {
+        let output = b"$ editor\x1b[?1049h\x1b[3;4H\x1b[31m\x1b7\x1b[m\x1b[1;1Hready";
+        let source = handoff_test_terminal(6, output);
+        let untouched = handoff_test_terminal(6, output);
+        source.handoff_screens();
+        for pane in [&source, &untouched] {
+            pane.core.lock().unwrap().terminal.write(b"!\x1b8Z");
+        }
+        assert_eq!(screen_state(&source), screen_state(&untouched));
+        assert_eq!(source.visible_ansi(), untouched.visible_ansi());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_in_the_middle_of_a_sequence_keeps_its_scrollback() {
+        let lines: String = (0..200).map(|line| format!("line {line}\r\n")).collect();
+        let source =
+            handoff_test_terminal(6, format!("{lines}\x1b[?1049hediting\x1b[3").as_bytes());
+        let primary = source.handoff_screens().primary.expect("primary screen");
+        assert!(primary.ansi.contains("line 0\r\n"));
+        assert!(source.visible_text().contains("editing"));
     }
 
     #[test]

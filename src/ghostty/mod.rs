@@ -633,6 +633,61 @@ impl Terminal {
         Ok(terminal)
     }
 
+    /// A second terminal with the same screens, cursors and modes, but without
+    /// images and callbacks. Fails while an escape sequence is unfinished.
+    pub fn copy_text_state(&self) -> Result<Self, Error> {
+        struct Encoded(*mut u8, usize);
+        impl Drop for Encoded {
+            fn drop(&mut self) {
+                // SAFETY: the library allocated the buffer with its default allocator.
+                unsafe { ffi::ghostty_free(ptr::null(), self.0, self.1) }
+            }
+        }
+        struct Decoder(ffi::GhosttySnapshotDecoder);
+        impl Drop for Decoder {
+            fn drop(&mut self) {
+                // SAFETY: the handle is live and owned by this guard.
+                unsafe { ffi::ghostty_snapshot_decoder_free(self.0) }
+            }
+        }
+
+        let mut encoded = Encoded(ptr::null_mut(), 0);
+        let mut decoder = Decoder(ptr::null_mut());
+        let mut raw = ptr::null_mut();
+        let image_limit = 0u64;
+        // SAFETY: all out pointers are valid, the option is documented as a
+        // uint64_t, and the buffer outlives the decoder that reads it.
+        unsafe {
+            ffi::ghostty_snapshot_encode_alloc(
+                self.raw,
+                ptr::null(),
+                &mut encoded.0,
+                &mut encoded.1,
+            )
+            .into_result()?;
+            ffi::ghostty_snapshot_decoder_new_buf(
+                ptr::null(),
+                &mut decoder.0,
+                encoded.0,
+                encoded.1,
+            )
+            .into_result()?;
+            ffi::ghostty_snapshot_decoder_set(
+                decoder.0,
+                ffi::GhosttySnapshotDecoderOption_GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                (&image_limit as *const u64).cast(),
+            )
+            .into_result()?;
+            ffi::ghostty_snapshot_decoder_decode(decoder.0, &mut raw).into_result()?;
+        }
+        drop(decoder);
+        Ok(Self {
+            raw,
+            callbacks: Box::into_raw(Box::default()),
+            kitty_fingerprints: Default::default(),
+        })
+    }
+
     /// `T` must be the type the headers document for `option`.
     fn set_option<T>(
         &mut self,
