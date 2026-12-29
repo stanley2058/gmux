@@ -1528,11 +1528,12 @@ mod tests {
         let area = ratatui::layout::Rect::new(0, 0, width, height);
         let (buffer, cursor) =
             crate::server::render_stream::render_terminal_virtual(terminal, area);
+        let details = terminal.take_drawn_details();
         let shown = FrameData::from_ratatui_buffer_with_hyperlinks_and_decorations(
             &buffer,
             cursor,
-            &terminal.visible_hyperlinks(area),
-            &terminal.visible_decorations(area),
+            &details.hyperlinks,
+            &details.decorations,
         );
         (visible_columns(&shown), shown.cursor)
     }

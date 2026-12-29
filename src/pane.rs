@@ -37,8 +37,8 @@ mod terminal;
 
 use self::render_hold::HoldWatch;
 pub(crate) use self::shutdown::wait_for_pane_shutdowns;
+pub(crate) use self::terminal::{DrawnDetails, TerminalDirtyPatch, TerminalDirtyPatchOutcome};
 use self::terminal::{GhosttyPaneTerminal, PaneTerminal};
-pub(crate) use self::terminal::{TerminalDirtyPatch, TerminalDirtyPatchOutcome};
 pub use self::{
     state::PaneState,
     terminal::{InputState, ScrollMetrics, TerminalCursorState},
@@ -1211,11 +1211,8 @@ impl PaneRuntime {
         self.terminal.visible_hyperlinks(area)
     }
 
-    pub(crate) fn visible_decorations(
-        &self,
-        area: Rect,
-    ) -> Vec<((u16, u16), crate::protocol::CellDecorations)> {
-        self.terminal.visible_decorations(area)
+    pub(crate) fn take_drawn_details(&self) -> DrawnDetails {
+        self.terminal.take_drawn_details()
     }
 
     pub fn kitty_image_placements_with_data_filter<F>(

@@ -125,6 +125,7 @@ pub(crate) struct GhosttyPaneCore {
     /// Read it through [`GhosttyPaneCore::refresh_frame`].
     pub render_state: crate::ghostty::RenderState,
     render_hold: RenderHold,
+    drawn_details: DrawnDetails,
     pub kitty_keyboard: KittyKeyboardTracker,
     pub initial_default_foreground: Option<crate::ghostty::RgbColor>,
     pub initial_default_background: Option<crate::ghostty::RgbColor>,
@@ -298,11 +299,8 @@ impl PaneTerminal {
         self.ghostty.visible_hyperlinks(area)
     }
 
-    pub(crate) fn visible_decorations(
-        &self,
-        area: Rect,
-    ) -> Vec<((u16, u16), protocol::CellDecorations)> {
-        self.ghostty.visible_decorations(area)
+    pub(crate) fn take_drawn_details(&self) -> DrawnDetails {
+        self.ghostty.take_drawn_details()
     }
 
     pub fn kitty_image_placements_with_data_filter<F>(
@@ -428,6 +426,7 @@ impl GhosttyPaneTerminal {
                 terminal,
                 render_state,
                 render_hold: RenderHold::default(),
+                drawn_details: DrawnDetails::default(),
                 kitty_keyboard: KittyKeyboardTracker::default(),
                 initial_default_foreground,
                 initial_default_background,
@@ -1180,14 +1179,11 @@ impl GhosttyPaneTerminal {
             .unwrap_or_default()
     }
 
-    pub(crate) fn visible_decorations(
-        &self,
-        area: Rect,
-    ) -> Vec<((u16, u16), protocol::CellDecorations)> {
+    /// Takes what the last [`Self::render`] could not put into its buffer.
+    pub(crate) fn take_drawn_details(&self) -> DrawnDetails {
         self.core
             .lock()
-            .ok()
-            .and_then(|mut core| ghostty_visible_decorations(&mut core, area).ok())
+            .map(|mut core| std::mem::take(&mut core.drawn_details))
             .unwrap_or_default()
     }
 
@@ -1221,7 +1217,13 @@ impl GhosttyPaneTerminal {
         if core.refresh_frame().is_err() {
             return;
         }
-        let render_state = &mut core.render_state;
+        let GhosttyPaneCore {
+            terminal,
+            render_state,
+            drawn_details,
+            ..
+        } = &mut *core;
+        *drawn_details = DrawnDetails::default();
         crate::render_prof::duration_since("pane.render.update", update_started);
         let setup_started = crate::render_prof::timer();
         let colors = render_state.colors().ok();
@@ -1286,6 +1288,17 @@ impl GhosttyPaneTerminal {
                     cell.reset();
                     cell.set_symbol(symbol);
                     cell.set_style(cell_style.style);
+                    let position = (area.x + x, area.y + y);
+                    if let Some(decorations) = ghostty_cell_decorations(&basic.style) {
+                        drawn_details.decorations.push((position, decorations));
+                    }
+                    if basic.has_hyperlink {
+                        if let Ok(Some(uri)) = terminal.viewport_hyperlink_uri(x, y.into()) {
+                            drawn_details
+                                .hyperlinks
+                                .push((position, symbol.to_owned(), uri));
+                        }
+                    }
                     x += 1;
                 }
                 while x < area.width {
@@ -1346,7 +1359,20 @@ impl GhosttyPaneTerminal {
 }
 
 type VisibleHyperlinks = Vec<((u16, u16), String, String)>;
-type VisibleDecorations = Vec<((u16, u16), protocol::CellDecorations)>;
+
+/// Parts of a drawn frame that a ratatui buffer has no room for, by position.
+#[derive(Debug, Default)]
+pub(crate) struct DrawnDetails {
+    pub(crate) hyperlinks: Vec<((u16, u16), String, String)>,
+    pub(crate) decorations: Vec<((u16, u16), protocol::CellDecorations)>,
+}
+
+impl DrawnDetails {
+    pub(crate) fn append(&mut self, mut other: Self) {
+        self.hyperlinks.append(&mut other.hyperlinks);
+        self.decorations.append(&mut other.decorations);
+    }
+}
 
 fn ghostty_clear_render_dirty(render_state: &mut crate::ghostty::RenderState, area_height: u16) {
     let Ok(mut row_iterator) = crate::ghostty::RowIterator::new() else {
@@ -1547,47 +1573,23 @@ fn ghostty_visible_hyperlinks(
     Ok(links)
 }
 
-fn ghostty_visible_decorations(
-    core: &mut GhosttyPaneCore,
-    area: Rect,
-) -> Result<VisibleDecorations, crate::ghostty::Error> {
-    core.refresh_frame()?;
-    let render_state = &mut core.render_state;
-    let mut row_iterator = crate::ghostty::RowIterator::new()?;
-    let mut row_cells = crate::ghostty::RowCells::new()?;
-    let mut rows = render_state.populate_row_iterator(&mut row_iterator)?;
-    let mut decorations = Vec::new();
-    let mut y = 0u16;
-    while y < area.height && rows.next() {
-        let mut cells = rows.populate_cells(&mut row_cells)?;
-        let mut x = 0u16;
-        while x < area.width && cells.next() {
-            let basic = cells.basic_data().unwrap_or_default();
-            let underline_style = protocol::normalize_underline_style(basic.style.underline);
-            if underline_style != protocol::UNDERLINE_NONE
-                || basic.style.underline_color.is_some()
-                || basic.style.overline
-            {
-                decorations.push((
-                    (area.x + x, area.y + y),
-                    protocol::CellDecorations {
-                        underline_color: protocol::color_to_u32(
-                            basic
-                                .style
-                                .underline_color
-                                .map(ghostty_cell_color)
-                                .unwrap_or(Color::Reset),
-                        ),
-                        underline_style,
-                        overline: basic.style.overline,
-                    },
-                ));
-            }
-            x += 1;
-        }
-        y += 1;
-    }
-    Ok(decorations)
+fn ghostty_cell_decorations(
+    style: &crate::ghostty::CellStyle,
+) -> Option<protocol::CellDecorations> {
+    let underline_style = protocol::normalize_underline_style(style.underline);
+    (underline_style != protocol::UNDERLINE_NONE
+        || style.underline_color.is_some()
+        || style.overline)
+        .then(|| protocol::CellDecorations {
+            underline_color: protocol::color_to_u32(
+                style
+                    .underline_color
+                    .map(ghostty_cell_color)
+                    .unwrap_or(Color::Reset),
+            ),
+            underline_style,
+            overline: style.overline,
+        })
 }
 
 fn ghostty_visible_text(core: &mut GhosttyPaneCore) -> Result<String, crate::ghostty::Error> {
@@ -3788,7 +3790,7 @@ mod tests {
     }
 
     #[test]
-    fn visible_decorations_preserves_underline_shape_color_and_overline() {
+    fn drawn_decorations_preserve_underline_shape_color_and_overline() {
         let (tx, _rx) = mpsc::channel(4);
         let terminal = crate::ghostty::Terminal::new(20, 5, 0).unwrap();
         let pane = GhosttyPaneTerminal::new(terminal, tx).unwrap();
@@ -3798,7 +3800,12 @@ mod tests {
                 .write(b"\x1b[4:3m\x1b[58:2::17:34:51m\x1b[53mU");
         }
 
-        let decorations = pane.visible_decorations(Rect::new(0, 0, 20, 5));
+        let backend = ratatui::backend::TestBackend::new(20, 5);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| pane.render(frame, Rect::new(0, 0, 20, 5), false))
+            .unwrap();
+        let decorations = pane.take_drawn_details().decorations;
 
         assert_eq!(decorations.len(), 1);
         let (position, decoration) = decorations[0];

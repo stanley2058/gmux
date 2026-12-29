@@ -416,44 +416,23 @@ pub(crate) fn render_terminal_virtual(
     (buffer, cursor)
 }
 
-pub(crate) fn visible_hyperlinks(
+/// Collects what the render of the visible panes left out of its buffer.
+pub(crate) fn take_drawn_details(
     app_state: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
-) -> Vec<((u16, u16), String, String)> {
-    let Some(tab) = app_state.session().and_then(|session| session.active_tab()) else {
-        return Vec::new();
+) -> crate::pane::DrawnDetails {
+    let mut details = crate::pane::DrawnDetails::default();
+    let Some(ws_idx) = app_state.session_index() else {
+        return details;
     };
-
-    let mut links = Vec::new();
     for info in &app_state.view.pane_infos {
-        if let Some(runtime) = tab
-            .terminal_id(info.id)
-            .and_then(|terminal_id| terminal_runtimes.get(terminal_id))
+        if let Some(runtime) =
+            app_state.runtime_for_pane_in_session_at(terminal_runtimes, ws_idx, info.id)
         {
-            links.extend(runtime.visible_hyperlinks(info.inner_rect));
+            details.append(runtime.take_drawn_details());
         }
     }
-    links
-}
-
-pub(crate) fn visible_decorations(
-    app_state: &AppState,
-    terminal_runtimes: &TerminalRuntimeRegistry,
-) -> Vec<((u16, u16), crate::protocol::CellDecorations)> {
-    let Some(tab) = app_state.session().and_then(|session| session.active_tab()) else {
-        return Vec::new();
-    };
-
-    let mut decorations = Vec::new();
-    for info in &app_state.view.pane_infos {
-        if let Some(runtime) = tab
-            .terminal_id(info.id)
-            .and_then(|terminal_id| terminal_runtimes.get(terminal_id))
-        {
-            decorations.extend(runtime.visible_decorations(info.inner_rect));
-        }
-    }
-    decorations
+    details
 }
 
 pub(crate) fn focused_terminal_cursor(

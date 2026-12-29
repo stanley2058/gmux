@@ -2918,6 +2918,13 @@ impl HeadlessServer {
             && self.app.state.copy_mode.is_none()
             && self.app.state.context_menu.is_none()
             && self.app.state.toast.is_none()
+            // A patch would paint over popups that cover its pane.
+            && self
+                .app
+                .state
+                .session()
+                .and_then(|session| session.active_tab())
+                .is_none_or(|tab| tab.popup_panes.is_empty())
             && !self.app.full_redraw_pending
     }
 
@@ -2964,24 +2971,16 @@ impl HeadlessServer {
         let render_duration = debug_render_started.elapsed();
         crate::render_prof::duration_since("full_render.render_virtual", render_started);
         let debug_frame_build_started = Instant::now();
-        let hyperlinks_started = crate::render_prof::timer();
-        let hyperlinks = crate::server::render_stream::visible_hyperlinks(
+        let details = crate::server::render_stream::take_drawn_details(
             &self.app.state,
             &self.app.terminal_runtimes,
         );
-        crate::render_prof::duration_since("full_render.visible_hyperlinks", hyperlinks_started);
-        let decorations_started = crate::render_prof::timer();
-        let decorations = crate::server::render_stream::visible_decorations(
-            &self.app.state,
-            &self.app.terminal_runtimes,
-        );
-        crate::render_prof::duration_since("full_render.visible_decorations", decorations_started);
         let frame_started = crate::render_prof::timer();
         let frame = FrameData::from_ratatui_buffer_with_hyperlinks_and_decorations(
             &buffer,
             cursor,
-            &hyperlinks,
-            &decorations,
+            &details.hyperlinks,
+            &details.decorations,
         );
         crate::render_prof::duration_since("full_render.frame_build", frame_started);
         let frame_build_duration = debug_frame_build_started.elapsed();
@@ -3185,24 +3184,13 @@ impl HeadlessServer {
                         render_started,
                     );
                     let debug_frame_build_started = Instant::now();
-                    let hyperlinks_started = crate::render_prof::timer();
-                    let hyperlinks = runtime.visible_hyperlinks(area);
-                    crate::render_prof::duration_since(
-                        "full_render.visible_hyperlinks",
-                        hyperlinks_started,
-                    );
-                    let decorations_started = crate::render_prof::timer();
-                    let decorations = runtime.visible_decorations(area);
-                    crate::render_prof::duration_since(
-                        "full_render.visible_decorations",
-                        decorations_started,
-                    );
+                    let details = runtime.take_drawn_details();
                     let frame_started = crate::render_prof::timer();
                     let frame = FrameData::from_ratatui_buffer_with_hyperlinks_and_decorations(
                         &buffer,
                         cursor,
-                        &hyperlinks,
-                        &decorations,
+                        &details.hyperlinks,
+                        &details.decorations,
                     );
                     crate::render_prof::duration_since("full_render.frame_build", frame_started);
                     debug_context.render = ServerRenderDebug {
@@ -4662,19 +4650,15 @@ mod tests {
         let render_duration = debug_render_started.elapsed();
 
         let debug_frame_build_started = Instant::now();
-        let hyperlinks = crate::server::render_stream::visible_hyperlinks(
-            &server.app.state,
-            &server.app.terminal_runtimes,
-        );
-        let decorations = crate::server::render_stream::visible_decorations(
+        let details = crate::server::render_stream::take_drawn_details(
             &server.app.state,
             &server.app.terminal_runtimes,
         );
         let frame = FrameData::from_ratatui_buffer_with_hyperlinks_and_decorations(
             &buffer,
             cursor,
-            &hyperlinks,
-            &decorations,
+            &details.hyperlinks,
+            &details.decorations,
         );
         let snapshot = server.store_app_frame_snapshot(
             frame,
@@ -8215,6 +8199,33 @@ next_tab = ""
             full.cells().all(|cell| cell.hyperlink.is_none()),
             "full render should clear overwritten hyperlink cells"
         );
+    }
+
+    #[tokio::test]
+    async fn output_under_a_popup_is_never_patched_over_it() {
+        let (mut server, client_rx, pane_id) = retained_test_server(b"under");
+        let popup = crate::layout::PaneId::alloc();
+        let session = &mut server.app.state.sessions[0];
+        session.tabs[0].popup_panes.insert(
+            popup,
+            crate::workspace::PopupPaneState {
+                geometry: crate::workspace::PopupGeometry::default(),
+                previous_focus: pane_id,
+            },
+        );
+        server.render_and_stream();
+        let _ = client_rx
+            .recv_timeout(Duration::from_millis(100))
+            .expect("initial frame");
+
+        let runtime = server
+            .app
+            .state
+            .runtime_for_pane_in_session_at(&server.app.terminal_runtimes, 0, pane_id)
+            .expect("runtime");
+        runtime.test_process_pty_bytes(b"\rZ");
+
+        assert!(!server.render_retained_pty_update_and_stream());
     }
 
     #[tokio::test]
