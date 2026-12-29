@@ -248,6 +248,7 @@ gmux buffer list
 gmux buffer show
 gmux buffer set -b notes "some text"
 git diff | gmux buffer set -
+gmux buffer set -- "-text that starts with a dash"
 gmux buffer paste -b notes -t p_3
 gmux buffer delete -b notes
 ```
@@ -296,8 +297,11 @@ Use live handoff only when explicitly needed:
 
 ```bash
 gmux server live-handoff
+gmux --session work server live-handoff
 gmux server live-handoff --all-sessions
 ```
+
+It moves running panes to a new server. Attached clients exit and the user has to start `gmux` again.
 
 Back up `config.toml` and remove custom keybindings:
 
