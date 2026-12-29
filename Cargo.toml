@@ -2,11 +2,11 @@
 name = "gmux"
 version = "0.1.5"
 edition = "2021"
+rust-version = "1.92"
 build = "build.rs"
 description = "terminal multiplexer and session manager"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/stanley2058/gmux"
-homepage = "https://github.com/stanley2058/gmux"
 keywords = ["terminal", "tui", "multiplexer", "sessions"]
 categories = ["command-line-utilities"]
 include = ["src/**/*", "README.md", "LICENSE", "Cargo.toml"]

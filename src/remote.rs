@@ -536,11 +536,7 @@ fn resolve_install_source(
 }
 
 fn local_binary_can_seed_remote(platform: &RemotePlatform) -> bool {
-    if *platform != RemotePlatform::local() {
-        return false;
-    }
-
-    true
+    *platform == RemotePlatform::local()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
