@@ -45,12 +45,31 @@ impl App {
                 tracing::warn!("failed to queue clipboard write event");
             }
         }
-        if let Some(scan) = self.state.request_copy_search_scan.take() {
-            self.start_copy_search_scan(scan);
+        if let Some(key) = self.state.request_copy_search_scan.take() {
+            self.start_copy_search_scan(key);
         }
     }
 
-    fn start_copy_search_scan(&mut self, mut scan: Box<CopySearchScan>) {
+    /// Repeats a search on a thread that was too long for the main loop.
+    fn start_copy_search_scan(&mut self, key: CopySearchKey) {
+        let source = self
+            .state
+            .session_index()
+            .and_then(|ws_idx| {
+                self.state.runtime_for_pane_in_session_at(
+                    &self.terminal_runtimes,
+                    ws_idx,
+                    key.pane_id,
+                )
+            })
+            .map(|runtime| runtime.history_source());
+        let scan = source.and_then(|source| CopySearchScan::new(key, source).ok());
+        let (Some(mut scan), Some(pending)) = (scan, &self.state.copy_mode_search.pending) else {
+            self.state.copy_mode_search.pending = None;
+            return;
+        };
+        pending.adopt(&mut scan);
+        let mut scan = Box::new(scan);
         let tx = self.event_tx.clone();
         let spawned = std::thread::Builder::new()
             .name("gmux-copy-search".into())
@@ -823,7 +842,7 @@ impl AppState {
         }
 
         let mut scan = match CopySearchScan::new(key, source) {
-            Ok(scan) => Box::new(scan),
+            Ok(scan) => scan,
             Err(err) => {
                 self.copy_mode_search.clear_matches();
                 self.copy_mode_search.invalid_regex = Some(err.to_string());
@@ -835,7 +854,7 @@ impl AppState {
         let finished = scan.run_inline();
         self.copy_mode_search.pending = Some(pending);
         if finished {
-            self.finish_copy_search_scan(terminal_runtimes, *scan);
+            self.finish_copy_search_scan(terminal_runtimes, scan);
             return;
         }
         let same_query = self
@@ -846,7 +865,7 @@ impl AppState {
         if !same_query {
             self.copy_mode_search.clear_matches();
         }
-        self.request_copy_search_scan = Some(scan);
+        self.request_copy_search_scan = Some(scan.key);
     }
 
     /// Take over the matches of a scan and make the jumps that waited for it.

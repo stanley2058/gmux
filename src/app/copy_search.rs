@@ -92,6 +92,11 @@ impl PendingCopySearch {
         self.query == query
     }
 
+    /// Lets a new scan deliver the result this is waiting for.
+    pub(crate) fn adopt(&self, scan: &mut CopySearchScan) {
+        scan.cancelled = self.cancelled.clone();
+    }
+
     pub(crate) fn is_for_scan(&self, scan: &CopySearchScan) -> bool {
         Arc::ptr_eq(&self.cancelled, &scan.cancelled)
     }

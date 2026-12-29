@@ -3,9 +3,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::{Direction, Rect};
 use ratatui::style::Color;
 
-use crate::app::copy_search::{
-    CopySearchKey, CopySearchMatch, CopySearchScan, PendingCopySearch, SearchDirection,
-};
+use crate::app::copy_search::{CopySearchKey, CopySearchMatch, PendingCopySearch, SearchDirection};
 use crate::layout::{PaneId, PaneInfo, SplitBorder};
 use crate::selection::Selection;
 
@@ -1106,7 +1104,7 @@ pub struct AppState {
     /// handled by the outer App/event loop instead of directly from AppState.
     pub request_clipboard_write: Option<Vec<u8>>,
     /// Copy mode search too long for the main loop, to be finished on a thread.
-    pub(crate) request_copy_search_scan: Option<Box<CopySearchScan>>,
+    pub(crate) request_copy_search_scan: Option<CopySearchKey>,
     pub request_new_session_cwd: Option<std::path::PathBuf>,
     pub request_switch_session_name: Option<String>,
     pub request_navigator_session_candidates: Option<u64>,
