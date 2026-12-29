@@ -564,9 +564,7 @@ impl HeadlessServer {
                 // over the real one.
                 if latest_app_client(&self.clients).is_some()
                     && !self.is_recovering_from_panic()
-                    && self
-                        .app
-                        .without_ending_interrupted_hold(|app| app.ensure_default_session())
+                    && self.app.ensure_default_session()
                 {
                     needs_render = true;
                     needs_full_render = true;

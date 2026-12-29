@@ -1088,7 +1088,13 @@ impl App {
         Ok(())
     }
 
+    /// Opens a shell when there is no session. Nobody asked for that change, so
+    /// it never replaces a layout that is kept because its shells were killed.
     pub(crate) fn ensure_default_session(&mut self) -> bool {
+        self.without_ending_interrupted_hold(Self::create_missing_session)
+    }
+
+    fn create_missing_session(&mut self) -> bool {
         if self.state.has_session() || self.state.mode == Mode::Onboarding {
             return false;
         }

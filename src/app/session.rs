@@ -264,6 +264,22 @@ mod tests {
         assert_eq!(test.saved_panes(), Some(3));
     }
 
+    #[tokio::test]
+    async fn a_default_session_does_not_replace_the_one_that_was_killed() {
+        let mut test = TestApp::new("replaced", 3);
+        for pane_id in test.panes() {
+            test.kill(pane_id);
+        }
+        assert!(test.app.ensure_default_session());
+
+        test.app.finish_session_persistence();
+
+        assert_eq!(test.saved_panes(), Some(3));
+        for (_, runtime) in test.app.terminal_runtimes.drain() {
+            runtime.shutdown();
+        }
+    }
+
     #[test]
     fn closing_the_last_pane_clears_the_saved_session() {
         let mut test = TestApp::new("closed", 1);
