@@ -1873,7 +1873,7 @@ impl HeadlessServer {
         let others = self
             .clients
             .iter()
-            .filter(|(id, client)| **id != client_id && client.is_full_app_client())
+            .filter(|(id, client)| **id != client_id && client.is_attached())
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();
         for other in others {
@@ -2558,11 +2558,30 @@ impl HeadlessServer {
         changed
     }
 
+    /// Sends an alert to whoever is attached to the pane's terminal, or else to
+    /// the app client used last.
+    fn send_pane_alert(&mut self, pane_id: PaneId, message: ServerMessage) {
+        let attached = self
+            .app
+            .state
+            .session_tab_entries()
+            .find_map(|entry| entry.tab.terminal_id(pane_id))
+            .map(|terminal_id| terminal_attach_client_ids(&self.clients, &terminal_id.to_string()))
+            .unwrap_or_default();
+        if attached.is_empty() {
+            self.send_to_foreground_client(message);
+            return;
+        }
+        for client_id in attached {
+            self.send_to_client(client_id, message.clone());
+        }
+    }
+
     fn forward_pane_alert(&mut self, pane_id: PaneId, alert: &PaneAlert) {
         match alert {
             PaneAlert::Bell => {
                 if self.app.state.bell_config.host {
-                    self.send_to_foreground_client(ServerMessage::Bell);
+                    self.send_pane_alert(pane_id, ServerMessage::Bell);
                 }
             }
             PaneAlert::Notification { .. } => {
@@ -2570,10 +2589,8 @@ impl HeadlessServer {
                     return;
                 };
                 if let Some((title, text)) = self.app.state.toast_text_for_alert(pane_id, alert) {
-                    self.send_to_foreground_client(ServerMessage::Notify {
-                        kind,
-                        message: format!("{title}: {text}"),
-                    });
+                    let message = format!("{title}: {text}");
+                    self.send_pane_alert(pane_id, ServerMessage::Notify { kind, message });
                 }
             }
         }

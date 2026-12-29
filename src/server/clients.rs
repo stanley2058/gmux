@@ -248,6 +248,11 @@ impl ClientConnection {
         }
     }
 
+    /// Whether this client shows the app or a single terminal.
+    pub(crate) fn is_attached(&self) -> bool {
+        !self.pending_terminal_attach
+    }
+
     pub(crate) fn is_full_app_client(&self) -> bool {
         matches!(self.mode, ClientConnectionMode::App) && !self.pending_terminal_attach
     }

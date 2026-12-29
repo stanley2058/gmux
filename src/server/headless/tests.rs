@@ -3322,6 +3322,81 @@ fn read_only_client_can_detach_itself() {
     assert!(!user.was_told_to_detach());
 }
 
+/// Shows a terminal in a session and attaches client `id` directly to it.
+fn connect_terminal_client(
+    server: &mut HeadlessServer,
+    id: u64,
+) -> (crate::layout::PaneId, ConnectedClient) {
+    let terminal_id = crate::terminal::TerminalId::alloc();
+    let pane_id = show_terminal_in_a_session(server, &terminal_id);
+    let (writer, control, _render) = test_client_writer();
+    let mode = ClientConnectionMode::TerminalAttach {
+        terminal_id: terminal_id.to_string(),
+    };
+    server.clients.insert(
+        id,
+        ClientConnection::new_with_mode(
+            mode,
+            None,
+            (80, 24),
+            crate::kitty_graphics::HostCellSize::default(),
+            crate::terminal_theme::TerminalTheme::default(),
+            None,
+            id,
+            false,
+            Some(writer),
+        ),
+    );
+    let client = ConnectedClient {
+        id,
+        control,
+        _render,
+    };
+    (pane_id, client)
+}
+
+#[test]
+fn attaching_can_detach_a_client_of_a_single_terminal() {
+    let mut server = test_headless_server();
+    let (_, direct) = connect_terminal_client(&mut server, 1);
+    let options = crate::protocol::AttachOptions {
+        read_only: false,
+        detach_others: true,
+    };
+    let last = connect_client(&mut server, 2, (100, 30), options);
+
+    assert!(direct.was_told_to_detach());
+    assert!(!last.was_told_to_detach());
+    assert_eq!(server.clients.len(), 1);
+}
+
+#[test]
+fn a_client_of_a_single_terminal_hears_its_bell() {
+    let mut server = test_headless_server();
+    let app = connect_client(&mut server, 1, (100, 30), Default::default());
+    let (pane_id, direct) = connect_terminal_client(&mut server, 2);
+    let bells = |client: &ConnectedClient| {
+        std::iter::from_fn(|| client.control.recv_timeout(Duration::ZERO).ok())
+            .filter(|bytes| read_server_message(bytes.clone()) == ServerMessage::Bell)
+            .count()
+    };
+    let ring = |server: &mut HeadlessServer| {
+        server.handle_internal_event_with_forwarding(AppEvent::PaneAlert {
+            pane_id,
+            alert: PaneAlert::Bell,
+        });
+    };
+
+    ring(&mut server);
+    assert_eq!((bells(&app), bells(&direct)), (0, 1));
+
+    server.handle_server_event(ServerEvent::ClientDisconnected {
+        client_id: direct.id,
+    });
+    ring(&mut server);
+    assert_eq!(bells(&app), 1);
+}
+
 #[test]
 fn attaching_can_detach_the_other_clients() {
     let mut server = test_headless_server();
