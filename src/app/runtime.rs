@@ -84,6 +84,7 @@ impl App {
         }
         let _ = msg.respond_to.send(response);
         self.sync_prefix_input_source(previous_mode);
+        self.release_modifiers_after_mode_change(previous_mode);
         changed
     }
 
@@ -187,6 +188,7 @@ impl App {
             crate::raw_input::RawInputEvent::Unsupported => false,
         };
         self.sync_prefix_input_source(previous_mode);
+        self.release_modifiers_after_mode_change(previous_mode);
         self.shutdown_detached_terminal_runtimes();
         changed
     }

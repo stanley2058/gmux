@@ -754,6 +754,7 @@ impl App {
         let previous_mode = self.state.mode;
         self.handle_internal_event(event);
         self.sync_prefix_input_source(previous_mode);
+        self.release_modifiers_after_mode_change(previous_mode);
     }
 
     #[cfg(test)]
@@ -1399,6 +1400,7 @@ impl App {
                     {
                         result.visual_change = true;
                         self.sync_prefix_input_source(previous_mode);
+                        self.release_modifiers_after_mode_change(previous_mode);
                         continue;
                     }
 
@@ -1446,6 +1448,7 @@ impl App {
                 crate::raw_input::RawInputEvent::Unsupported => {}
             }
             self.sync_prefix_input_source(previous_mode);
+            self.release_modifiers_after_mode_change(previous_mode);
         }
         result
     }

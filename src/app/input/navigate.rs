@@ -125,6 +125,11 @@ impl App {
             return false;
         }
 
+        let pane = self
+            .state
+            .session()
+            .and_then(|session| session.focused_pane_id());
+        self.held_keys.press(&key, pane);
         self.send_to_synchronized_panes(|runtime| runtime.encode_terminal_key(key));
         self.state.mode = Mode::Terminal;
         true

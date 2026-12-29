@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
 
 use crate::{
     app::{App, Mode},
@@ -22,6 +22,17 @@ impl HeldKeys {
             self.0.remove(0);
         }
         self.0.push((identity(key.code), pane));
+    }
+
+    fn take_modifiers(&mut self) -> Vec<(KeyCode, PaneId)> {
+        let modifiers = self
+            .0
+            .extract_if(.., |(code, _)| is_state_key(*code))
+            .collect::<Vec<_>>();
+        modifiers
+            .into_iter()
+            .filter_map(|(code, pane)| Some((code, pane?)))
+            .collect()
     }
 
     fn take(&mut self, key: &TerminalKey) -> Option<Option<PaneId>> {
@@ -97,6 +108,20 @@ impl App {
             })
     }
 
+    /// Outside terminal mode the outer terminal stops reporting modifiers, so
+    /// the panes that saw one pressed would never see it released.
+    pub(crate) fn release_modifiers_after_mode_change(&mut self, previous_mode: Mode) {
+        if previous_mode != Mode::Terminal || self.state.mode == Mode::Terminal {
+            return;
+        }
+        for (code, pane) in self.held_keys.take_modifiers() {
+            let release =
+                TerminalKey::new(code, KeyModifiers::empty()).with_kind(KeyEventKind::Release);
+            self.send_to_synchronized_panes(|runtime| runtime.encode_terminal_key(release));
+            self.send_key_unnoticed(pane, release);
+        }
+    }
+
     fn send_key_unnoticed(&self, pane: PaneId, key: TerminalKey) -> Option<String> {
         let runtime = self.state.runtime_for_pane(&self.terminal_runtimes, pane)?;
         let bytes = runtime.encode_terminal_key(key);
@@ -140,6 +165,29 @@ mod tests {
             all.extend_from_slice(&bytes);
         }
         all.escape_ascii().to_string()
+    }
+
+    #[tokio::test]
+    async fn modifier_is_released_when_the_prefix_ends_its_reports() {
+        let (mut app, mut rx) = app_with_pane(b"\x1b[>11u");
+        app.route_client_input(b"\x1b[57442;5u".to_vec());
+        assert_eq!(received(&mut rx), "\\x1b[57442;5u");
+
+        app.route_client_input(b"\x1b[98;5u".to_vec());
+        assert_eq!(app.state.mode, Mode::Prefix);
+        assert_eq!(received(&mut rx), "\\x1b[57442;1:3u");
+        app.route_client_input(b"\x1b[57442;1:3u".to_vec());
+        assert_eq!(received(&mut rx), "");
+    }
+
+    #[tokio::test]
+    async fn prefix_sent_to_the_pane_is_released_there() {
+        let (mut app, mut rx) = app_with_pane(b"\x1b[>3u");
+        for _ in 0..2 {
+            app.route_client_input(b"\x1b[98;5u".to_vec());
+            app.route_client_input(b"\x1b[98;5:3u".to_vec());
+        }
+        assert_eq!(received(&mut rx), "\\x1b[98;5u\\x1b[98;5:3u");
     }
 
     #[tokio::test]
