@@ -139,5 +139,10 @@ fn main() {
         println!("cargo:rustc-link-arg={}", static_lib.display());
     } else {
         println!("cargo:rustc-link-lib=static=ghostty-vt");
+        // Release binaries keep line tables for backtraces. Compressing them saves more than
+        // half of the file, and the standard library can read them.
+        if env::var("PROFILE").as_deref() == Ok("release") {
+            println!("cargo:rustc-link-arg-bins=-Wl,--compress-debug-sections=zlib");
+        }
     }
 }

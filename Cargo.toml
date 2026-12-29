@@ -38,3 +38,10 @@ unicode-width = "0.2"
 [features]
 default = []
 self-update = []
+
+# Panics must unwind: the server catches them to keep other panes and clients alive.
+[profile.release]
+codegen-units = 1
+debug = "line-tables-only"
+lto = "thin"
+panic = "unwind"
