@@ -31,8 +31,8 @@ test: test-fast test-integration
 test-one filter:
     cargo test --locked "{{filter}}"
 
-# Stress the VT parser with random output. Its safety checks abort on a broken invariant.
 # An abort names no seed: rerun with GMUX_FUZZ_VERBOSE=1, then GMUX_FUZZ_SEED=<seed> and 1 case.
+# Stress the VT parser with random output. Its safety checks abort on a broken invariant.
 stress-vt cases="20000":
     GMUX_FUZZ_CASES="{{cases}}" cargo test --release --locked --bin gmux random_output_and_resizes_keep_the_pane_usable -- --nocapture
 
