@@ -49,6 +49,27 @@ impl TerminalRuntimeRegistry {
         }
     }
 
+    /// Stops all these panes at once, since each may need a while to write its
+    /// input. The caller has to resume every pane if one fails.
+    #[cfg(unix)]
+    pub(crate) fn pause_for_handoff(
+        &self,
+        terminal_ids: &[TerminalId],
+        timeout: std::time::Duration,
+    ) -> std::io::Result<()> {
+        let deadline = std::time::Instant::now() + timeout;
+        let starts: Vec<_> = terminal_ids
+            .iter()
+            .filter_map(|id| self.runtimes.get(id))
+            .map(|runtime| runtime.start_handoff())
+            .collect();
+        // Waits for all of them, because a busy pane cannot be resumed yet.
+        starts
+            .into_iter()
+            .map(|start| start?.wait(deadline))
+            .fold(Ok(()), std::io::Result::and)
+    }
+
     #[cfg(unix)]
     pub(crate) fn assume_handoff_ownership(&mut self) {
         for runtime in self.runtimes.values_mut() {

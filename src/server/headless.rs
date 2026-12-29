@@ -917,15 +917,18 @@ impl HeadlessServer {
         self.disconnect_all_clients_for_handoff();
         self.client_acceptor.set_rejecting(true);
 
-        let mut paused_terminal_ids = Vec::new();
-        for terminal_id in pane_by_terminal.keys() {
-            if let Some(runtime) = self.app.terminal_runtimes.get(terminal_id) {
-                if let Err(err) = runtime.pause_handoff_reader(HANDOFF_PAUSE_TIMEOUT) {
-                    self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
-                    return Err(err);
-                }
-                paused_terminal_ids.push(terminal_id.clone());
-            }
+        let paused_terminal_ids: Vec<_> = pane_by_terminal
+            .keys()
+            .filter(|terminal_id| self.app.terminal_runtimes.get(terminal_id).is_some())
+            .cloned()
+            .collect();
+        let paused = self
+            .app
+            .terminal_runtimes
+            .pause_for_handoff(&paused_terminal_ids, HANDOFF_PAUSE_TIMEOUT);
+        if let Err(err) = paused {
+            self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
+            return Err(err);
         }
 
         self.app.state.collapse_to_single_session();

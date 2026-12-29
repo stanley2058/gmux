@@ -124,6 +124,28 @@ pub(crate) struct PtyIoActorHandle {
     controls: Arc<Mutex<SharedPtyControls>>,
 }
 
+/// An actor that is writing its last input before a handoff.
+pub(crate) struct HandoffStart(std_mpsc::Receiver<std::io::Result<()>>);
+
+impl HandoffStart {
+    #[cfg(test)]
+    pub(crate) fn finished() -> Self {
+        let (reply_tx, reply_rx) = std_mpsc::channel();
+        let _ = reply_tx.send(Ok(()));
+        Self(reply_rx)
+    }
+
+    pub(crate) fn wait(self, deadline: Instant) -> std::io::Result<()> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        self.0.recv_timeout(remaining).unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out waiting for PTY actor to quiesce",
+            ))
+        })
+    }
+}
+
 impl PtyIoActorHandle {
     /// Queues all of `bytes`, waiting while the program is far behind.
     pub(crate) async fn write_user_input(
@@ -193,7 +215,8 @@ impl PtyIoActorHandle {
         self.wake_actor();
     }
 
-    pub(crate) fn begin_handoff(&self, timeout: Duration) -> std::io::Result<()> {
+    /// Writes what was accepted, then stops. Roll back if this or the wait fails.
+    pub(crate) fn start_handoff(&self) -> std::io::Result<HandoffStart> {
         let (reply_tx, reply_rx) = std_mpsc::channel();
         // Closed first, so the actor writes everything that was accepted.
         self.user_writes.set_accepting(false);
@@ -201,20 +224,17 @@ impl PtyIoActorHandle {
             .send(PtyIoControlCommand::BeginHandoff(reply_tx))
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pty actor closed"))?;
         self.wake_actor();
-        match reply_rx.recv_timeout(timeout) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => {
-                let _ = self.rollback_handoff();
-                Err(err)
-            }
-            Err(_) => {
-                let _ = self.rollback_handoff();
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "timed out waiting for PTY actor to quiesce",
-                ))
-            }
+        Ok(HandoffStart(reply_rx))
+    }
+
+    pub(crate) fn begin_handoff(&self, timeout: Duration) -> std::io::Result<()> {
+        let result = self
+            .start_handoff()
+            .and_then(|start| start.wait(Instant::now() + timeout));
+        if result.is_err() {
+            let _ = self.rollback_handoff();
         }
+        result
     }
 
     pub(crate) fn duplicate_for_handoff(&self) -> std::io::Result<RawFd> {
@@ -1380,6 +1400,24 @@ mod tests {
             .expect("replies are dropped");
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn stuck_panes_do_not_add_up_in_a_handoff() {
+        let actors: Vec<_> = (0..4).map(|_| actor_with_unread_replies()).collect();
+        let deadline = Instant::now() + 2 * HANDOFF_DRAIN_TIMEOUT;
+        let starts: Vec<_> = actors
+            .iter()
+            .map(|(handle, _)| handle.start_handoff().expect("handoff starts"))
+            .collect();
+
+        for start in starts {
+            start.wait(deadline).expect("replies are dropped");
+        }
+
+        for (handle, _slave) in actors {
+            handle.shutdown();
+        }
     }
 
     #[test]

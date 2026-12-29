@@ -41,8 +41,8 @@ impl TerminalRuntime {
     }
 
     #[cfg(unix)]
-    pub fn pause_handoff_reader(&self, timeout: std::time::Duration) -> std::io::Result<()> {
-        self.0.pause_handoff_reader(timeout)
+    pub(crate) fn start_handoff(&self) -> std::io::Result<crate::pty::actor::HandoffStart> {
+        self.0.start_handoff()
     }
 
     #[cfg(unix)]

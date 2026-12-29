@@ -323,11 +323,11 @@ impl PaneRuntimeIo {
     }
 
     #[cfg(unix)]
-    fn begin_handoff(&self, timeout: std::time::Duration) -> std::io::Result<()> {
+    fn start_handoff(&self) -> std::io::Result<crate::pty::actor::HandoffStart> {
         match self {
-            PaneRuntimeIo::Actor(actor) => actor.begin_handoff(timeout),
+            PaneRuntimeIo::Actor(actor) => actor.start_handoff(),
             #[cfg(test)]
-            PaneRuntimeIo::TestChannel { .. } => Ok(()),
+            PaneRuntimeIo::TestChannel { .. } => Ok(crate::pty::actor::HandoffStart::finished()),
         }
     }
 
@@ -654,8 +654,8 @@ impl PaneRuntime {
     }
 
     #[cfg(unix)]
-    pub fn pause_handoff_reader(&self, timeout: std::time::Duration) -> std::io::Result<()> {
-        self.io.begin_handoff(timeout)
+    pub(crate) fn start_handoff(&self) -> std::io::Result<crate::pty::actor::HandoffStart> {
+        self.io.start_handoff()
     }
 
     #[cfg(unix)]
