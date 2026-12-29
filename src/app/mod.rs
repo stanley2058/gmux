@@ -382,6 +382,8 @@ impl App {
         let render_notify = Arc::new(Notify::new());
         let render_dirty = Arc::new(AtomicBool::new(false));
 
+        let pane_term = crate::pane::resolve_pane_term(&config.terminal.term);
+
         // Try to restore previous session
         let mut restored_terminals = std::collections::HashMap::new();
         let mut restored_terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
@@ -401,7 +403,7 @@ impl App {
                     scrollback_limit_bytes: config.advanced.scrollback_limit_bytes,
                     default_shell: &config.terminal.default_shell,
                     shell_mode: config.terminal.shell_mode,
-                    pane_term: &config.terminal.term,
+                    pane_term: &pane_term,
                     restore_processes: config.terminal.restore_processes,
                 },
                 event_tx.clone(),
@@ -545,7 +547,7 @@ impl App {
                 .experimental
                 .switch_ascii_input_source_in_prefix,
             kitty_graphics_enabled: config.experimental.kitty_graphics,
-            pane_term: config.terminal.term.clone(),
+            pane_term,
             terminal_editor: config.terminal.editor.clone(),
             terminal_pager: config.terminal.pager.clone(),
             default_shell: config.terminal.default_shell.clone(),
@@ -647,7 +649,7 @@ impl App {
             config.advanced.scrollback_limit_bytes,
             &config.terminal.default_shell,
             config.terminal.shell_mode,
-            &config.terminal.term,
+            &app.state.pane_term,
             imports,
             app.event_tx.clone(),
             app.render_notify.clone(),
@@ -1172,7 +1174,7 @@ impl App {
         }
 
         if !invalid_section("terminal") {
-            self.state.pane_term = config.terminal.term.clone();
+            self.state.pane_term = crate::pane::resolve_pane_term(&config.terminal.term);
             self.state.terminal_editor = config.terminal.editor.clone();
             self.state.terminal_pager = config.terminal.pager.clone();
             self.state.default_shell = config.terminal.default_shell.clone();

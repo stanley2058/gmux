@@ -88,10 +88,10 @@ const DEFAULT_CONFIG: &str = r##"# gmux configuration
 # green = "#a6e3a1"
 
 [terminal]
-# TERM advertised to pane applications. Default is "xterm-ghostty" because
-# panes are rendered by Gmux's Ghostty-based terminal layer. If a server lacks
-# xterm-ghostty terminfo, set this to "xterm-256color".
-# term = "xterm-ghostty"
+# TERM advertised to pane applications. Empty means "xterm-ghostty", because
+# panes are rendered by Gmux's Ghostty-based terminal layer. If the server has no
+# terminfo entry for it, panes get "xterm-256color" instead.
+# term = ""
 
 # Commands used for scrollback snapshots. Empty means $EDITOR/$PAGER, then fallback.
 # editor = ""

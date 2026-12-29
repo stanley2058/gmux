@@ -128,15 +128,11 @@ pub enum ShellModeConfig {
 
 pub const DEFAULT_TERMINAL_TERM: &str = "xterm-ghostty";
 
-pub fn default_terminal_term() -> String {
-    DEFAULT_TERMINAL_TERM.to_string()
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct TerminalConfig {
-    /// TERM advertised to pane applications. Default: "xterm-ghostty".
-    #[serde(default = "default_terminal_term")]
+    /// TERM advertised to pane applications. Empty means "xterm-ghostty", or
+    /// "xterm-256color" where that terminfo entry is missing.
     pub term: String,
     /// Command used to edit scrollback snapshots. Empty means EDITOR, then vi.
     pub editor: String,
@@ -155,7 +151,7 @@ pub struct TerminalConfig {
 impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
-            term: default_terminal_term(),
+            term: String::new(),
             editor: String::new(),
             pager: String::new(),
             default_shell: String::new(),
@@ -800,7 +796,7 @@ mod tests {
     #[test]
     fn terminal_default_shell_defaults_empty_and_parses() {
         let default_config = Config::default();
-        assert_eq!(default_config.terminal.term, DEFAULT_TERMINAL_TERM);
+        assert!(default_config.terminal.term.is_empty());
         assert!(default_config.terminal.default_shell.is_empty());
         assert_eq!(default_config.terminal.shell_mode, ShellModeConfig::Auto);
 

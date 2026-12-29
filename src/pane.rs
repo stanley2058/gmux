@@ -25,6 +25,7 @@ use crate::pty::actor::{
 };
 
 mod compression;
+mod environment;
 mod foreground;
 mod input;
 mod kitty_keyboard;
@@ -33,6 +34,8 @@ mod shutdown;
 mod state;
 mod terminal;
 
+pub(crate) use self::environment::resolve_pane_term;
+use self::environment::{apply_pane_terminal_env, normalized_pane_term};
 pub(crate) use self::shutdown::wait_for_pane_shutdowns;
 use self::terminal::{GhosttyPaneTerminal, PaneTerminal};
 pub(crate) use self::terminal::{TerminalDirtyPatch, TerminalDirtyPatchOutcome};
@@ -43,25 +46,6 @@ pub use self::{
 
 const PANE_TERM: &str = crate::config::DEFAULT_TERMINAL_TERM;
 const CHILD_WATCHER_STACK_BYTES: usize = 256 * 1024;
-const PANE_COLORTERM: &str = "truecolor";
-
-fn normalized_pane_term(term: &str) -> &str {
-    let trimmed = term.trim();
-    if trimmed.is_empty() {
-        PANE_TERM
-    } else {
-        trimmed
-    }
-}
-
-fn apply_pane_terminal_env(cmd: &mut CommandBuilder, term: &str) {
-    // Each pane is rendered by gmux's own terminal layer, not the outer terminal
-    // that launched the app. Advertising the inherited TERM leaks the host terminal
-    // identity into shells and across SSH, which breaks redraw and cursor movement
-    // when the remote side lacks matching terminfo entries.
-    cmd.env("TERM", normalized_pane_term(term));
-    cmd.env("COLORTERM", PANE_COLORTERM);
-}
 
 #[derive(Clone, Copy, Default)]
 struct SpawnInitialState<'a> {
