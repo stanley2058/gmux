@@ -7,6 +7,7 @@ use ratatui::{
 };
 
 use super::widgets::{panel_contrast_fg, render_panel_shell};
+use crate::app::copy_search::SearchDirection;
 use crate::app::AppState;
 
 fn prefix_rhs_label(bindings: &crate::config::ActionKeybinds) -> String {
@@ -74,7 +75,13 @@ pub(super) fn render_copy_mode_overlay(app: &AppState, frame: &mut Frame, area: 
         Line::from(vec![
             Span::styled(" COPY ", mode_style),
             Span::raw(" "),
-            Span::styled("/", key),
+            Span::styled(
+                match app.copy_mode_search.prompt_direction {
+                    SearchDirection::Forward => "/",
+                    SearchDirection::Backward => "?",
+                },
+                key,
+            ),
             Span::raw(app.copy_mode_search.query.as_str()),
             Span::styled("  enter search  esc cancel", dim),
         ])
@@ -83,7 +90,7 @@ pub(super) fn render_copy_mode_overlay(app: &AppState, frame: &mut Frame, area: 
             Span::styled(" COPY ", mode_style),
             Span::raw(" "),
             Span::styled("invalid regex", Style::default().fg(app.palette.red)),
-            Span::styled("  / search  q/esc exit", dim),
+            Span::styled("  / ? search  q/esc exit", dim),
         ])
     } else {
         let select = if app
@@ -99,7 +106,7 @@ pub(super) fn render_copy_mode_overlay(app: &AppState, frame: &mut Frame, area: 
             Span::raw(" "),
             Span::styled("h/j/k/l w/b/e { }", key),
             Span::styled(" move  ", dim),
-            Span::styled("/ n/N", key),
+            Span::styled("/ ? n/N", key),
             Span::styled(" search  ", dim),
             Span::styled("v/space ctrl+v", key),
             Span::styled(format!(" {select}  "), dim),

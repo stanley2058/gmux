@@ -44,6 +44,7 @@ impl App {
         if let Some(runtime) = self.lookup_runtime_sender(input.ws_idx, input.pane_id) {
             match runtime.try_send_bytes(input.bytes) {
                 Ok(()) => {
+                    self.send_to_synchronized_panes(|runtime| runtime.encode_terminal_key(key));
                     self.arm_input_render_bypass(input.pane_id);
                     return TerminalInputDispatch::Forwarded {
                         terminal_id: input.terminal_id,
@@ -57,6 +58,38 @@ impl App {
             }
         }
         TerminalInputDispatch::Ignored
+    }
+
+    /// Repeat keyboard input for the other panes of a synchronized tab. Never
+    /// waits, so a stuck program loses input instead of blocking the rest.
+    pub(crate) fn send_to_synchronized_panes(
+        &self,
+        encode: impl Fn(&crate::terminal::TerminalRuntime) -> Vec<u8>,
+    ) {
+        let Some(tab) = self
+            .state
+            .session()
+            .and_then(|session| session.active_tab())
+            .filter(|tab| tab.synchronized)
+        else {
+            return;
+        };
+        for pane_id in tab.synchronized_pane_ids() {
+            let Some(runtime) = tab
+                .terminal_id(pane_id)
+                .and_then(|terminal_id| self.terminal_runtimes.get(terminal_id))
+            else {
+                continue;
+            };
+            let bytes = encode(runtime);
+            if bytes.is_empty() {
+                continue;
+            }
+            runtime.scroll_reset();
+            if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
+                warn!(pane = pane_id.raw(), err = %err, "failed to send synchronized input");
+            }
+        }
     }
 
     fn prepare_terminal_key_forward(&mut self, key: TerminalKey) -> PreparedTerminalInput {
@@ -235,6 +268,7 @@ impl App {
         };
         if let Some(runtime) = self.lookup_runtime_sender(input.ws_idx, input.pane_id) {
             if runtime.send_bytes(input.bytes).await.is_ok() {
+                self.send_to_synchronized_panes(|runtime| runtime.encode_terminal_key(key));
                 self.arm_input_render_bypass(input.pane_id);
             }
         }

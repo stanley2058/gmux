@@ -24,6 +24,7 @@ pub(crate) struct HoverState {
     global_menu: usize,
     context_menu: Option<usize>,
     navigator: (usize, usize),
+    paste_buffers: super::paste_buffers::PasteBufferPicker,
 }
 
 impl AppState {
@@ -32,6 +33,7 @@ impl AppState {
             global_menu: self.global_menu.highlighted,
             context_menu: self.context_menu.as_ref().map(|menu| menu.list.highlighted),
             navigator: (self.navigator.selected, self.navigator.scroll),
+            paste_buffers: self.paste_buffer_picker,
         }
     }
 }
@@ -95,6 +97,11 @@ impl App {
                 }
                 _ => {}
             }
+            return true;
+        }
+
+        if self.state.mode == Mode::PasteBuffers {
+            self.handle_paste_buffer_mouse(mouse);
             return true;
         }
 

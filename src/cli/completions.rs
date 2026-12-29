@@ -1,7 +1,7 @@
 use crate::api::client::{ApiClient, ConnectionTarget};
-use crate::api::schema::{Method, PaneListParams, Request, TabListParams};
+use crate::api::schema::{EmptyParams, Method, PaneListParams, Request, TabListParams};
 
-use super::spec::{self, OptionSpec, ValueKind};
+use super::spec::{self, OptionSpec, PublicCommandSpec, ValueKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompletionShell {
@@ -28,17 +28,6 @@ impl CompletionCandidate {
         Self::new(format!("{prefix}{}", self.value), self.description.clone())
     }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TargetKind {
-    Session,
-    Pane,
-    Tab,
-    Terminal,
-}
-
-type NestedCompleter =
-    fn(&str, &[String], &CompletionContext, usize, usize, &str) -> Vec<CompletionCandidate>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CompletionContext {
@@ -80,11 +69,6 @@ pub(super) fn run_completions_command(args: &[String]) -> std::io::Result<i32> {
             }));
         }
         _ => {}
-    }
-
-    if super::is_help_request(args) {
-        print_completions_help();
-        return Ok(0);
     }
 
     let Some(shell) = args.first().map(String::as_str) else {
@@ -159,7 +143,7 @@ fn parse_shell(value: &str) -> Option<CompletionShell> {
 }
 
 fn print_completions_help() {
-    eprintln!("usage: gmux completions <bash|zsh|fish>");
+    super::print_usage("completions");
 }
 
 fn render_completion(shell: CompletionShell) -> &'static str {
@@ -232,153 +216,120 @@ fn complete_words(
     };
     let context = CompletionContext::from_words(&words, current_index);
 
-    if let Some(candidates) = complete_equals_value(current, &words, &context) {
-        return filtered(current, candidates);
-    }
-    if let Some(flag) = previous_word(&words, current_index) {
-        if let Some(candidates) = complete_flag_value(flag, &words, &context) {
-            return filtered(current, candidates);
+    let candidates = match command_at(&words[..current_index]) {
+        Some((command_index, _)) => {
+            let before = without_session_option(&words[command_index..current_index]);
+            complete_command(current, &before, &context)
         }
-    }
-
-    let Some((command_index, command)) = command_at(&words) else {
-        return filtered(current, top_or_global_candidates(current));
-    };
-
-    if command_index == current_index && !is_top_level_command(command) {
-        return filtered(current, top_or_global_candidates(current));
-    }
-
-    let candidates = match command {
-        "completions" | "completion" => {
-            if current.starts_with('-') {
-                command_global_option_candidates()
-            } else {
-                shell_candidates()
+        None => match words[..current_index].last().map(String::as_str) {
+            Some(flag) if global_option_takes_value(flag) => {
+                option_value_candidates(spec::GLOBAL_OPTIONS, flag, &context)
             }
-        }
-        "session" => complete_nested_command(
-            current,
-            &words,
-            &context,
-            current_index,
-            command_index,
-            session_command_candidates(),
-            complete_session_subcommand,
-        ),
-        "server" => complete_nested_command(
-            current,
-            &words,
-            &context,
-            current_index,
-            command_index,
-            server_command_candidates(),
-            complete_server_subcommand,
-        ),
-        "tab" => complete_nested_command(
-            current,
-            &words,
-            &context,
-            current_index,
-            command_index,
-            tab_command_candidates(),
-            complete_tab_subcommand,
-        ),
-        "pane" => complete_nested_command(
-            current,
-            &words,
-            &context,
-            current_index,
-            command_index,
-            pane_command_candidates(),
-            complete_pane_subcommand,
-        ),
-        "wait" => complete_nested_command(
-            current,
-            &words,
-            &context,
-            current_index,
-            command_index,
-            wait_command_candidates(),
-            complete_wait_subcommand,
-        ),
-        "terminal" => complete_nested_command(
-            current,
-            &words,
-            &context,
-            current_index,
-            command_index,
-            terminal_command_candidates(),
-            complete_terminal_subcommand,
-        ),
-        "config" => complete_nested_command(
-            current,
-            &words,
-            &context,
-            current_index,
-            command_index,
-            config_command_candidates(),
-            complete_config_subcommand,
-        ),
-        "status" => complete_status(current, &words, current_index, command_index),
-        "new" => options_if_option(current, spec::SESSION_NAME_OPTIONS),
-        "attach" => options_if_option(current, spec::SESSION_TARGET_OPTIONS),
-        "kill-session" => options_if_option(current, spec::KILL_SESSION_OPTIONS),
-        "ls" => options_if_option(current, spec::JSON_OPTIONS),
-        "list-tabs" | "detach" => options_if_option(current, &[]),
-        "new-tab" => options_if_option(current, spec::NEW_TAB_OPTIONS),
-        "select-tab" | "kill-tab" => complete_alias_target_or_options(
-            current,
-            &words,
-            &context,
-            current_index,
-            command_index,
-            TargetKind::Tab,
-            spec::TAB_TARGET_OPTIONS,
-        ),
-        "rename-tab" => complete_alias_target_or_options(
-            current,
-            &words,
-            &context,
-            current_index,
-            command_index,
-            TargetKind::Tab,
-            spec::TAB_TARGET_OPTIONS,
-        ),
-        "capture-pane" => options_if_option(current, spec::CAPTURE_PANE_OPTIONS),
-        "select-pane" | "kill-pane" => complete_alias_target_or_options(
-            current,
-            &words,
-            &context,
-            current_index,
-            command_index,
-            TargetKind::Pane,
-            spec::SELECT_PANE_OPTIONS,
-        ),
-        "resize-pane" => options_if_option(current, spec::RESIZE_PANE_OPTIONS),
-        "send-text" => options_if_option(current, spec::PANE_TARGET_OPTIONS),
-        "send-keys" => {
-            let mut candidates = options_if_option(current, spec::PANE_TARGET_OPTIONS);
-            if !current.starts_with('-')
-                && has_non_option_after(&words, command_index + 1, current_index)
-            {
-                candidates.extend(key_candidates());
-            }
-            candidates
-        }
-        "split-pane" => complete_alias_target_or_options(
-            current,
-            &words,
-            &context,
-            current_index,
-            command_index,
-            TargetKind::Pane,
-            spec::SPLIT_PANE_OPTIONS,
-        ),
-        _ => top_or_global_candidates(current),
+            _ => complete_equals_value(current, spec::GLOBAL_OPTIONS, &context)
+                .unwrap_or_else(|| top_or_global_candidates(current)),
+        },
     };
-
     filtered(current, candidates)
+}
+
+/// Candidates for the word after `before`, which starts with a command.
+fn complete_command(
+    current: &str,
+    before: &[String],
+    context: &CompletionContext,
+) -> Vec<CompletionCandidate> {
+    if before.last().is_some_and(|word| word == "--session") {
+        return value_kind_candidates(ValueKind::Session, context);
+    }
+    let Some((command, path_len)) = spec::resolve(before) else {
+        return Vec::new();
+    };
+    let position = match position_in_command(command, &before[path_len..]) {
+        Position::OptionValue(option) => {
+            return option_value_candidates(command.options, option, context)
+        }
+        Position::Rest => {
+            return command
+                .rest
+                .map(|kind| value_kind_candidates(kind, context))
+                .unwrap_or_default()
+        }
+        Position::Positional(position) => position,
+    };
+    if let Some(candidates) = complete_equals_value(current, command.options, context)
+        .or_else(|| complete_equals_value(current, spec::COMMAND_GLOBAL_OPTIONS, context))
+    {
+        return candidates;
+    }
+    if current.starts_with('-') {
+        return option_and_global_candidates(command.options);
+    }
+
+    let subcommands = spec::subcommand_list(command);
+    if !subcommands.is_empty() {
+        let mut candidates = match position {
+            0 => command_spec_candidates(subcommands),
+            _ => Vec::new(),
+        };
+        if current.is_empty() {
+            candidates.extend(option_candidates(command.options));
+        }
+        return candidates;
+    }
+    let kind = command.args.get(position).copied().or(command.rest);
+    let mut candidates = kind
+        .map(|kind| value_kind_candidates(kind, context))
+        .unwrap_or_default();
+    // Native commands need their positionals, tmux-style ones take options
+    // in their place.
+    if current.is_empty() && (candidates.is_empty() || command.path.len() == 1) {
+        candidates.extend(option_and_global_candidates(command.options));
+    }
+    candidates
+}
+
+enum Position<'a> {
+    OptionValue(&'a str),
+    Positional(usize),
+    /// In the trailing words, where options have ended.
+    Rest,
+}
+
+fn position_in_command<'a>(command: &PublicCommandSpec, words: &'a [String]) -> Position<'a> {
+    let mut positionals = 0;
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        if word == "--" || (!word.starts_with('-') && positionals == command.args.len()) {
+            return Position::Rest;
+        }
+        if !word.starts_with('-') {
+            positionals += 1;
+            continue;
+        }
+        let takes_value = command
+            .option(word)
+            .is_some_and(|option| option.value.is_some());
+        if takes_value && words.next().is_none() {
+            return Position::OptionValue(word);
+        }
+    }
+    Position::Positional(positionals)
+}
+
+fn without_session_option(words: &[String]) -> Vec<String> {
+    let mut kept = Vec::with_capacity(words.len());
+    let mut index = 0;
+    while index < words.len() {
+        match words[index].as_str() {
+            "--session" if index + 1 < words.len() => index += 2,
+            word if word.starts_with("--session=") => index += 1,
+            _ => {
+                kept.push(words[index].clone());
+                index += 1;
+            }
+        }
+    }
+    kept
 }
 
 fn normalize_words(current: &str, words: &mut Vec<String>) {
@@ -388,13 +339,6 @@ fn normalize_words(current: &str, words: &mut Vec<String>) {
     if words.last().map(String::as_str) != Some(current) {
         words.push(current.to_string());
     }
-}
-
-fn previous_word(words: &[String], current_index: usize) -> Option<&str> {
-    current_index
-        .checked_sub(1)
-        .and_then(|index| words.get(index))
-        .map(String::as_str)
 }
 
 fn explicit_session_target(words: &[String], current_index: usize) -> Option<Option<String>> {
@@ -454,10 +398,6 @@ fn command_at(words: &[String]) -> Option<(usize, &str)> {
     None
 }
 
-fn is_top_level_command(value: &str) -> bool {
-    spec::is_top_level_command(value)
-}
-
 fn global_option_takes_value(value: &str) -> bool {
     spec::GLOBAL_OPTIONS
         .iter()
@@ -483,30 +423,40 @@ fn global_option_with_value_prefix(value: &str) -> Option<&'static str> {
 
 fn complete_equals_value(
     current: &str,
-    words: &[String],
+    options: &'static [OptionSpec],
     context: &CompletionContext,
 ) -> Option<Vec<CompletionCandidate>> {
-    complete_option_value_for_equals(current, words, context)
+    let (flag, _) = current.split_once('=')?;
+    let prefix = format!("{flag}=");
+    options
+        .iter()
+        .any(|option| option.names.contains(&flag) && option.value.is_some())
+        .then(|| {
+            option_value_candidates(options, flag, context)
+                .iter()
+                .map(|candidate| candidate.prefixed(&prefix))
+                .collect()
+        })
 }
 
-fn complete_flag_value(
+fn option_value_candidates(
+    options: &'static [OptionSpec],
     flag: &str,
-    words: &[String],
     context: &CompletionContext,
-) -> Option<Vec<CompletionCandidate>> {
-    match flag {
-        "--session" | "-s" => Some(target_candidates(TargetKind::Session, context)),
-        "--target" | "-t" => Some(target_candidates(target_kind_for_words(words), context)),
-        "--direction" => Some(direction_candidates(words)),
-        _ => option_value_kind(flag).map(|kind| value_kind_candidates(kind, context)),
-    }
+) -> Vec<CompletionCandidate> {
+    options
+        .iter()
+        .find(|option| option.names.contains(&flag))
+        .and_then(|option| option.value)
+        .map(|kind| value_kind_candidates(kind, context))
+        .unwrap_or_default()
 }
 
 fn value_kind_candidates(kind: ValueKind, context: &CompletionContext) -> Vec<CompletionCandidate> {
     match kind {
-        ValueKind::Session => target_candidates(TargetKind::Session, context),
-        ValueKind::Pane => target_candidates(TargetKind::Pane, context),
-        ValueKind::Tab => target_candidates(TargetKind::Tab, context),
+        ValueKind::Session => session_candidates(),
+        ValueKind::Pane => pane_candidates(context),
+        ValueKind::Tab => tab_candidates(context),
         ValueKind::ReadSource => read_source_candidates(),
         ValueKind::ReadFormat => read_format_candidates(),
         ValueKind::SplitDirection => {
@@ -519,435 +469,16 @@ fn value_kind_candidates(kind: ValueKind, context: &CompletionContext) -> Vec<Co
             ("down", "Down"),
         ]),
         ValueKind::RemoteKeybindings => remote_keybinding_candidates(),
-        ValueKind::Opaque => Vec::new(),
-    }
-}
-
-fn option_value_kind(name: &str) -> Option<ValueKind> {
-    option_spec_groups()
-        .iter()
-        .flat_map(|group| group.iter())
-        .find(|option| option.names.contains(&name))
-        .and_then(|option| option.value)
-}
-
-fn option_spec_groups() -> &'static [&'static [OptionSpec]] {
-    &[
-        spec::GLOBAL_OPTIONS,
-        spec::JSON_OPTIONS,
-        spec::SESSION_NAME_OPTIONS,
-        spec::SESSION_TARGET_OPTIONS,
-        spec::TAB_CREATE_OPTIONS,
-        spec::NEW_TAB_OPTIONS,
-        spec::TAB_TARGET_OPTIONS,
-        spec::PANE_TARGET_OPTIONS,
-        spec::PANE_READ_OPTIONS,
-        spec::PANE_RENAME_OPTIONS,
-        spec::PANE_SPLIT_OPTIONS,
-        spec::PANE_POPUP_OPTIONS,
-        spec::CAPTURE_PANE_OPTIONS,
-        spec::SELECT_PANE_OPTIONS,
-        spec::RESIZE_PANE_OPTIONS,
-        spec::SPLIT_PANE_OPTIONS,
-        spec::SERVER_LIVE_HANDOFF_OPTIONS,
-        spec::WAIT_OUTPUT_OPTIONS,
-        spec::TERMINAL_ATTACH_OPTIONS,
-    ]
-}
-
-fn option_name_takes_value(name: &str) -> bool {
-    option_value_kind(name).is_some()
-}
-
-fn option_value_kind_for_equals(current: &str) -> Option<(&str, &str, ValueKind)> {
-    let (flag, partial) = current.split_once('=')?;
-    let kind = option_value_kind(flag)?;
-    Some((flag, partial, kind))
-}
-
-fn complete_option_value_for_equals(
-    current: &str,
-    words: &[String],
-    context: &CompletionContext,
-) -> Option<Vec<CompletionCandidate>> {
-    let (flag, partial, kind) = option_value_kind_for_equals(current)?;
-    let values = match flag {
-        "--target" | "-t" => target_candidates(target_kind_for_words(words), context),
-        "--direction" => direction_candidates(words),
-        _ => value_kind_candidates(kind, context),
-    };
-    Some(
-        values
-            .into_iter()
-            .map(|candidate| candidate.prefixed(&format!("{flag}=")))
-            .filter(|candidate| candidate.value[flag.len() + 1..].starts_with(partial))
-            .collect(),
-    )
-}
-
-fn target_kind_for_words(words: &[String]) -> TargetKind {
-    match command_at(words).map(|(_, command)| command) {
-        Some("attach" | "kill-session" | "session") => TargetKind::Session,
-        Some("select-tab" | "rename-tab" | "kill-tab" | "tab") => TargetKind::Tab,
-        Some("terminal") => TargetKind::Terminal,
-        _ => TargetKind::Pane,
-    }
-}
-
-fn complete_nested_command(
-    current: &str,
-    words: &[String],
-    context: &CompletionContext,
-    current_index: usize,
-    command_index: usize,
-    subcommands: Vec<CompletionCandidate>,
-    complete_subcommand: NestedCompleter,
-) -> Vec<CompletionCandidate> {
-    let subcommand_index = command_index + 1;
-    let Some(subcommand) = words.get(subcommand_index).map(String::as_str) else {
-        return subcommands;
-    };
-    if current_index == subcommand_index && current.starts_with('-') {
-        return command_global_option_candidates();
-    }
-    if current_index == subcommand_index
-        && !subcommands
+        ValueKind::Terminal => terminal_candidates(context),
+        ValueKind::Buffer => buffer_candidates(context),
+        ValueKind::Shell => command_spec_candidates(spec::SHELL_COMMANDS),
+        ValueKind::Key => key_candidates(),
+        ValueKind::Layout => crate::layout::PresetLayout::NAMES
             .iter()
-            .any(|candidate| candidate.value == subcommand)
-    {
-        return subcommands;
-    }
-    complete_subcommand(
-        current,
-        words,
-        context,
-        current_index,
-        subcommand_index,
-        subcommand,
-    )
-}
-
-fn complete_session_subcommand(
-    current: &str,
-    words: &[String],
-    context: &CompletionContext,
-    current_index: usize,
-    subcommand_index: usize,
-    subcommand: &str,
-) -> Vec<CompletionCandidate> {
-    match subcommand {
-        "attach" => complete_required_first_positional_or_options(
-            current,
-            words,
-            context,
-            current_index,
-            subcommand_index,
-            TargetKind::Session,
-            &[],
-        ),
-        "stop" | "delete" => complete_required_first_positional_or_options(
-            current,
-            words,
-            context,
-            current_index,
-            subcommand_index,
-            TargetKind::Session,
-            spec::JSON_OPTIONS,
-        ),
-        "rename" => complete_required_first_positional_or_options(
-            current,
-            words,
-            context,
-            current_index,
-            subcommand_index,
-            TargetKind::Session,
-            spec::JSON_OPTIONS,
-        ),
-        "list" => options_if_option(current, spec::JSON_OPTIONS),
-        _ => Vec::new(),
-    }
-}
-
-fn complete_server_subcommand(
-    current: &str,
-    _words: &[String],
-    _context: &CompletionContext,
-    _current_index: usize,
-    _subcommand_index: usize,
-    subcommand: &str,
-) -> Vec<CompletionCandidate> {
-    match subcommand {
-        "live-handoff" => options_if_option(current, spec::SERVER_LIVE_HANDOFF_OPTIONS),
-        "stop" | "reload-config" => options_if_option(current, &[]),
-        _ => Vec::new(),
-    }
-}
-
-fn complete_tab_subcommand(
-    current: &str,
-    words: &[String],
-    context: &CompletionContext,
-    current_index: usize,
-    subcommand_index: usize,
-    subcommand: &str,
-) -> Vec<CompletionCandidate> {
-    match subcommand {
-        "list" => options_if_option(current, &[]),
-        "get" | "focus" | "rename" | "close" => complete_required_first_positional_or_options(
-            current,
-            words,
-            context,
-            current_index,
-            subcommand_index,
-            TargetKind::Tab,
-            &[],
-        ),
-        "create" => options_if_option(current, spec::TAB_CREATE_OPTIONS),
-        _ => Vec::new(),
-    }
-}
-
-fn complete_pane_subcommand(
-    current: &str,
-    words: &[String],
-    context: &CompletionContext,
-    current_index: usize,
-    subcommand_index: usize,
-    subcommand: &str,
-) -> Vec<CompletionCandidate> {
-    match subcommand {
-        "list" => options_if_option(current, &[]),
-        "get" | "close" => complete_required_first_positional_or_options(
-            current,
-            words,
-            context,
-            current_index,
-            subcommand_index,
-            TargetKind::Pane,
-            &[],
-        ),
-        "read" => complete_required_first_positional_or_options(
-            current,
-            words,
-            context,
-            current_index,
-            subcommand_index,
-            TargetKind::Pane,
-            spec::PANE_READ_OPTIONS,
-        ),
-        "rename" => complete_required_first_positional_or_options(
-            current,
-            words,
-            context,
-            current_index,
-            subcommand_index,
-            TargetKind::Pane,
-            spec::PANE_RENAME_OPTIONS,
-        ),
-        "split" => complete_required_first_positional_or_options(
-            current,
-            words,
-            context,
-            current_index,
-            subcommand_index,
-            TargetKind::Pane,
-            spec::PANE_SPLIT_OPTIONS,
-        ),
-        "popup" => complete_required_first_positional_or_options(
-            current,
-            words,
-            context,
-            current_index,
-            subcommand_index,
-            TargetKind::Pane,
-            spec::PANE_POPUP_OPTIONS,
-        ),
-        "send-text" | "run" => complete_required_first_positional_or_options(
-            current,
-            words,
-            context,
-            current_index,
-            subcommand_index,
-            TargetKind::Pane,
-            &[],
-        ),
-        "send-keys" => {
-            let has_target = has_non_option_after(words, subcommand_index + 1, current_index);
-            if !has_target || current.starts_with('-') {
-                return complete_required_first_positional_or_options(
-                    current,
-                    words,
-                    context,
-                    current_index,
-                    subcommand_index,
-                    TargetKind::Pane,
-                    &[],
-                );
-            }
-            key_candidates()
-        }
-        _ => Vec::new(),
-    }
-}
-
-fn complete_wait_subcommand(
-    current: &str,
-    words: &[String],
-    context: &CompletionContext,
-    current_index: usize,
-    subcommand_index: usize,
-    subcommand: &str,
-) -> Vec<CompletionCandidate> {
-    match subcommand {
-        "output" => complete_required_first_positional_or_options(
-            current,
-            words,
-            context,
-            current_index,
-            subcommand_index,
-            TargetKind::Pane,
-            spec::WAIT_OUTPUT_OPTIONS,
-        ),
-        _ => Vec::new(),
-    }
-}
-
-fn complete_terminal_subcommand(
-    current: &str,
-    words: &[String],
-    context: &CompletionContext,
-    current_index: usize,
-    subcommand_index: usize,
-    subcommand: &str,
-) -> Vec<CompletionCandidate> {
-    match subcommand {
-        "attach" => complete_required_first_positional_or_options(
-            current,
-            words,
-            context,
-            current_index,
-            subcommand_index,
-            TargetKind::Terminal,
-            spec::TERMINAL_ATTACH_OPTIONS,
-        ),
-        _ => Vec::new(),
-    }
-}
-
-fn complete_config_subcommand(
-    current: &str,
-    _words: &[String],
-    _context: &CompletionContext,
-    _current_index: usize,
-    _subcommand_index: usize,
-    subcommand: &str,
-) -> Vec<CompletionCandidate> {
-    match subcommand {
-        "reset-keys" => options_if_option(current, &[]),
-        _ => Vec::new(),
-    }
-}
-
-fn complete_status(
-    current: &str,
-    _words: &[String],
-    _current_index: usize,
-    _command_index: usize,
-) -> Vec<CompletionCandidate> {
-    if current.starts_with('-') {
-        return option_and_global_candidates(spec::JSON_OPTIONS);
-    }
-    vec![
-        CompletionCandidate::new("server", "Show server status"),
-        CompletionCandidate::new("client", "Show client status"),
-        CompletionCandidate::new("--json", "Print JSON"),
-    ]
-}
-
-fn complete_alias_target_or_options(
-    current: &str,
-    words: &[String],
-    context: &CompletionContext,
-    current_index: usize,
-    command_index: usize,
-    kind: TargetKind,
-    options: &[OptionSpec],
-) -> Vec<CompletionCandidate> {
-    complete_first_positional_or_options(
-        current,
-        words,
-        context,
-        current_index,
-        command_index,
-        kind,
-        options,
-    )
-}
-
-fn complete_required_first_positional_or_options(
-    current: &str,
-    words: &[String],
-    context: &CompletionContext,
-    current_index: usize,
-    parent_index: usize,
-    kind: TargetKind,
-    options: &[OptionSpec],
-) -> Vec<CompletionCandidate> {
-    if current.starts_with('-') {
-        return option_and_global_candidates(options);
-    }
-    if !has_non_option_after(words, parent_index + 1, current_index) {
-        return target_candidates(kind, context);
-    }
-    options_if_option(current, options)
-}
-
-fn complete_first_positional_or_options(
-    current: &str,
-    words: &[String],
-    context: &CompletionContext,
-    current_index: usize,
-    parent_index: usize,
-    kind: TargetKind,
-    options: &[OptionSpec],
-) -> Vec<CompletionCandidate> {
-    if current.starts_with('-') {
-        return option_and_global_candidates(options);
-    }
-    if !has_non_option_after(words, parent_index + 1, current_index) {
-        let mut candidates = target_candidates(kind, context);
-        candidates.extend(option_and_global_candidates(options));
-        return candidates;
-    }
-    options_if_option(current, options)
-}
-
-fn has_non_option_after(words: &[String], start: usize, end: usize) -> bool {
-    let mut index = start;
-    while index < end {
-        let word = words[index].as_str();
-        if option_takes_value(word) {
-            index += 2;
-            continue;
-        }
-        if word.starts_with('-') {
-            index += 1;
-            continue;
-        }
-        return true;
-    }
-    false
-}
-
-fn option_takes_value(value: &str) -> bool {
-    option_name_takes_value(value)
-}
-
-fn options_if_option(current: &str, options: &[OptionSpec]) -> Vec<CompletionCandidate> {
-    if current.starts_with('-') || current.is_empty() {
-        option_and_global_candidates(options)
-    } else {
-        Vec::new()
+            .map(|(name, _)| CompletionCandidate::new(*name, "Preset layout"))
+            .collect(),
+        ValueKind::OnOff => static_candidates(&[("on", "Turn on"), ("off", "Turn off")]),
+        ValueKind::Opaque => Vec::new(),
     }
 }
 
@@ -974,15 +505,6 @@ fn option_and_global_candidates(options: &[OptionSpec]) -> Vec<CompletionCandida
         }
     }
     candidates
-}
-
-fn target_candidates(kind: TargetKind, context: &CompletionContext) -> Vec<CompletionCandidate> {
-    match kind {
-        TargetKind::Session => session_candidates(),
-        TargetKind::Pane => pane_candidates(context),
-        TargetKind::Tab => tab_candidates(context),
-        TargetKind::Terminal => terminal_candidates(context),
-    }
 }
 
 fn session_candidates() -> Vec<CompletionCandidate> {
@@ -1073,6 +595,28 @@ fn terminal_candidates(context: &CompletionContext) -> Vec<CompletionCandidate> 
         .unwrap_or_default()
 }
 
+fn buffer_candidates(context: &CompletionContext) -> Vec<CompletionCandidate> {
+    let response = super::send_request_to_client(
+        context.api_client(),
+        &Request {
+            id: "cli:completion:buffer:list".into(),
+            method: Method::BufferList(EmptyParams::default()),
+        },
+    );
+    response
+        .ok()
+        .and_then(|response| response["result"]["buffers"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|buffer| {
+            Some(CompletionCandidate::new(
+                buffer["name"].as_str()?,
+                buffer["preview"].as_str().unwrap_or_default(),
+            ))
+        })
+        .collect()
+}
+
 fn pane_list_response(context: &CompletionContext) -> Option<serde_json::Value> {
     super::send_request_to_client(
         context.api_client(),
@@ -1134,38 +678,6 @@ fn command_global_option_candidates() -> Vec<CompletionCandidate> {
     option_candidates(spec::COMMAND_GLOBAL_OPTIONS)
 }
 
-fn session_command_candidates() -> Vec<CompletionCandidate> {
-    command_spec_candidates(spec::SESSION_COMMANDS)
-}
-
-fn server_command_candidates() -> Vec<CompletionCandidate> {
-    command_spec_candidates(spec::SERVER_COMMANDS)
-}
-
-fn tab_command_candidates() -> Vec<CompletionCandidate> {
-    command_spec_candidates(spec::TAB_COMMANDS)
-}
-
-fn pane_command_candidates() -> Vec<CompletionCandidate> {
-    command_spec_candidates(spec::PANE_COMMANDS)
-}
-
-fn wait_command_candidates() -> Vec<CompletionCandidate> {
-    command_spec_candidates(spec::WAIT_COMMANDS)
-}
-
-fn terminal_command_candidates() -> Vec<CompletionCandidate> {
-    command_spec_candidates(spec::TERMINAL_COMMANDS)
-}
-
-fn config_command_candidates() -> Vec<CompletionCandidate> {
-    command_spec_candidates(spec::CONFIG_COMMANDS)
-}
-
-fn shell_candidates() -> Vec<CompletionCandidate> {
-    command_spec_candidates(spec::SHELL_COMMANDS)
-}
-
 fn read_source_candidates() -> Vec<CompletionCandidate> {
     static_candidates(&[
         ("visible", "Visible viewport"),
@@ -1176,18 +688,6 @@ fn read_source_candidates() -> Vec<CompletionCandidate> {
 
 fn read_format_candidates() -> Vec<CompletionCandidate> {
     static_candidates(&[("text", "Plain text"), ("ansi", "ANSI output")])
-}
-
-fn direction_candidates(words: &[String]) -> Vec<CompletionCandidate> {
-    match command_at(words).map(|(_, command)| command) {
-        Some("resize-pane") => static_candidates(&[
-            ("left", "Left"),
-            ("right", "Right"),
-            ("up", "Up"),
-            ("down", "Down"),
-        ]),
-        _ => static_candidates(&[("right", "Split right"), ("down", "Split down")]),
-    }
 }
 
 fn remote_keybinding_candidates() -> Vec<CompletionCandidate> {
@@ -1262,9 +762,6 @@ mod tests {
     #[test]
     fn every_public_command_completes_help() {
         for command in spec::PUBLIC_COMMANDS {
-            if !command.completion_required {
-                continue;
-            }
             let mut words = vec!["gmux".to_string()];
             words.extend(command.path.iter().map(|part| part.to_string()));
             words.push("--".to_string());
@@ -1276,6 +773,50 @@ mod tests {
                 command.path
             );
         }
+    }
+
+    fn complete(line: &str) -> Vec<String> {
+        let words: Vec<String> = line.split(' ').map(str::to_string).collect();
+        let current = words.last().cloned().unwrap_or_default();
+        values(complete_words(CompletionShell::Bash, &current, words))
+    }
+
+    #[test]
+    fn every_option_and_subcommand_of_the_spec_completes() {
+        for command in spec::PUBLIC_COMMANDS {
+            let path = command.path.join(" ");
+            let offered = complete(&format!("gmux {path} -"));
+            for name in command.options.iter().flat_map(|option| option.names) {
+                assert!(offered.contains(&name.to_string()), "{path} {name}");
+            }
+            if let [group, name] = command.path {
+                assert!(complete(&format!("gmux {group} ")).contains(&name.to_string()));
+            }
+        }
+    }
+
+    #[test]
+    fn option_values_follow_the_command_they_belong_to() {
+        assert_eq!(
+            complete("gmux resize-pane --direction "),
+            ["left", "right", "up", "down"]
+        );
+        assert_eq!(complete("gmux split-pane --direction "), ["right", "down"]);
+        // Where `-s` names no session, none are offered.
+        assert!(complete("gmux move-tab -t ").is_empty());
+        assert_eq!(
+            complete("gmux select-layout -t 1 even-h"),
+            ["even-horizontal"]
+        );
+        assert_eq!(complete("gmux tab synchronize o"), ["on", "off"]);
+        assert_eq!(complete("gmux completions z"), ["zsh"]);
+    }
+
+    #[test]
+    fn options_end_where_a_command_line_starts() {
+        assert!(complete("gmux send-keys -t p_1 Enter -").is_empty());
+        assert!(complete("gmux new-tab vim -").is_empty());
+        assert!(complete("gmux new-tab -n work -").contains(&"--cwd".to_string()));
     }
 
     #[test]

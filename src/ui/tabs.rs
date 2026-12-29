@@ -57,10 +57,14 @@ fn truncate_label(text: &str, max_width: u16) -> String {
 }
 
 fn tab_bar_label(tab: &Tab) -> String {
-    match &tab.custom_name {
+    let mut label = match &tab.custom_name {
         Some(name) => format!("{}: {}", tab.number, name),
         None => tab.number.to_string(),
+    };
+    if tab.synchronized {
+        label.push_str(" [sync]");
     }
+    label
 }
 
 fn tab_width(tab: &Tab) -> u16 {

@@ -67,7 +67,14 @@ fn random_client_message(rng: &mut TestRng) -> ClientMessage {
             keybindings: ClientKeybindings::Local {
                 keys_toml: random_text(rng, 40),
             },
-            launch_mode: ClientLaunchMode::App,
+            launch_mode: match rng.below(3) {
+                0 => ClientLaunchMode::App,
+                1 => ClientLaunchMode::TerminalAttach,
+                _ => ClientLaunchMode::AppWith(AttachOptions {
+                    read_only: rng.below(2) == 0,
+                    detach_others: rng.below(2) == 0,
+                }),
+            },
         },
         1 => ClientMessage::Input {
             data: random_bytes(rng, 300),

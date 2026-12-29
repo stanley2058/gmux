@@ -1002,7 +1002,7 @@ impl AppState {
         self.tab_scroll_follow_active = true;
     }
 
-    fn refresh_tab_bar_view(&mut self) {
+    pub(super) fn refresh_tab_bar_view(&mut self) {
         let terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
         let area = crate::ui::top_bar_tab_area(self, &terminal_runtimes, self.view.tab_bar_rect);
         let Some(ws) = self.session() else {
@@ -1672,8 +1672,8 @@ impl AppState {
                 self.handle_pane_died(pane_id);
             }
             // Intercepted in App::handle_internal_event before reaching this
-            // dispatch; never touches AppState.
-            AppEvent::ClipboardWrite { .. } => {}
+            // dispatch.
+            AppEvent::ClipboardWrite { .. } | AppEvent::CopySearchFinished(_) => {}
             AppEvent::ForegroundProgramChanged => {}
             AppEvent::UpdateCheckFinished(result) => {
                 self.update.checking = false;

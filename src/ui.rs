@@ -13,6 +13,7 @@ mod mobile;
 mod navigator;
 mod onboarding;
 mod panes;
+mod paste_buffers;
 mod scrollbar;
 mod settings;
 mod sidebar;
@@ -39,6 +40,7 @@ use self::navigator::render_navigator_overlay;
 pub(crate) use self::onboarding::onboarding_welcome_continue_rect;
 use self::onboarding::render_onboarding_overlay;
 use self::panes::{compute_pane_infos, render_panes, resize_tab_panes};
+pub(crate) use self::paste_buffers::paste_buffer_picker_layout;
 pub(crate) use self::scrollbar::{
     markdown_scrollbar_rect, pane_scrollbar_rect, scrollbar_offset_from_drag_row,
     scrollbar_offset_from_row, scrollbar_thumb_grab_offset, should_show_scrollbar,
@@ -438,6 +440,7 @@ pub fn render_with_runtime_registry(
         Mode::GlobalMenu => render_global_launcher_menu(app, frame),
         Mode::KeybindHelp => render_keybind_help_overlay(app, frame),
         Mode::Navigator => render_navigator_overlay(app, terminal_runtimes, frame),
+        Mode::PasteBuffers => paste_buffers::render_paste_buffer_picker(app, frame, frame.area()),
         Mode::UpdateConfirm => render_update_confirm_overlay(app, frame, frame.area()),
         Mode::UpdateMessage => render_update_message_overlay(app, frame, frame.area()),
         Mode::Terminal => {}

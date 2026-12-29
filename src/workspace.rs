@@ -17,8 +17,10 @@ use crate::render_signal::RenderSignal;
 use crate::terminal::{TerminalId, TerminalRuntime, TerminalRuntimeRegistry, TerminalState};
 
 mod aggregate;
+mod arrange;
 mod tab;
 
+pub use self::arrange::ArrangeError;
 #[cfg(test)]
 pub use self::tab::PopupPaneState;
 pub use self::tab::{PopupDimension, PopupGeometry, PopupPosition, Tab};
@@ -253,7 +255,9 @@ impl SessionUiState {
 
     pub fn switch_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
+            self.stamp_active_tab();
             self.active_tab = idx;
+            self.stamp_active_tab();
             if let Some(tab) = self.tabs.get_mut(idx) {
                 for pane in tab.panes.values_mut() {
                     pane.seen = true;
@@ -771,6 +775,8 @@ impl SessionUiState {
             focused_popup: None,
             runtimes: HashMap::new(),
             zoomed: false,
+            synchronized: false,
+            last_focused: 0,
             events,
             render_notify,
             render_dirty,
@@ -819,6 +825,8 @@ impl SessionUiState {
             focused_popup: None,
             runtimes: HashMap::new(),
             zoomed: false,
+            synchronized: false,
+            last_focused: 0,
             events,
             render_notify,
             render_dirty,

@@ -270,6 +270,8 @@ impl App {
             label: tab.display_name(),
             focused: self.state.session_index() == Some(ws_idx) && session.active_tab == tab_idx,
             pane_count: tab.panes.len(),
+            zoomed: tab.zoomed,
+            synchronized: tab.synchronized,
         })
     }
 

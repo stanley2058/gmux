@@ -18,6 +18,8 @@ pub enum AppEvent {
     /// A pane child emitted a valid OSC 52 clipboard write. The main loop
     /// re-emits it through gmux's own clipboard writer.
     ClipboardWrite { content: Vec<u8> },
+    /// A copy mode search that was too long for the main loop is done.
+    CopySearchFinished(Box<crate::app::copy_search::CopySearchScan>),
     /// Background GitHub release check completed.
     UpdateCheckFinished(crate::update::UpdateCheckResult),
     /// Background self-update installer completed.

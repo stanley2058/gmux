@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::config::WindowSizeConfig;
 use crate::protocol::FrameDebugTiming;
 
 #[cfg(test)]
@@ -28,6 +29,10 @@ pub(crate) struct ClientConnection {
     pub(crate) mode: ClientConnectionMode,
     /// True after the handshake for clients that will switch into direct terminal attach mode.
     pub(crate) pending_terminal_attach: bool,
+    /// Set for clients that only watch. Their input, size and theme are ignored.
+    pub(crate) read_only: bool,
+    /// Whether a read-only client pressed the prefix key last.
+    read_only_prefix: bool,
     /// Client-local app keybindings. None means use the server's keybindings.
     pub(crate) keybindings: Option<Box<crate::config::LiveKeybindConfig>>,
     /// The client's terminal size after clamping.
@@ -97,6 +102,8 @@ impl ClientConnection {
         Self {
             mode,
             pending_terminal_attach,
+            read_only: false,
+            read_only_prefix: false,
             keybindings,
             terminal_size,
             cell_size,
@@ -194,6 +201,37 @@ impl ClientConnection {
         }
     }
 
+    /// Whether this client has a say in the shared size and focus.
+    pub(crate) fn takes_part(&self) -> bool {
+        self.is_full_app_client() && !self.read_only
+    }
+
+    /// Whether the detach keys were pressed. They are the only keys a read-only
+    /// client has, and app state must not learn about them.
+    pub(crate) fn read_only_detach_requested(
+        &mut self,
+        events: &[crate::raw_input::RawInputEvent],
+        server_keybindings: &crate::config::LiveKeybindConfig,
+    ) -> bool {
+        let config = self.keybindings.as_deref().unwrap_or(server_keybindings);
+        let detach = &config.keybinds.detach;
+        for event in events {
+            let crate::raw_input::RawInputEvent::Key(key) = event else {
+                continue;
+            };
+            if key.kind == crossterm::event::KeyEventKind::Release {
+                continue;
+            }
+            let after_prefix = std::mem::take(&mut self.read_only_prefix);
+            if detach.matches_direct_key(*key) || after_prefix && detach.matches_prefix_key(*key) {
+                return true;
+            }
+            self.read_only_prefix =
+                !after_prefix && crate::config::terminal_key_matches_combo(*key, config.prefix);
+        }
+        false
+    }
+
     /// Returns the host graphics state to what the client was really sent.
     pub(crate) fn revoke_unsent_graphics(&mut self) {
         let base = self
@@ -274,9 +312,29 @@ pub(crate) fn events_include_interaction(events: &[crate::raw_input::RawInputEve
 pub(crate) fn latest_app_client(clients: &HashMap<u64, ClientConnection>) -> Option<u64> {
     clients
         .iter()
-        .filter(|(_, client)| client.is_full_app_client())
+        .filter(|(_, client)| client.takes_part())
         .max_by_key(|(_, client)| client.last_activity)
         .map(|(&client_id, _)| client_id)
+}
+
+/// Size to lay the session out for, given the size of the foreground client.
+pub(crate) fn shared_size(
+    clients: &HashMap<u64, ClientConnection>,
+    foreground: (u16, u16),
+    policy: WindowSizeConfig,
+) -> (u16, u16) {
+    let pick: fn(u16, u16) -> u16 = match policy {
+        WindowSizeConfig::Latest => return foreground,
+        WindowSizeConfig::Largest => u16::max,
+        WindowSizeConfig::Smallest => u16::min,
+    };
+    clients.values().filter(|client| client.takes_part()).fold(
+        foreground,
+        |(cols, rows), client| {
+            let size = client.terminal_size;
+            (pick(cols, size.0), pick(rows, size.1))
+        },
+    )
 }
 
 pub(crate) fn terminal_attach_client_ids(

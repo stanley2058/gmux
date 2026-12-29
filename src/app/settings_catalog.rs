@@ -1,7 +1,7 @@
 use crate::app::state::{AppState, PanePanelScope, SettingsEditField, SettingsPage, THEME_NAMES};
 use crate::config::{
     ConfigFieldEditor, ConfigFieldPath, ConfigFieldSpec, ConfigFieldUi, ConfigUiPage,
-    NewTerminalCwdConfig, ShellModeConfig, ToastDelivery, CONFIG_FIELD_SPECS,
+    NewTerminalCwdConfig, ShellModeConfig, ToastDelivery, WindowSizeConfig, CONFIG_FIELD_SPECS,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +129,7 @@ pub(crate) fn settings_rows(state: &AppState) -> Vec<SettingsRow> {
         SettingsPage::NewTerminalCwd => new_terminal_cwd_rows(state),
         SettingsPage::Interface => scalar_setting_rows(state, SettingsPage::Interface),
         SettingsPage::PanePanelScope => pane_panel_scope_rows(state),
+        SettingsPage::WindowSize => window_size_rows(state),
         SettingsPage::Mouse => scalar_setting_rows(state, SettingsPage::Mouse),
         SettingsPage::RightClickPassthroughModifier => right_click_modifier_rows(state),
         SettingsPage::Remote => scalar_setting_rows(state, SettingsPage::Remote),
@@ -192,6 +193,10 @@ fn bool_setting_value(state: &AppState, path: ConfigFieldPath) -> Option<bool> {
             section: "ui",
             key: "redraw_on_focus_gained",
         } => Some(state.redraw_on_focus_gained),
+        ConfigFieldPath::Section {
+            section: "ui",
+            key: "copy_search_smart_case",
+        } => Some(state.copy_search_smart_case),
         ConfigFieldPath::Section {
             section: "ui",
             key: "mouse_capture",
@@ -336,6 +341,10 @@ fn subpage_setting_value(state: &AppState, path: ConfigFieldPath) -> Option<Stri
         } => Some(pane_panel_scope_label(state.pane_panel_scope).to_string()),
         ConfigFieldPath::Section {
             section: "ui",
+            key: "window_size",
+        } => Some(state.window_size.as_str().to_string()),
+        ConfigFieldPath::Section {
+            section: "ui",
             key: "right_click_passthrough_modifier",
         } => Some(right_click_modifier_label(state)),
         ConfigFieldPath::Section {
@@ -432,6 +441,7 @@ fn settings_page(page: ConfigUiPage) -> SettingsPage {
         ConfigUiPage::NewTerminalCwd => SettingsPage::NewTerminalCwd,
         ConfigUiPage::Interface => SettingsPage::Interface,
         ConfigUiPage::PanePanelScope => SettingsPage::PanePanelScope,
+        ConfigUiPage::WindowSize => SettingsPage::WindowSize,
         ConfigUiPage::Mouse => SettingsPage::Mouse,
         ConfigUiPage::RightClickPassthroughModifier => SettingsPage::RightClickPassthroughModifier,
         ConfigUiPage::Remote => SettingsPage::Remote,
@@ -563,6 +573,29 @@ fn pane_panel_scope_rows(state: &AppState) -> Vec<SettingsRow> {
         )
     })
     .collect()
+}
+
+fn window_size_rows(state: &AppState) -> Vec<SettingsRow> {
+    WindowSizeConfig::ALL
+        .into_iter()
+        .map(|size| {
+            SettingsRow::choice(
+                size.as_str(),
+                state.window_size == size,
+                match size {
+                    WindowSizeConfig::Latest => "client used last",
+                    WindowSizeConfig::Largest => "small clients see a part",
+                    WindowSizeConfig::Smallest => "fits every client",
+                },
+                SettingsRowAction::SaveSectionValue {
+                    section: "ui",
+                    key: "window_size",
+                    value: quoted(size.as_str()),
+                    context: "window size",
+                },
+            )
+        })
+        .collect()
 }
 
 fn right_click_modifier_rows(state: &AppState) -> Vec<SettingsRow> {

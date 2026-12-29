@@ -4,8 +4,7 @@ use crate::api::schema::{
 
 pub(super) fn run_tab_command(args: &[String]) -> std::io::Result<i32> {
     let Some(subcommand) = args.first().map(|arg| arg.as_str()) else {
-        print_tab_help();
-        return Ok(2);
+        return Ok(super::print_group_help("tab"));
     };
 
     match subcommand {
@@ -15,22 +14,15 @@ pub(super) fn run_tab_command(args: &[String]) -> std::io::Result<i32> {
         "focus" => tab_focus(&args[1..]),
         "rename" => tab_rename(&args[1..]),
         "close" => tab_close(&args[1..]),
-        "help" | "--help" | "-h" => {
-            print_tab_help();
-            Ok(0)
-        }
-        _ => {
-            print_tab_help();
-            Ok(2)
-        }
+        "last" => super::arrange::last_tab(),
+        "move" => super::arrange::move_tab(&args[1..]),
+        "layout" => super::arrange::select_layout(&args[1..]),
+        "synchronize" => super::arrange::synchronize_panes(&args[1..]),
+        _ => Ok(super::print_group_help("tab")),
     }
 }
 
 fn tab_list(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!("usage: gmux tab list");
-        return Ok(0);
-    }
     if let Some(other) = args.first() {
         eprintln!("unknown option: {other}");
         return Ok(2);
@@ -43,12 +35,6 @@ fn tab_list(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn tab_create(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!(
-            "usage: gmux tab create [--cwd PATH] [--label TEXT] [--focus] [--no-focus] [command ...]"
-        );
-        return Ok(0);
-    }
     let mut cwd = None;
     let mut focus = false;
     let mut label = None;
@@ -108,16 +94,12 @@ fn tab_create(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn tab_get(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!("usage: gmux tab get <tab_id>");
-        return Ok(0);
-    }
     let Some(raw_tab_id) = args.first() else {
-        eprintln!("usage: gmux tab get <tab_id>");
+        super::print_usage("tab get");
         return Ok(2);
     };
     if args.len() != 1 {
-        eprintln!("usage: gmux tab get <tab_id>");
+        super::print_usage("tab get");
         return Ok(2);
     }
 
@@ -130,16 +112,12 @@ fn tab_get(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn tab_focus(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!("usage: gmux tab focus <tab_id>");
-        return Ok(0);
-    }
     let Some(raw_tab_id) = args.first() else {
-        eprintln!("usage: gmux tab focus <tab_id>");
+        super::print_usage("tab focus");
         return Ok(2);
     };
     if args.len() != 1 {
-        eprintln!("usage: gmux tab focus <tab_id>");
+        super::print_usage("tab focus");
         return Ok(2);
     }
 
@@ -152,12 +130,8 @@ fn tab_focus(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn tab_rename(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!("usage: gmux tab rename <tab_id> <label>");
-        return Ok(0);
-    }
     if args.len() < 2 {
-        eprintln!("usage: gmux tab rename <tab_id> <label>");
+        super::print_usage("tab rename");
         return Ok(2);
     }
 
@@ -171,16 +145,12 @@ fn tab_rename(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn tab_close(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!("usage: gmux tab close <tab_id>");
-        return Ok(0);
-    }
     let Some(raw_tab_id) = args.first() else {
-        eprintln!("usage: gmux tab close <tab_id>");
+        super::print_usage("tab close");
         return Ok(2);
     };
     if args.len() != 1 {
-        eprintln!("usage: gmux tab close <tab_id>");
+        super::print_usage("tab close");
         return Ok(2);
     }
 
@@ -190,14 +160,4 @@ fn tab_close(args: &[String]) -> std::io::Result<i32> {
             tab_id: super::normalize_tab_id(raw_tab_id),
         }),
     })?)
-}
-
-fn print_tab_help() {
-    eprintln!("gmux tab commands:");
-    eprintln!("  gmux tab list");
-    eprintln!("  gmux tab create [--cwd PATH] [--label TEXT] [--focus] [--no-focus] [command ...]");
-    eprintln!("  gmux tab get <tab_id>");
-    eprintln!("  gmux tab focus <tab_id>");
-    eprintln!("  gmux tab rename <tab_id> <label>");
-    eprintln!("  gmux tab close <tab_id>");
 }

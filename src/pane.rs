@@ -16,6 +16,7 @@ use tokio::sync::watch;
 use tokio::sync::{mpsc, Notify};
 use tracing::{debug, error, warn};
 
+use crate::api::schema::{ReadFormat, ReadSource};
 use crate::events::AppEvent;
 use crate::layout::PaneId;
 #[cfg(unix)]
@@ -260,6 +261,32 @@ impl PaneHistorySource {
     pub fn read(&self) -> Option<String> {
         let ansi = self.0.recent_unwrapped_ansi(usize::MAX);
         (!ansi.trim().is_empty()).then_some(ansi)
+    }
+
+    pub(crate) fn content_revision(&self) -> u64 {
+        self.0.content_revision()
+    }
+
+    pub(crate) fn rows_text(&self, first: usize, count: usize) -> Option<String> {
+        self.0.rows_text(first, count)
+    }
+
+    pub(crate) fn total_rows(&self) -> usize {
+        self.0.scroll_metrics().map_or(0, |metrics| {
+            metrics.max_offset_from_bottom + metrics.viewport_rows
+        })
+    }
+
+    /// Text or ANSI of the screen or of the last `lines` rows.
+    pub(crate) fn read_pane(&self, source: ReadSource, format: ReadFormat, lines: usize) -> String {
+        match (format, source) {
+            (ReadFormat::Text, ReadSource::Visible) => self.0.visible_text(),
+            (ReadFormat::Text, ReadSource::Recent) => self.0.recent_text(lines),
+            (ReadFormat::Text, ReadSource::RecentUnwrapped) => self.0.recent_unwrapped_text(lines),
+            (ReadFormat::Ansi, ReadSource::Visible) => self.0.visible_ansi(),
+            (ReadFormat::Ansi, ReadSource::Recent) => self.0.recent_ansi(lines),
+            (ReadFormat::Ansi, ReadSource::RecentUnwrapped) => self.0.recent_unwrapped_ansi(lines),
+        }
     }
 }
 
@@ -1149,28 +1176,17 @@ impl PaneRuntime {
         })
     }
 
+    #[cfg(test)]
     pub fn visible_text(&self) -> String {
         self.terminal.visible_text()
-    }
-
-    pub fn visible_ansi(&self) -> String {
-        self.terminal.visible_ansi()
     }
 
     pub fn recent_text(&self, lines: usize) -> String {
         self.terminal.recent_text(lines)
     }
 
-    pub fn recent_ansi(&self, lines: usize) -> String {
-        self.terminal.recent_ansi(lines)
-    }
-
     pub fn recent_unwrapped_text(&self, lines: usize) -> String {
         self.terminal.recent_unwrapped_text(lines)
-    }
-
-    pub fn recent_unwrapped_ansi(&self, lines: usize) -> String {
-        self.terminal.recent_unwrapped_ansi(lines)
     }
 
     pub fn history_source(&self) -> PaneHistorySource {
@@ -1254,17 +1270,21 @@ impl PaneRuntime {
             .and_then(|mut timings| timings.take_app_response_timing())
     }
 
-    pub async fn send_paste(&self, text: String) -> Result<(), mpsc::error::SendError<Bytes>> {
-        let bracketed = self
+    /// What to send for pasted text, which depends on the mode of the program.
+    pub fn paste_payload(&self, text: &str) -> String {
+        if self
             .input_state()
-            .map(|state| state.bracketed_paste)
-            .unwrap_or(false);
-        let payload = if bracketed {
+            .is_some_and(|state| state.bracketed_paste)
+        {
             format!("\x1b[200~{text}\x1b[201~")
         } else {
-            text
-        };
-        self.send_bytes(Bytes::from(payload)).await
+            text.to_string()
+        }
+    }
+
+    pub async fn send_paste(&self, text: String) -> Result<(), mpsc::error::SendError<Bytes>> {
+        self.send_bytes(Bytes::from(self.paste_payload(&text)))
+            .await
     }
 
     pub fn try_send_focus_event(&self, event: crate::ghostty::FocusEvent) -> bool {

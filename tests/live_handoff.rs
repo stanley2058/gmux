@@ -671,23 +671,36 @@ fn live_handoff_preserves_pane_process_io() {
         .as_str()
         .unwrap()
         .to_string();
-    let split = request(
+    let split = || {
+        let split = request(
+            &api_socket,
+            serde_json::json!({
+                "id": "test:pane:split",
+                "method": "pane.split",
+                "params": {
+                    "target_pane_id": pane_id,
+                    "direction": "right",
+                    "focus": false
+                }
+            }),
+        );
+        assert_ok(split.clone());
+        split["result"]["pane"]["pane_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    // Closing a pane leaves a gap in the numbers, which the handoff must keep.
+    let closed_pane_id = split();
+    assert_ok(request(
         &api_socket,
         serde_json::json!({
-            "id": "test:pane:split",
-            "method": "pane.split",
-            "params": {
-                "target_pane_id": pane_id,
-                "direction": "right",
-                "focus": false
-            }
+            "id": "test:pane:close",
+            "method": "pane.close",
+            "params": {"pane_id": closed_pane_id}
         }),
-    );
-    assert_ok(split.clone());
-    let second_pane_id = split["result"]["pane"]["pane_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    ));
+    let second_pane_id = split();
 
     let command = format!(
         "sh -c 'echo READY $$ > {}; trap \"echo HUP >> {}\" HUP; while read line; do echo got:$line; echo got:$line >> {}; done'",

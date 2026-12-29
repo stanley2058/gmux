@@ -18,24 +18,13 @@ pub(super) fn run_server_command(args: &[String]) -> std::io::Result<Option<i32>
         "live-handoff" => server_live_handoff(&args[1..]).map(Some),
         "--handoff-import" => Ok(None),
         "reload-config" => server_reload_config(&args[1..]).map(Some),
-        "help" | "--help" | "-h" => {
-            print_server_help();
-            Ok(Some(0))
-        }
-        _ => {
-            print_server_help();
-            Ok(Some(2))
-        }
+        _ => Ok(Some(super::print_group_help("server"))),
     }
 }
 
 fn server_stop(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!("usage: gmux server stop");
-        return Ok(0);
-    }
     if !args.is_empty() {
-        eprintln!("usage: gmux server stop");
+        super::print_usage("server stop");
         return Ok(2);
     }
 
@@ -57,12 +46,8 @@ fn server_stop(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn server_reload_config(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!("usage: gmux server reload-config");
-        return Ok(0);
-    }
     if !args.is_empty() {
-        eprintln!("usage: gmux server reload-config");
+        super::print_usage("server reload-config");
         return Ok(2);
     }
 
@@ -73,16 +58,8 @@ fn server_reload_config(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn server_live_handoff(args: &[String]) -> std::io::Result<i32> {
-    if super::is_help_request(args) {
-        eprintln!(
-            "usage: gmux server live-handoff [--all-sessions] [--import-exe <path>] [--expected-protocol <n>] [--expected-version <version>]"
-        );
-        return Ok(0);
-    }
     let Some(mut parsed) = parse_live_handoff_args(args) else {
-        eprintln!(
-            "usage: gmux server live-handoff [--all-sessions] [--import-exe <path>] [--expected-protocol <n>] [--expected-version <version>]"
-        );
+        super::print_usage("server live-handoff");
         return Ok(2);
     };
 
@@ -220,18 +197,6 @@ fn apply_default_import_exe(params: &mut ServerLiveHandoffParams, current_exe: &
     if params.import_exe.is_none() {
         params.import_exe = Some(current_exe.display().to_string());
     }
-}
-
-fn print_server_help() {
-    eprintln!("gmux server commands:");
-    eprintln!("  gmux server                run as headless server");
-    eprintln!("  gmux server stop           stop the running server via the API socket");
-    eprintln!("  gmux server live-handoff   hand off live panes to a new local server");
-    eprintln!("    --all-sessions           hand off every running local session");
-    eprintln!("    --import-exe PATH        executable to import after handoff");
-    eprintln!("    --expected-protocol N    require the imported server protocol");
-    eprintln!("    --expected-version TEXT  require the imported server version");
-    eprintln!("  gmux server reload-config  reload config.toml in the running server");
 }
 
 #[cfg(test)]

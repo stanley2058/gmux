@@ -44,6 +44,7 @@ type RestoredSessionState = (
 );
 type RestoredTab = (
     crate::workspace::Tab,
+    HashMap<PaneId, usize>,
     Vec<TerminalState>,
     HashMap<TerminalId, TerminalRuntime>,
 );
@@ -249,8 +250,7 @@ fn restore_with_imports_and_failures(
             render_dirty: render_dirty.clone(),
         };
         let (restored, session_failed_imports) = restore_session_state(
-            &snapshot.tabs,
-            snapshot.active_tab,
+            snapshot,
             history,
             rows,
             cols,
@@ -270,8 +270,7 @@ fn restore_with_imports_and_failures(
 }
 
 fn restore_session_state(
-    tab_snaps: &[TabSnapshot],
-    active_tab: usize,
+    snapshot: &SessionSnapshot,
     history: Option<&SessionHistorySnapshot>,
     rows: u16,
     cols: u16,
@@ -281,9 +280,9 @@ fn restore_session_state(
     let mut tabs = Vec::new();
     let mut terminals = Vec::new();
     let mut terminal_runtimes = HashMap::new();
-    let mut public_pane_numbers = HashMap::new();
-    let mut next_public_pane_number = 1;
+    let mut saved_pane_numbers = HashMap::new();
     let mut failed_imports = 0;
+    let tab_snaps = &snapshot.tabs;
 
     for (idx, tab_snap) in tab_snaps.iter().enumerate() {
         let (restored_tab, tab_failed_imports) = restore_tab(
@@ -296,13 +295,10 @@ fn restore_session_state(
             imported_panes,
         );
         failed_imports += tab_failed_imports;
-        let Some((tab, restored_terminals, restored_runtimes)) = restored_tab else {
+        let Some((tab, pane_numbers, restored_terminals, restored_runtimes)) = restored_tab else {
             continue;
         };
-        for pane_id in tab.layout.pane_ids() {
-            public_pane_numbers.insert(pane_id, next_public_pane_number);
-            next_public_pane_number += 1;
-        }
+        saved_pane_numbers.extend(pane_numbers);
         terminals.extend(restored_terminals);
         terminal_runtimes.extend(restored_runtimes);
         tabs.push(tab);
@@ -311,6 +307,11 @@ fn restore_session_state(
     if tabs.is_empty() {
         return (None, failed_imports);
     }
+    let (public_pane_numbers, next_public_pane_number) = restore_public_pane_numbers(
+        tabs.iter().flat_map(|tab| tab.layout.pane_ids()),
+        &saved_pane_numbers,
+        snapshot.next_public_pane_number,
+    );
 
     (
         Some(SessionUiState {
@@ -319,7 +320,7 @@ fn restore_session_state(
             identity_cwd: identity_cwd_from_tabs(tab_snaps),
             public_pane_numbers,
             next_public_pane_number,
-            active_tab: active_tab.min(tabs.len().saturating_sub(1)),
+            active_tab: snapshot.active_tab.min(tabs.len().saturating_sub(1)),
             tabs,
             #[cfg(test)]
             test_runtimes: HashMap::new(),
@@ -327,6 +328,37 @@ fn restore_session_state(
         .map(|session_state| (session_state, terminals, terminal_runtimes)),
         failed_imports,
     )
+}
+
+/// Gives panes their saved numbers. Panes without a usable one, as in a snapshot
+/// from an older version, get new numbers.
+fn restore_public_pane_numbers(
+    pane_ids: impl Iterator<Item = PaneId>,
+    saved: &HashMap<PaneId, usize>,
+    saved_next: Option<usize>,
+) -> (HashMap<PaneId, usize>, usize) {
+    let usable = 1..=u32::MAX as usize;
+    let mut numbers = HashMap::new();
+    let mut used = HashSet::new();
+    let mut unnumbered = Vec::new();
+    for pane_id in pane_ids {
+        match saved.get(&pane_id) {
+            Some(&number) if usable.contains(&number) && used.insert(number) => {
+                numbers.insert(pane_id, number);
+            }
+            _ => unnumbered.push(pane_id),
+        }
+    }
+    let highest = used.into_iter().max().unwrap_or(0);
+    let mut next = saved_next
+        .filter(|next| usable.contains(next))
+        .unwrap_or(1)
+        .max(highest + 1);
+    for pane_id in unnumbered {
+        numbers.insert(pane_id, next);
+        next += 1;
+    }
+    (numbers, next)
 }
 
 fn identity_cwd_from_tabs(tabs: &[TabSnapshot]) -> PathBuf {
@@ -565,6 +597,13 @@ fn restore_tab(
         return (None, failed_imports);
     };
     let layout = TileLayout::from_saved(node, focus);
+    let pane_numbers = pane_ids
+        .iter()
+        .filter_map(|id| {
+            let saved = snap.panes.get(reverse_id_map.get(id)?)?;
+            Some((*id, saved.public_number?))
+        })
+        .collect();
 
     (
         Some((
@@ -579,10 +618,13 @@ fn restore_tab(
                 #[cfg(test)]
                 runtimes: HashMap::new(),
                 zoomed: snap.zoomed,
+                synchronized: false,
+                last_focused: 0,
                 events: runtime_context.events.clone(),
                 render_notify: runtime_context.render_notify.clone(),
                 render_dirty: runtime_context.render_dirty.clone(),
             },
+            pane_numbers,
             terminals,
             terminal_runtimes,
         )),
@@ -800,6 +842,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn restored_panes_keep_their_public_numbers() {
+        let [a, b, c, d] = [1, 2, 3, 4].map(PaneId::from_raw);
+        let numbers = |saved: &[(PaneId, usize)], next| {
+            let saved = saved.iter().copied().collect();
+            let (numbers, next) =
+                restore_public_pane_numbers([a, b, c, d].into_iter(), &saved, next);
+            ([a, b, c, d].map(|id| numbers[&id]), next)
+        };
+
+        assert_eq!(
+            numbers(&[(a, 7), (b, 2), (c, 5), (d, 1)], Some(12)),
+            ([7, 2, 5, 1], 12)
+        );
+        // Written by a version that did not save numbers.
+        assert_eq!(numbers(&[], None), ([1, 2, 3, 4], 5));
+        // Damaged: repeated, zero and out of range numbers, stale counter.
+        assert_eq!(
+            numbers(&[(a, 7), (b, 7), (c, 0), (d, usize::MAX)], Some(3)),
+            ([7, 8, 9, 10], 11)
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_applies_saved_public_pane_numbers() {
+        let (mut snapshot, _) = snapshot_with_saved_pane_history();
+        snapshot.tabs[0].panes.get_mut(&0).unwrap().public_number = Some(6);
+        snapshot.next_public_pane_number = Some(9);
+        let (events, _events_rx) = mpsc::channel(8);
+
+        let (session, _terminals, runtimes) = restore(
+            &snapshot,
+            None,
+            test_restore_options(false),
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::default()),
+        );
+
+        let session = session.expect("restored session");
+        let pane_id = session.tabs[0].root_pane;
+        assert_eq!(session.public_pane_number(pane_id), Some(6));
+        assert_eq!(session.next_public_pane_number, 9);
+        for runtime in runtimes.into_values() {
+            runtime.shutdown();
+        }
+    }
+
     #[tokio::test]
     async fn restore_seeds_saved_pane_history_into_runtime() {
         let (snapshot, history) = snapshot_with_saved_pane_history();
@@ -982,6 +1072,7 @@ mod tests {
                 cwd: cwd.clone(),
                 label: None,
                 launch_argv: None,
+                public_number: None,
             },
         );
         let history = SessionHistorySnapshot {
@@ -1008,6 +1099,7 @@ mod tests {
             version: super::super::snapshot::SNAPSHOT_VERSION,
             tabs: tabs.clone(),
             active_tab: 0,
+            next_public_pane_number: None,
         };
         (snapshot, history)
     }

@@ -278,6 +278,6 @@ impl App {
     }
 }
 
-fn tab_not_found(id: String, tab_id: &str) -> String {
+pub(super) fn tab_not_found(id: String, tab_id: &str) -> String {
     encode_error(id, "tab_not_found", format!("tab {tab_id} not found"))
 }
