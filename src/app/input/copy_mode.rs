@@ -63,19 +63,18 @@ impl App {
                 )
             })
             .map(|runtime| runtime.history_source());
-        let scan = source.and_then(|source| CopySearchScan::new(key, source).ok());
-        let (Some(mut scan), Some(pending)) = (scan, &self.state.copy_mode_search.pending) else {
+        let (Some(source), Some(pending)) = (source, &self.state.copy_mode_search.pending) else {
             self.state.copy_mode_search.pending = None;
             return;
         };
-        pending.adopt(&mut scan);
-        let mut scan = Box::new(scan);
+        let repeat = pending.repeat(key, source);
         let tx = self.event_tx.clone();
         let spawned = std::thread::Builder::new()
             .name("gmux-copy-search".into())
             .spawn(move || {
-                if scan.run_to_end() {
-                    let _ = tx.blocking_send(crate::events::AppEvent::CopySearchFinished(scan));
+                if let Some(scan) = repeat() {
+                    let event = crate::events::AppEvent::CopySearchFinished(Box::new(scan));
+                    let _ = tx.blocking_send(event);
                 }
             });
         if let Err(err) = spawned {

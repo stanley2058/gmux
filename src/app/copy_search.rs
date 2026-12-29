@@ -94,9 +94,20 @@ impl PendingCopySearch {
         self.query == query
     }
 
-    /// Lets a new scan deliver the result this is waiting for.
-    pub(crate) fn adopt(&self, scan: &mut CopySearchScan) {
-        scan.cancelled = self.cancelled.clone();
+    /// Repeats the scan from its start and delivers the result this is waiting
+    /// for. Building the regex can take a while, so that is left to the caller of
+    /// the returned function, which is `None` when the search was given up.
+    pub(crate) fn repeat(
+        &self,
+        key: CopySearchKey,
+        source: PaneHistorySource,
+    ) -> impl FnOnce() -> Option<CopySearchScan> + Send + 'static {
+        let cancelled = self.cancelled.clone();
+        move || {
+            let mut scan = CopySearchScan::new(key, source).ok()?;
+            scan.cancelled = cancelled;
+            scan.run_to_end().then_some(scan)
+        }
     }
 
     pub(crate) fn is_for_scan(&self, scan: &CopySearchScan) -> bool {
