@@ -1731,6 +1731,11 @@ fn ghostty_basic_cell_text_into(
 ) -> Result<(), crate::ghostty::Error> {
     text.clear();
     grapheme_codepoints.clear();
+    // libghostty-vt keeps some control characters as cells. The host would act on them or
+    // drop them, and the rest of the row would shift.
+    if char::from_u32(basic.codepoint).is_some_and(char::is_control) {
+        return Ok(());
+    }
     if basic.graphemes_len > 0 {
         return cells.grapheme_text_into(grapheme_codepoints, text);
     }

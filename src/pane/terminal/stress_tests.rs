@@ -312,3 +312,39 @@ fn random_output_and_resizes_keep_the_pane_usable() {
         assert!(text.contains("still alive"), "seed {seed}: {text:?}");
     });
 }
+
+#[test]
+fn control_characters_in_cells_never_reach_the_host() {
+    let terminal = crate::ghostty::Terminal::new(80, 4, 0).unwrap();
+    let (tx, _rx) = mpsc::channel(4);
+    let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
+    let area = Rect::new(0, 0, 80, 4);
+
+    for control in (0..0x20u8).map(char::from).chain('\u{7f}'..='\u{9f}') {
+        pane.process_pty_bytes(PaneId::from_raw(1), 0, b"\x1bc", &tx);
+        // Two of them, because an escape would otherwise swallow the letter.
+        let output = format!("a{control}{control}b");
+        pane.process_pty_bytes(PaneId::from_raw(1), 0, output.as_bytes(), &tx);
+
+        let backend = ratatui::backend::TestBackend::new(area.width, area.height);
+        let mut host = ratatui::Terminal::new(backend).unwrap();
+        host.draw(|frame| pane.render(frame, area, true)).unwrap();
+        let rendered: String = host
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            !rendered.contains(char::is_control),
+            "{control:?}: {rendered:?}"
+        );
+
+        let text = pane.visible_text();
+        assert!(
+            !text.contains(|c: char| c.is_control() && c != '\n'),
+            "{control:?}: {text:?}"
+        );
+    }
+}
