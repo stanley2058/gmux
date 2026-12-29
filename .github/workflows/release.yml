@@ -138,8 +138,12 @@ jobs:
 
       - name: Build release binary
         env:
-          GMUX_BUILD_COMMIT: ${{ github.sha }}
-        run: cargo build --release --locked --features self-update --target "${{ matrix.target }}"
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          GMUX_BUILD_COMMIT="$(git rev-parse HEAD)"
+          export GMUX_BUILD_COMMIT
+          cargo build --release --locked --features self-update --target "$TARGET"
 
       - name: Package archive
         env:
