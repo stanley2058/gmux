@@ -973,6 +973,7 @@ impl HeadlessServer {
         let manifest = crate::server::handoff::manifest_for(
             snapshot,
             panes,
+            crate::server::handoff_popups::capture(&self.app),
             screens_entries,
             params.expected_protocol,
             params.expected_version,
@@ -3749,6 +3750,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             api_rx,
             event_hub.clone(),
             &received.manifest.snapshot,
+            received.manifest.popups,
             &mut imports,
         )?;
         app.local_terminal_notifications = false;

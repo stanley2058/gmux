@@ -21,9 +21,7 @@ mod arrange;
 mod tab;
 
 pub use self::arrange::ArrangeError;
-#[cfg(test)]
-pub use self::tab::PopupPaneState;
-pub use self::tab::{PopupDimension, PopupGeometry, PopupPosition, Tab};
+pub use self::tab::{PopupDimension, PopupGeometry, PopupPaneState, PopupPosition, Tab};
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 const DEFAULT_SESSION_LABEL: &str = "session";
@@ -733,6 +731,19 @@ impl SessionUiState {
         self.public_pane_numbers
             .insert(pane_id, self.next_public_pane_number);
         self.next_public_pane_number += 1;
+    }
+
+    /// Registers a pane under the number it had in another server.
+    #[cfg(unix)]
+    pub(crate) fn adopt_public_pane_number(&mut self, pane_id: PaneId, number: Option<usize>) {
+        let taken = |number: &usize| self.public_pane_numbers.values().any(|used| used == number);
+        match number.filter(|number| !taken(number)) {
+            Some(number) => {
+                self.public_pane_numbers.insert(pane_id, number);
+                self.next_public_pane_number = self.next_public_pane_number.max(number + 1);
+            }
+            None => self.register_new_pane(pane_id),
+        }
     }
 
     fn unregister_pane(&mut self, pane_id: PaneId) {

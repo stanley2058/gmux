@@ -57,6 +57,9 @@ pub(crate) struct HandoffManifest {
     pub expected_protocol: Option<u32>,
     pub snapshot: crate::persist::SessionSnapshot,
     pub panes: Vec<crate::handoff_runtime::HandoffRuntimeState>,
+    /// Popups among `panes`, which the snapshot leaves out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub popups: Vec<crate::server::handoff_popups::PopupHandoff>,
     /// Offers the complete screens. Older servers ignore this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screens: Option<Vec<ScreensEntry>>,
@@ -368,6 +371,7 @@ pub(crate) fn report_owned(stream: &mut UnixStream) -> io::Result<()> {
 pub(crate) fn manifest_for(
     snapshot: crate::persist::SessionSnapshot,
     panes: Vec<crate::handoff_runtime::HandoffRuntimeState>,
+    popups: Vec<crate::server::handoff_popups::PopupHandoff>,
     screens: Option<Vec<ScreensEntry>>,
     expected_protocol: Option<u32>,
     expected_version: Option<String>,
@@ -380,6 +384,7 @@ pub(crate) fn manifest_for(
         expected_protocol,
         snapshot,
         panes,
+        popups,
         screens,
     }
 }
@@ -613,6 +618,7 @@ mod tests {
         manifest_for(
             snapshot,
             (0..panes).map(pane).collect(),
+            Vec::new(),
             screens,
             None,
             None,

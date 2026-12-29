@@ -826,6 +826,63 @@ fn live_handoff_preserves_pane_process_io() {
 }
 
 #[test]
+fn live_handoff_keeps_an_open_popup() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("gmux.sock");
+
+    let spawned = spawn_server(&config_home, &runtime_dir, &api_socket);
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    register_runtime_dir(&runtime_dir);
+    let call = |method: &str, params: serde_json::Value| {
+        let response = request(
+            &api_socket,
+            serde_json::json!({"id": "test:popup", "method": method, "params": params}),
+        );
+        assert_ok(response.clone());
+        response
+    };
+
+    let created = call(
+        "tab.create",
+        serde_json::json!({"cwd": "/tmp", "focus": true}),
+    );
+    let pane_id = created["result"]["root_pane"]["pane_id"].as_str().unwrap();
+    let popup = call(
+        "pane.popup",
+        serde_json::json!({
+            "target_pane_id": pane_id,
+            "focus": true,
+            "command": "echo popup-ready; while read line; do echo got:$line; done"
+        }),
+    );
+    let popup_id = popup["result"]["pane"]["pane_id"].as_str().unwrap();
+    wait_for_output(&api_socket, popup_id, "popup-ready");
+
+    call("server.live_handoff", serde_json::json!({}));
+    drop(spawned);
+    wait_for_api(&api_socket, Duration::from_secs(10));
+
+    wait_for_output(&api_socket, popup_id, "popup-ready");
+    let shown = call("pane.get", serde_json::json!({"pane_id": popup_id}));
+    assert_eq!(shown["result"]["pane"]["focused"], true, "{shown}");
+    call(
+        "pane.send_input",
+        serde_json::json!({"pane_id": popup_id, "text": "after", "keys": ["Enter"]}),
+    );
+    wait_for_output(&api_socket, popup_id, "got:after");
+
+    call("pane.close", serde_json::json!({"pane_id": popup_id}));
+    let shown = call("pane.get", serde_json::json!({"pane_id": pane_id}));
+    assert_eq!(shown["result"]["pane"]["focused"], true, "{shown}");
+
+    call("server.stop", serde_json::json!({}));
+    cleanup_test_base(&base);
+}
+
+#[test]
 fn live_handoff_preserves_alternate_screen_mouse_forwarding() {
     let _lock = test_lock();
     let base = unique_test_dir();

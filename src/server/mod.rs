@@ -10,6 +10,8 @@ pub(crate) mod crash_report;
 #[cfg(unix)]
 pub(crate) mod handoff;
 #[cfg(unix)]
+pub(crate) mod handoff_popups;
+#[cfg(unix)]
 pub(crate) mod handoff_screens;
 pub mod headless;
 pub(crate) mod input_queue;

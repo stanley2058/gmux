@@ -680,12 +680,14 @@ impl App {
         api_rx: tokio::sync::mpsc::UnboundedReceiver<crate::api::ApiRequestMessage>,
         event_hub: crate::api::EventHub,
         snapshot: &crate::persist::SessionSnapshot,
+        popups: Vec<crate::server::handoff_popups::PopupHandoff>,
         imports: &mut std::collections::HashMap<
             u32,
             crate::handoff_runtime::ImportedHandoffRuntime,
         >,
     ) -> io::Result<Self> {
         let mut app = Self::new(config, true, config_diagnostic, api_rx, event_hub);
+        let popups = crate::server::handoff_popups::take_imports(popups, imports);
         let (session, terminals, runtimes) = crate::persist::restore_handoff(
             snapshot,
             config.advanced.scrollback_limit_bytes,
@@ -709,6 +711,11 @@ impl App {
         app.state.terminals = terminals;
         app.terminal_runtimes = runtimes.into();
         app.state.collapse_to_single_session();
+        crate::server::handoff_popups::restore(
+            &mut app,
+            popups,
+            config.advanced.scrollback_limit_bytes,
+        )?;
         app.state.mode = app.state.terminal_or_navigate_mode();
         app.last_focus = app.state.session_index().and_then(|idx| {
             app.state
