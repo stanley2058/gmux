@@ -7,6 +7,7 @@ pub mod wire;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once, OnceLock};
@@ -619,12 +620,19 @@ fn runtime_dir_owner_alive(runtime_dir: &Path) -> bool {
     process_exists(owner_pid)
 }
 
-fn current_checkout_root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-}
-
+/// Matches only the exact binary Cargo built for this test run, so an installed or
+/// otherwise unrelated gmux server is never considered test-owned.
 fn is_test_gmux_binary(path: &Path) -> bool {
-    path.ends_with("target/debug/gmux") && path.starts_with(current_checkout_root())
+    static TEST_BINARY: OnceLock<PathBuf> = OnceLock::new();
+    let test_binary = TEST_BINARY.get_or_init(|| {
+        let built = Path::new(env!("CARGO_BIN_EXE_gmux"));
+        // /proc/<pid>/exe is fully resolved, but the target directory may be a symlink.
+        fs::canonicalize(built).unwrap_or_else(|_| built.to_path_buf())
+    });
+
+    // Linux appends this suffix when a rebuild replaces the binary of a running server.
+    let path = path.as_os_str().as_bytes();
+    path.strip_suffix(b" (deleted)").unwrap_or(path) == test_binary.as_os_str().as_bytes()
 }
 
 extern "C" fn run_atexit_cleanup() {
@@ -747,19 +755,25 @@ mod tests {
     }
 
     #[test]
-    fn test_binary_matcher_accepts_current_checkout_debug_binary() {
-        let binary = current_checkout_root().join("target/debug/gmux");
-        assert!(
-            is_test_gmux_binary(&binary),
-            "current checkout debug binary should be considered test-owned"
-        );
-    }
+    fn test_binary_matcher_accepts_only_the_binary_under_test() {
+        let binary = fs::canonicalize(env!("CARGO_BIN_EXE_gmux")).unwrap();
+        assert!(is_test_gmux_binary(&binary));
 
-    #[test]
-    fn test_binary_matcher_rejects_installed_binary() {
-        assert!(
-            !is_test_gmux_binary(Path::new("/home/can/.local/bin/gmux")),
-            "installed binaries must not be considered test-owned"
-        );
+        let mut replaced = binary.clone().into_os_string();
+        replaced.push(" (deleted)");
+        assert!(is_test_gmux_binary(Path::new(&replaced)));
+
+        for other in [
+            PathBuf::from("/home/can/.local/bin/gmux"),
+            PathBuf::from("/other/checkout/target/debug/gmux"),
+            binary.with_file_name("gmux-other"),
+            binary.join("gmux"),
+        ] {
+            assert!(
+                !is_test_gmux_binary(&other),
+                "{} must not be considered test-owned",
+                other.display()
+            );
+        }
     }
 }
