@@ -2453,6 +2453,16 @@ impl KeyEncoder {
 
     pub fn set_from_terminal(&mut self, terminal: &Terminal) {
         let _ = unsafe { ffi::ghostty_key_encoder_set_from_terminal(self.raw, terminal.raw()) };
+        // The host has already distinguished Alt from composed text. Refreshing
+        // the terminal modes resets Ghostty's Option handling each time.
+        let option_as_alt = ffi::GhosttyOptionAsAlt_GHOSTTY_OPTION_AS_ALT_TRUE;
+        let _ = unsafe {
+            ffi::ghostty_key_encoder_set(
+                self.raw,
+                ffi::GhosttyKeyEncoderOption_GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT,
+                ptr::from_ref(&option_as_alt).cast(),
+            )
+        };
         self.reporting = KeyReporting {
             kitty_flags: terminal.kitty_keyboard_flags().unwrap_or_default(),
             modify_other_keys: terminal.modify_other_keys().unwrap_or_default(),

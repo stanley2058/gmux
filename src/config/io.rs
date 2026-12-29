@@ -64,6 +64,10 @@ impl Config {
 }
 
 pub fn config_path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = crate::test_support::config_path() {
+        return path;
+    }
     if let Ok(path) = std::env::var(CONFIG_PATH_ENV_VAR) {
         return PathBuf::from(path);
     }

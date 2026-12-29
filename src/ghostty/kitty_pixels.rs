@@ -199,31 +199,36 @@ mod tests {
             &placements[1].data
         ));
     }
+
     #[test]
     fn images_load_neither_from_shared_memory_nor_from_files() {
-        let name = std::ffi::CString::new(format!("/gmux-image-{}", std::process::id())).unwrap();
-        let pixels = [1u8, 2, 3, 255];
-        // SAFETY: the name is a valid C string and the buffer covers its length.
-        unsafe {
-            let mode: libc::c_uint = 0o600;
-            let fd = libc::shm_open(name.as_ptr(), libc::O_CREAT | libc::O_RDWR, mode);
-            assert!(fd >= 0);
-            assert_eq!(libc::ftruncate(fd, pixels.len() as libc::off_t), 0);
-            assert_eq!(libc::write(fd, pixels.as_ptr().cast(), pixels.len()), 4);
-            libc::close(fd);
-        }
         let encode = |text: &[u8]| base64::engine::general_purpose::STANDARD.encode(text);
         let mut terminal = terminal();
 
-        let file = encode(format!("/dev/shm{}", name.to_str().unwrap()).as_bytes());
+        let dir = crate::test_support::TestDir::new();
+        let path = dir.0.join("pixel.rgba");
+        std::fs::write(&path, [1, 2, 3, 255]).unwrap();
+        let file = encode(path.as_os_str().as_encoded_bytes());
         terminal.write(format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=8,q=2;{file}\x1b\\").as_bytes());
         assert!(terminal.kitty_image_placements().unwrap().is_empty());
 
+        let name = std::ffi::CString::new(format!("/gmux-image-{}", std::process::id())).unwrap();
+        // A newly extended object contains zeros, one black RGB pixel. macOS
+        // does not support write(2) on a shared memory descriptor.
+        // SAFETY: the name is NUL-terminated and we exclusively own the new object.
+        unsafe {
+            let flags = libc::O_CREAT | libc::O_EXCL | libc::O_RDWR;
+            let mode: libc::c_uint = 0o600;
+            let fd = libc::shm_open(name.as_ptr(), flags, mode);
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            assert_eq!(libc::ftruncate(fd, 3), 0);
+            libc::close(fd);
+        }
         let shared = encode(name.as_bytes());
-        terminal.write(format!("\x1b_Ga=T,t=s,f=32,s=1,v=1,i=9,q=2;{shared}\x1b\\").as_bytes());
-        assert!(terminal.kitty_image_placements().unwrap().is_empty());
+        terminal.write(format!("\x1b_Ga=T,t=s,f=24,s=1,v=1,i=9,q=2;{shared}\x1b\\").as_bytes());
         // SAFETY: the name is a valid C string.
         let left_alone = unsafe { libc::shm_unlink(name.as_ptr()) } == 0;
         assert!(left_alone);
+        assert!(terminal.kitty_image_placements().unwrap().is_empty());
     }
 }

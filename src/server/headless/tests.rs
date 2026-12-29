@@ -1969,17 +1969,8 @@ fn local_keybinding_client_hides_server_keybinding_warnings() {
 
 #[test]
 fn local_keybinding_client_keeps_local_keybindings_after_settings_save() {
-    let path = std::env::temp_dir().join(format!(
-        "gmux-headless-settings-{}-{}.toml",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    let path = crate::test_support::TestConfig::new();
     std::fs::write(&path, "onboarding = false\n").unwrap();
-    let _guard = crate::test_support::env_lock();
-    std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
     let mut server = test_headless_server();
     let local_config: crate::config::Config = toml::from_str(
@@ -2026,28 +2017,16 @@ next_tab = ""
     assert!(server.app.state.toast.is_none());
     let content = std::fs::read_to_string(&path).unwrap();
     assert!(content.contains("delivery = \"gmux\""));
-
-    std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-    let _ = std::fs::remove_file(path);
 }
 
 #[test]
 fn invalid_server_keybindings_do_not_cache_local_keybindings_after_settings_save() {
-    let path = std::env::temp_dir().join(format!(
-        "gmux-headless-invalid-settings-{}-{}.toml",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    let path = crate::test_support::TestConfig::new();
     std::fs::write(
         &path,
         "onboarding = false\n[keys]\nnew_tab = \"x\"\n[ui.toast]\ndelivery = \"off\"\n",
     )
     .unwrap();
-    let _guard = crate::test_support::env_lock();
-    std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
     let mut server = test_headless_server();
     let previous_server_config: crate::config::Config =
@@ -2113,9 +2092,6 @@ next_tab = ""
         .bindings
         .iter()
         .any(|binding| binding.label == "prefix+m"));
-
-    std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-    let _ = std::fs::remove_file(path);
 }
 
 #[test]

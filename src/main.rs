@@ -57,16 +57,7 @@ mod update;
 mod workspace;
 
 #[cfg(test)]
-pub(crate) mod test_support {
-    use std::sync::{Mutex, MutexGuard, PoisonError};
-
-    /// Held by every test that reads or changes the process environment. A test that fails
-    /// while holding it must not fail the others, so poisoning is ignored.
-    pub(crate) fn env_lock() -> MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
+pub(crate) mod test_support;
 
 fn init_logging() {
     crate::logging::init_file_logging("gmux.log");

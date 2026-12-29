@@ -1845,23 +1845,12 @@ mod tests {
 
     #[test]
     fn reload_local_client_config_refreshes_redraw_on_focus_gained() {
-        let _guard = crate::test_support::env_lock();
-        let path = std::env::temp_dir().join(format!(
-            "gmux-client-config-reload-{}-{}.toml",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let path = crate::test_support::TestConfig::new();
         std::fs::write(&path, "[ui]\nredraw_on_focus_gained = false\n").unwrap();
-        let path_string = path.to_string_lossy().to_string();
-        let _env = EnvVarGuard::set(crate::config::CONFIG_PATH_ENV_VAR, &path_string);
         let mut redraw_on_focus_gained = true;
 
         reload_local_client_config(&mut redraw_on_focus_gained);
 
         assert!(!redraw_on_focus_gained);
-        let _ = std::fs::remove_file(path);
     }
 }

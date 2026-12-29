@@ -1924,18 +1924,6 @@ mod tests {
         assert_eq!(restore_calls.get(), 1);
     }
 
-    fn temp_config_path(name: &str) -> std::path::PathBuf {
-        let unique = format!(
-            "gmux-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        std::env::temp_dir().join(unique).join("config.toml")
-    }
-
     #[test]
     fn clipboard_write_event_shows_feedback_toast() {
         let mut app = test_app();
@@ -1999,15 +1987,12 @@ mod tests {
 
     #[test]
     fn reload_config_updates_live_state() {
-        let _guard = crate::test_support::env_lock();
-        let path = temp_config_path("reload-config-success");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let path = crate::test_support::TestConfig::new();
         std::fs::write(
             &path,
             "[terminal]\nterm = \"xterm-256color\"\ndefault_shell = \"nu\"\nshell_mode = \"non_login\"\nnew_cwd = \"home\"\n[keys]\nnew_tab = \"prefix+m\"\nprefix = \"ctrl+a\"\n[ui]\npane_panel_scope = \"current\"\nredraw_on_focus_gained = false\nright_click_passthrough_modifier = \"ctrl\"\n[ui.toast]\ndelivery = \"gmux\"\n[experimental]\nswitch_ascii_input_source_in_prefix = true\n",
         )
         .unwrap();
-        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
         let mut app = test_app();
         let report = app.reload_config();
@@ -2047,17 +2032,24 @@ mod tests {
         assert_eq!(toast.kind, crate::app::state::ToastKind::Finished);
         assert_eq!(toast.title, "reloaded config");
         assert_eq!(toast.context, "using config.toml");
+    }
 
-        std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    #[test]
+    fn onboarding_in_another_test_cannot_overwrite_the_config() {
+        let path = crate::test_support::TestConfig::new();
+        let contents = "[ui]\nsidebar_width = 34\n";
+        std::fs::write(&path, contents).unwrap();
+
+        std::thread::spawn(|| test_app().open_settings_from_onboarding())
+            .join()
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
     }
 
     #[test]
     fn reload_config_updates_sidebar_width_only_when_config_owned() {
-        let _guard = crate::test_support::env_lock();
-        let path = temp_config_path("reload-config-sidebar-width");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
+        let path = crate::test_support::TestConfig::new();
 
         let mut app = test_app();
         assert_eq!(
@@ -2078,17 +2070,11 @@ mod tests {
         assert_eq!(report.status, crate::config::ConfigReloadStatus::Applied);
         assert_eq!(app.state.default_sidebar_width, 35);
         assert_eq!(app.state.sidebar_width, 31);
-
-        std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn reload_config_updates_sidebar_bounds_and_reclamps() {
-        let _guard = crate::test_support::env_lock();
-        let path = temp_config_path("reload-config-sidebar-bounds");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
+        let path = crate::test_support::TestConfig::new();
 
         let mut app = test_app();
         // Default bounds.
@@ -2132,17 +2118,11 @@ mod tests {
             app.state.sidebar_width, 30,
             "manual width must re-clamp up to new min"
         );
-
-        std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn reload_config_updates_mobile_width_threshold() {
-        let _guard = crate::test_support::env_lock();
-        let path = temp_config_path("reload-config-mobile-width-threshold");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
+        let path = crate::test_support::TestConfig::new();
 
         let mut app = test_app();
         assert_eq!(
@@ -2155,9 +2135,6 @@ mod tests {
 
         assert_eq!(report.status, crate::config::ConfigReloadStatus::Applied);
         assert_eq!(app.state.mobile_width_threshold, 96);
-
-        std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
@@ -2181,10 +2158,7 @@ mod tests {
 
     #[test]
     fn reload_config_invalid_sidebar_bounds_keeps_previous_ui_and_returns_partial() {
-        let _guard = crate::test_support::env_lock();
-        let path = temp_config_path("reload-config-invalid-sidebar-bounds");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
+        let path = crate::test_support::TestConfig::new();
 
         let mut app = test_app();
         let original_min = app.state.sidebar_min_width;
@@ -2219,22 +2193,16 @@ mod tests {
                     && message.contains("sidebar_max_width")
                     && message.contains("greater")
             }));
-
-        std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn reload_config_keeps_current_keybinds_on_invalid_binding_but_applies_other_sections() {
-        let _guard = crate::test_support::env_lock();
-        let path = temp_config_path("reload-config-invalid-keybind");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let path = crate::test_support::TestConfig::new();
         std::fs::write(
             &path,
             "[keys]\nnew_tab = \"wat\"\n[ui.toast]\ndelivery = \"terminal\"\n",
         )
         .unwrap();
-        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
         let mut app = test_app();
         let original_prefix = (app.state.prefix_code, app.state.prefix_mods);
@@ -2258,22 +2226,16 @@ mod tests {
             .is_some_and(|message| {
                 message.contains("keys.new_tab") && message.contains("kept current keybinds")
             }));
-
-        std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn reload_config_preserves_invalid_ui_section_but_applies_valid_keys() {
-        let _guard = crate::test_support::env_lock();
-        let path = temp_config_path("reload-config-invalid-ui-section");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let path = crate::test_support::TestConfig::new();
         std::fs::write(
             &path,
             "[keys]\nnew_tab = \"prefix+m\"\n[ui.toast]\ndelivery = \"desktop\"\n",
         )
         .unwrap();
-        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
         let mut app = test_app();
         app.state.toast_config.delivery = crate::config::ToastDelivery::Gmux;
@@ -2294,22 +2256,16 @@ mod tests {
             .config_diagnostic
             .as_deref()
             .is_some_and(|message| message.contains("invalid ui config")));
-
-        std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn reload_config_preserves_invalid_terminal_section_but_applies_valid_ui() {
-        let _guard = crate::test_support::env_lock();
-        let path = temp_config_path("reload-config-invalid-terminal-section");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let path = crate::test_support::TestConfig::new();
         std::fs::write(
             &path,
             "[terminal]\ndefault_shell = \"nu\"\nshell_mode = \"sideways\"\nnew_cwd = \"home\"\n[ui.toast]\ndelivery = \"terminal\"\n",
         )
         .unwrap();
-        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
         let mut app = test_app();
         let original_default_shell = app.state.default_shell.clone();
@@ -2332,18 +2288,12 @@ mod tests {
             .config_diagnostic
             .as_deref()
             .is_some_and(|message| message.contains("invalid terminal config")));
-
-        std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn settings_save_toast_delivery_persists_then_applies_live_config() {
-        let _guard = crate::test_support::env_lock();
-        let path = temp_config_path("settings-save-toast-delivery");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let path = crate::test_support::TestConfig::new();
         std::fs::write(&path, "onboarding = false\n").unwrap();
-        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
         let mut app = test_app();
         assert_eq!(
@@ -2360,18 +2310,12 @@ mod tests {
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains("delivery = \"terminal\""));
         assert!(app.state.config_diagnostic.is_none());
-
-        std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn save_pane_panel_scope_persists_then_applies_live_config() {
-        let _guard = crate::test_support::env_lock();
-        let path = temp_config_path("save-pane-panel-scope");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let path = crate::test_support::TestConfig::new();
         std::fs::write(&path, "onboarding = false\n").unwrap();
-        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
         let mut app = test_app();
         assert_eq!(app.state.pane_panel_scope, state::PanePanelScope::All);
@@ -2382,18 +2326,12 @@ mod tests {
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains("pane_panel_scope = \"current\""));
         assert!(app.state.config_diagnostic.is_none());
-
-        std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn settings_save_pane_history_persists_then_applies_live_config() {
-        let _guard = crate::test_support::env_lock();
-        let path = temp_config_path("settings-save-pane-history");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let path = crate::test_support::TestConfig::new();
         std::fs::write(&path, "onboarding = false\n").unwrap();
-        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
         let mut app = test_app();
         assert!(!app.persist_pane_history);
@@ -2407,18 +2345,12 @@ mod tests {
         assert!(content.contains("[experimental]"));
         assert!(content.contains("pane_history = true"));
         assert!(app.state.config_diagnostic.is_none());
-
-        std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn settings_save_scalar_values_persist_then_apply_live_config() {
-        let _guard = crate::test_support::env_lock();
-        let path = temp_config_path("settings-save-scalar-values");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let path = crate::test_support::TestConfig::new();
         std::fs::write(&path, "onboarding = false\n").unwrap();
-        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
         let mut app = test_app();
 
@@ -2446,18 +2378,12 @@ mod tests {
         assert!(content.contains("manage_ssh_config = false"));
         assert!(content.contains("onboarding = true"));
         assert!(app.state.config_diagnostic.is_none());
-
-        std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn reload_config_keeps_current_state_on_invalid_toml() {
-        let _guard = crate::test_support::env_lock();
-        let path = temp_config_path("reload-config-invalid-toml");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let path = crate::test_support::TestConfig::new();
         std::fs::write(&path, "[keys\nnew_tab = \"g\"\n").unwrap();
-        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
         let mut app = test_app();
         let original_prefix = (app.state.prefix_code, app.state.prefix_mods);
@@ -2480,9 +2406,6 @@ mod tests {
                 message.contains("config parse error") && message.contains("keeping current config")
             }));
         assert!(app.state.toast.is_none());
-
-        std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[tokio::test]

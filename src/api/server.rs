@@ -752,11 +752,15 @@ mod tests {
         };
         let line = serde_json::to_string(&request).unwrap();
         let sent = format!("{line}\n");
-        let writer = std::thread::spawn(move || client.write_all(sent.as_bytes()));
+        // Keep the client connected while the server resets its read timeout.
+        let writer = std::thread::spawn(move || {
+            client.write_all(sent.as_bytes()).unwrap();
+            client
+        });
 
         let received = read_initial_request_line(&mut server).unwrap().unwrap();
         assert!(received == line);
-        writer.join().unwrap().unwrap();
+        drop(writer.join().unwrap());
     }
 
     #[test]

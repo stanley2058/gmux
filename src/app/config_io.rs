@@ -6,10 +6,10 @@ impl App {
         F: FnOnce(&str) -> String,
     {
         #[cfg(test)]
-        if std::env::var_os(crate::config::CONFIG_PATH_ENV_VAR).is_none() {
+        let Some(path) = crate::test_support::config_path() else {
             return false;
-        }
-
+        };
+        #[cfg(not(test))]
         let path = crate::config::config_path();
         if let Some(parent) = path.parent() {
             if let Err(err) = std::fs::create_dir_all(parent) {

@@ -1352,11 +1352,8 @@ mod tests {
     #[test]
     fn rename_session_rejects_running_source() {
         let _guard = crate::test_support::env_lock();
-        let config_home = std::env::temp_dir().join(format!(
-            "gmux-session-rename-running-{}",
-            std::process::id()
-        ));
-        std::env::set_var("XDG_CONFIG_HOME", &config_home);
+        let config_home = crate::test_support::TestDir::new();
+        std::env::set_var("XDG_CONFIG_HOME", &config_home.0);
         let socket_path = api_socket_path_for(Some("work"));
         std::fs::create_dir_all(socket_path.parent().unwrap()).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
@@ -1365,7 +1362,6 @@ mod tests {
 
         assert!(err.contains("session work is running"), "{err}");
         drop(listener);
-        std::fs::remove_dir_all(&config_home).unwrap();
         std::env::remove_var("XDG_CONFIG_HOME");
     }
 

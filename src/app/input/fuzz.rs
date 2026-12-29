@@ -312,29 +312,9 @@ fn tokio_runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-struct ConfigPathOverride(std::path::PathBuf);
-
-impl ConfigPathOverride {
-    fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("gmux-ui-fuzz-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, dir.join("config.toml"));
-        Self(dir)
-    }
-}
-
-impl Drop for ConfigPathOverride {
-    fn drop(&mut self) {
-        std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 #[test]
 fn ui_survives_random_keys_mouse_and_tiny_resizes() {
-    let _guard = crate::test_support::env_lock();
-    // Settings actions persist to the config file.
-    let _config_path = ConfigPathOverride::new();
+    let _config = crate::test_support::TestConfig::new();
     let runtime = tokio_runtime();
     let _entered = runtime.enter();
 
