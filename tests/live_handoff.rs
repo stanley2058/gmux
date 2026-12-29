@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use support::protocol::FrameData;
+use support::protocol::FrameUpdate;
 use support::{
     cleanup_test_base, client_handshake, decode_frame_payload, read_server_message,
     register_runtime_dir, register_spawned_gmux_pid, send_input, unregister_spawned_gmux_pid,
@@ -351,7 +351,7 @@ fn wait_for_file_contains(path: &Path, needle: &str, timeout: Duration) -> Strin
 
 /// Waits until the server has enabled mouse capture for this client and sent it a
 /// frame showing READY, so mouse input sent next reaches the pane application.
-fn wait_for_mouse_app_frame(stream: &mut UnixStream) -> FrameData {
+fn wait_for_mouse_app_frame(stream: &mut UnixStream) -> FrameUpdate {
     stream
         .set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
@@ -378,15 +378,14 @@ fn wait_for_mouse_app_frame(stream: &mut UnixStream) -> FrameData {
     panic!("no READY frame with mouse capture; last mouse capture was {mouse_capture:?}");
 }
 
-fn find_text_in_frame(frame: &FrameData, needle: &str) -> Option<(u16, u16)> {
-    let width = usize::from(frame.width.max(1));
-    for (row_idx, row) in frame.cells.chunks(width).enumerate() {
+fn find_text_in_frame(frame: &FrameUpdate, needle: &str) -> Option<(u16, u16)> {
+    for row in &frame.rows {
         let mut line = String::new();
-        for cell in row {
+        for cell in row.cells.iter() {
             line.push_str(&cell.symbol);
         }
         if let Some(col_idx) = line.find(needle) {
-            return Some((col_idx as u16, row_idx as u16));
+            return Some((col_idx as u16, row.y));
         }
     }
     None

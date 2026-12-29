@@ -2,6 +2,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
+use tokio::sync::mpsc::error::TrySendError;
 
 use super::modal::leave_modal;
 use crate::app::{state::Mode, App, AppState};
@@ -83,19 +84,25 @@ impl App {
 
     /// Paste without waiting for the pane. Returns whether it took the text.
     pub(crate) fn paste_into_focused_pane(&mut self, text: &str) -> bool {
+        let Some(pane_id) = self.state.session().and_then(|ws| ws.focused_pane_id()) else {
+            return false;
+        };
         let Some(runtime) = self
             .state
             .focused_runtime_in_session(&self.terminal_runtimes)
         else {
             return false;
         };
-        let sent = runtime.try_send_bytes(bytes::Bytes::from(runtime.paste_payload(text)));
-        self.send_to_synchronized_panes(|runtime| runtime.paste_payload(text).into_bytes());
-        if let Err(err) = sent {
-            tracing::warn!(%err, "failed to paste");
-            return false;
+        match runtime.try_send_bytes(bytes::Bytes::from(runtime.paste_payload(text))) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                self.show_refused_input_feedback();
+                return false;
+            }
+            Err(TrySendError::Closed(_)) => return false,
         }
-        self.arm_input_render_bypass();
+        self.send_to_synchronized_panes(|runtime| runtime.paste_payload(text).into_bytes());
+        self.arm_input_render_bypass(pane_id);
         true
     }
 }
@@ -242,6 +249,35 @@ mod tests {
         mouse(&mut app, click, close, 0);
         assert_eq!(app.state.mode, Mode::Terminal);
         assert!(sent.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn hovering_another_row_requests_a_render() {
+        let (mut app, _sent) = app_with_buffers(3);
+        let (list, ..) = picker_rects();
+        let mut hover = |row| {
+            let event = MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: list.x,
+                row: list.y + row,
+                modifiers: KeyModifiers::NONE,
+            };
+            app.route_client_events(vec![crate::raw_input::RawInputEvent::Mouse(event)], true)
+                .visual_change
+        };
+        assert!(hover(1));
+        assert!(!hover(1));
+        assert!(hover(2));
+    }
+
+    #[tokio::test]
+    async fn a_pane_that_reads_nothing_refuses_the_paste_visibly() {
+        let (mut app, _sent) = app_with_buffers(1);
+        let accepted = (0..10_000)
+            .take_while(|_| app.paste_into_focused_pane("text"))
+            .count();
+        assert!(accepted < 10_000);
+        assert!(app.state.copy_feedback.is_some());
     }
 
     #[tokio::test]

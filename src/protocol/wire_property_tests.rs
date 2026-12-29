@@ -116,10 +116,10 @@ fn random_server_message(rng: &mut TestRng) -> ServerMessage {
         },
         1 => {
             let (width, height) = (1 + rng.below(8) as u16, 1 + rng.below(4) as u16);
-            ServerMessage::Frame(FrameData {
-                cells: (0..width * height)
+            let mut frame = FrameData::from_cells(
+                (0..width * height)
                     .map(|_| CellData {
-                        symbol: random_text(rng, 4),
+                        symbol: random_text(rng, 4).as_str().into(),
                         fg: rng.next_u64() as u32,
                         bg: rng.next_u64() as u32,
                         modifier: rng.next_u64() as u16,
@@ -132,11 +132,11 @@ fn random_server_message(rng: &mut TestRng) -> ServerMessage {
                     .collect(),
                 width,
                 height,
-                cursor: None,
-                hyperlinks: vec![random_text(rng, 30)],
-                graphics: random_bytes(rng, 60),
-                debug_timing: None,
-            })
+            );
+            frame.hyperlinks = vec![random_text(rng, 30)];
+            let mut update = FrameUpdate::new(rng.next_u64(), None, &frame);
+            update.graphics = random_bytes(rng, 60);
+            ServerMessage::Frame(update)
         }
         2 => ServerMessage::Terminal(TerminalFrame {
             seq: rng.next_u64(),
@@ -243,18 +243,9 @@ fn random_bytes_are_rejected_without_large_allocations() {
 fn allocation_limit_accepts_the_largest_messages() {
     // Empty strings claim the most limit per encoded byte.
     for links in [0xffff, MAX_FRAME_SIZE - 64] {
-        assert_round_trips(
-            0,
-            &ServerMessage::Frame(FrameData {
-                cells: Vec::new(),
-                width: 0,
-                height: 0,
-                cursor: None,
-                hyperlinks: vec![String::new(); links],
-                graphics: Vec::new(),
-                debug_timing: None,
-            }),
-        );
+        let mut frame = FrameData::from_cells(Vec::new(), 0, 0);
+        frame.hyperlinks = vec![String::new(); links];
+        assert_round_trips(0, &ServerMessage::Frame(FrameUpdate::new(1, None, &frame)));
     }
     assert_round_trips(
         0,

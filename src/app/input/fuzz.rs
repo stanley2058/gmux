@@ -254,15 +254,13 @@ fn render(app: &mut App, (cols, rows): (u16, u16)) {
         true,
         crate::kitty_graphics::HostCellSize::default(),
     );
-    let hyperlinks =
-        crate::server::render_stream::visible_hyperlinks(&app.state, &app.terminal_runtimes);
-    let decorations =
-        crate::server::render_stream::visible_decorations(&app.state, &app.terminal_runtimes);
+    let details =
+        crate::server::render_stream::take_drawn_details(&app.state, &app.terminal_runtimes);
     let _ = crate::protocol::FrameData::from_ratatui_buffer_with_hyperlinks_and_decorations(
         &buffer,
         cursor,
-        &hyperlinks,
-        &decorations,
+        &details.hyperlinks,
+        &details.decorations,
     );
 }
 

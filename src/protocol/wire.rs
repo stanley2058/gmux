@@ -8,21 +8,25 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+use super::{CellSymbol, FrameData, FrameRow, FrameUpdate};
+
 // ---------------------------------------------------------------------------
 // Protocol constants
 // ---------------------------------------------------------------------------
 
 /// Current protocol version. Bumped when wire format changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// Maximum allowed frame payload size (2 MB). Frames larger than this are
 /// rejected to prevent denial-of-service via oversized length prefixes.
 pub const MAX_FRAME_SIZE: usize = 2 * 1024 * 1024;
 
-/// Maximum allowed server-to-client frame payload when Kitty graphics are enabled.
-/// Normal traffic keeps `MAX_FRAME_SIZE`; this larger cap is only for explicit
-/// image payloads that are naturally much larger after base64 encoding.
+/// Maximum allowed rendered frame payload. Frames carry a whole screen and may
+/// carry image uploads, which are naturally much larger after base64 encoding.
 pub const MAX_GRAPHICS_FRAME_SIZE: usize = 32 * 1024 * 1024;
+
+/// Maximum Kitty graphics bytes in one frame, leaving room for its text.
+pub const MAX_FRAME_GRAPHICS_BYTES: usize = MAX_GRAPHICS_FRAME_SIZE - 8 * 1024 * 1024;
 
 /// Maximum clipboard image payload size for remote paste bridging.
 pub const MAX_CLIPBOARD_IMAGE_PAYLOAD: usize = 16 * 1024 * 1024;
@@ -37,7 +41,7 @@ const LENGTH_PREFIX_BYTES: usize = 4;
 /// Render payload encoding negotiated during client handshake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RenderEncoding {
-    /// Send full semantic FrameData values. This is the local/default mode.
+    /// Send the changed rows of semantic frames. This is the local/default mode.
     SemanticFrame,
     /// Send already-diffed terminal ANSI byte streams.
     TerminalAnsi,
@@ -173,6 +177,9 @@ pub enum ClientMessage {
         /// Crossterm-compatible modifier bits for forwarded mouse wheel events.
         modifiers: u8,
     },
+
+    /// A frame update did not match the client's current frame; send a full one.
+    RequestFullFrame,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,7 +206,7 @@ pub enum AttachScrollSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CellData {
     /// Grapheme cluster displayed in this cell (usually 1–2 chars).
-    pub symbol: String,
+    pub symbol: CellSymbol,
     /// Foreground color as a packed u32 (0xAARRGGBB or ratatui Color index).
     pub fg: u32,
     /// Background color as a packed u32.
@@ -239,23 +246,21 @@ pub struct CursorState {
     pub shape: CursorShapeParam,
 }
 
-/// A rendered frame to be displayed by the client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FrameData {
-    /// Cells in row-major order. Length must equal `width * height`.
-    pub cells: Vec<CellData>,
-    /// Frame width in columns.
-    pub width: u16,
-    /// Frame height in rows.
-    pub height: u16,
-    /// Cursor state for this frame, if applicable.
-    pub cursor: Option<CursorState>,
-    /// OSC 8 hyperlink URIs referenced by cells.
-    pub hyperlinks: Vec<String>,
-    /// Kitty graphics protocol bytes to apply after the text frame.
-    pub graphics: Vec<u8>,
-    /// Optional timing metadata for client debug overlays.
-    pub debug_timing: Option<FrameDebugTiming>,
+impl CellData {
+    /// An unstyled cell.
+    pub(crate) fn plain(symbol: &str) -> Self {
+        Self {
+            symbol: symbol.into(),
+            fg: 0,
+            bg: 0,
+            modifier: 0,
+            underline_color: 0,
+            underline_style: UNDERLINE_NONE,
+            overline: false,
+            skip: false,
+            hyperlink: None,
+        }
+    }
 }
 
 /// Server-side timing metadata attached to frames for opt-in client debug overlays.
@@ -328,8 +333,9 @@ impl FrameData {
         }
         let decorations_by_position: HashMap<(u16, u16), CellDecorations> =
             decorations.iter().copied().collect();
-        let mut cells = Vec::with_capacity((width as usize) * (height as usize));
+        let mut rows = Vec::with_capacity(usize::from(height));
         for row in 0..height {
+            let mut cells = Vec::with_capacity(usize::from(width));
             for col in 0..width {
                 let cell = buffer.cell((col, row)).expect("cell within bounds");
                 let default_underline_style =
@@ -360,7 +366,7 @@ impl FrameData {
                         }))
                     });
                 cells.push(CellData {
-                    symbol: cell.symbol().to_owned(),
+                    symbol: cell.symbol().into(),
                     fg: color_to_u32(cell.fg),
                     bg: color_to_u32(cell.bg),
                     modifier: modifier_to_u16(cell.modifier),
@@ -371,36 +377,27 @@ impl FrameData {
                     hyperlink,
                 });
             }
+            rows.push(FrameRow::new(cells));
         }
 
         FrameData {
-            cells,
+            rows,
             width,
             height,
             cursor,
             hyperlinks: hyperlink_uris,
-            graphics: Vec::new(),
-            debug_timing: None,
         }
     }
 
     /// Reconstructs a ratatui `Buffer` from this frame data.
-    ///
-    /// Returns `None` if the cells vector length doesn't match `width * height`.
     #[cfg(test)]
-    pub fn to_ratatui_buffer(&self) -> Option<ratatui::buffer::Buffer> {
-        let expected = (self.width as usize) * (self.height as usize);
-        if self.cells.len() != expected {
-            return None;
-        }
-
+    pub fn to_ratatui_buffer(&self) -> ratatui::buffer::Buffer {
         let area = ratatui::layout::Rect::new(0, 0, self.width, self.height);
         let mut buffer = ratatui::buffer::Buffer::filled(area, ratatui::buffer::Cell::new(" "));
 
         for row in 0..self.height {
             for col in 0..self.width {
-                let idx = (row as usize) * (self.width as usize) + (col as usize);
-                let cell_data = &self.cells[idx];
+                let cell_data = self.cell(col, row);
                 let cell = buffer.cell_mut((col, row)).expect("cell within bounds");
                 cell.set_symbol(&cell_data.symbol);
                 cell.fg = u32_to_color(cell_data.fg);
@@ -416,7 +413,7 @@ impl FrameData {
             }
         }
 
-        Some(buffer)
+        buffer
     }
 }
 
@@ -461,7 +458,7 @@ pub enum ServerMessage {
     },
 
     /// A rendered frame to be displayed by a semantic-frame client.
-    Frame(FrameData),
+    Frame(FrameUpdate),
 
     /// Terminal bytes to write directly for a terminal-ANSI client.
     Terminal(TerminalFrame),
@@ -646,21 +643,26 @@ impl From<io::Error> for FramingError {
 /// Returns `FramingError::Bincode` if the payload length exceeds `u32::MAX`
 /// (would be truncated by the length prefix cast).
 pub fn write_message<W: Write, M: Serialize>(writer: &mut W, msg: &M) -> Result<(), FramingError> {
-    let payload = bincode::serde::encode_to_vec(msg, bincode::config::standard())
-        .map_err(|e| FramingError::Bincode(e.to_string()))?;
-
-    let len = payload.len();
-    if len > u32::MAX as usize {
-        return Err(FramingError::Bincode(format!(
-            "payload length {len} exceeds u32::MAX ({}), would be truncated by length prefix",
-            u32::MAX
-        )));
-    }
-
-    writer.write_all(&(len as u32).to_le_bytes())?;
-    writer.write_all(&payload)?;
+    writer.write_all(&encode_message(msg)?)?;
     writer.flush()?;
     Ok(())
+}
+
+/// Serializes a message into one buffer holding its length prefix and payload.
+pub fn encode_message<M: Serialize>(msg: &M) -> Result<Vec<u8>, FramingError> {
+    let mut framed = vec![0; LENGTH_PREFIX_BYTES];
+    bincode::serde::encode_into_std_write(msg, &mut framed, bincode::config::standard())
+        .map_err(|e| FramingError::Bincode(e.to_string()))?;
+
+    let len = framed.len() - LENGTH_PREFIX_BYTES;
+    let prefix = u32::try_from(len).map_err(|_| {
+        FramingError::Bincode(format!(
+            "payload length {len} exceeds u32::MAX ({}), would be truncated by length prefix",
+            u32::MAX
+        ))
+    })?;
+    framed[..LENGTH_PREFIX_BYTES].copy_from_slice(&prefix.to_le_bytes());
+    Ok(framed)
 }
 
 /// Reads and deserializes a length-prefixed frame from a reader.
@@ -935,100 +937,101 @@ mod tests {
     fn server_frame_roundtrip_nontrivial() {
         // Build a 3×2 frame with varied styles (≥2×2).
         let frame = FrameData {
-            cells: vec![
-                CellData {
-                    symbol: "H".into(),
-                    fg: color_to_u32(Color::Red),
-                    bg: color_to_u32(Color::Black),
-                    modifier: Modifier::BOLD.bits(),
-                    underline_color: 0,
-                    underline_style: UNDERLINE_NONE,
-                    overline: false,
-                    skip: false,
-                    hyperlink: None,
-                },
-                CellData {
-                    symbol: "i".into(),
-                    fg: color_to_u32(Color::Green),
-                    bg: color_to_u32(Color::Reset),
-                    modifier: Modifier::ITALIC.bits(),
-                    underline_color: 0,
-                    underline_style: UNDERLINE_NONE,
-                    overline: false,
-                    skip: false,
-                    hyperlink: None,
-                },
-                CellData {
-                    symbol: "!".into(),
-                    fg: color_to_u32(Color::Rgb(255, 128, 0)),
-                    bg: color_to_u32(Color::Indexed(220)),
-                    modifier: (Modifier::BOLD | Modifier::UNDERLINED).bits(),
-                    underline_color: color_to_u32(Color::Rgb(1, 2, 3)),
-                    underline_style: UNDERLINE_CURLY,
-                    overline: true,
-                    skip: false,
-                    hyperlink: Some(0),
-                },
-                CellData {
-                    symbol: " ".into(),
-                    fg: color_to_u32(Color::Reset),
-                    bg: color_to_u32(Color::Reset),
-                    modifier: Modifier::empty().bits(),
-                    underline_color: 0,
-                    underline_style: UNDERLINE_NONE,
-                    overline: false,
-                    skip: true,
-                    hyperlink: None,
-                },
-                CellData {
-                    symbol: "→".into(), // multi-byte grapheme
-                    fg: color_to_u32(Color::Cyan),
-                    bg: color_to_u32(Color::Blue),
-                    modifier: Modifier::REVERSED.bits(),
-                    underline_color: 0,
-                    underline_style: UNDERLINE_NONE,
-                    overline: false,
-                    skip: false,
-                    hyperlink: None,
-                },
-                CellData {
-                    symbol: "🦀".into(), // emoji, wide grapheme cluster
-                    fg: color_to_u32(Color::Yellow),
-                    bg: color_to_u32(Color::Magenta),
-                    modifier: Modifier::empty().bits(),
-                    underline_color: 0,
-                    underline_style: UNDERLINE_NONE,
-                    overline: false,
-                    skip: false,
-                    hyperlink: None,
-                },
-            ],
-            width: 3,
-            height: 2,
-            cursor: Some(CursorState {
+            hyperlinks: vec!["https://example.com".to_owned()],
+            ..FrameData::from_cells(
+                vec![
+                    CellData {
+                        symbol: "H".into(),
+                        fg: color_to_u32(Color::Red),
+                        bg: color_to_u32(Color::Black),
+                        modifier: Modifier::BOLD.bits(),
+                        underline_color: 0,
+                        underline_style: UNDERLINE_NONE,
+                        overline: false,
+                        skip: false,
+                        hyperlink: None,
+                    },
+                    CellData {
+                        symbol: "i".into(),
+                        fg: color_to_u32(Color::Green),
+                        bg: color_to_u32(Color::Reset),
+                        modifier: Modifier::ITALIC.bits(),
+                        underline_color: 0,
+                        underline_style: UNDERLINE_NONE,
+                        overline: false,
+                        skip: false,
+                        hyperlink: None,
+                    },
+                    CellData {
+                        symbol: "!".into(),
+                        fg: color_to_u32(Color::Rgb(255, 128, 0)),
+                        bg: color_to_u32(Color::Indexed(220)),
+                        modifier: (Modifier::BOLD | Modifier::UNDERLINED).bits(),
+                        underline_color: color_to_u32(Color::Rgb(1, 2, 3)),
+                        underline_style: UNDERLINE_CURLY,
+                        overline: true,
+                        skip: false,
+                        hyperlink: Some(0),
+                    },
+                    CellData {
+                        symbol: " ".into(),
+                        fg: color_to_u32(Color::Reset),
+                        bg: color_to_u32(Color::Reset),
+                        modifier: Modifier::empty().bits(),
+                        underline_color: 0,
+                        underline_style: UNDERLINE_NONE,
+                        overline: false,
+                        skip: true,
+                        hyperlink: None,
+                    },
+                    CellData {
+                        symbol: "→".into(),
+                        fg: color_to_u32(Color::Cyan),
+                        bg: color_to_u32(Color::Blue),
+                        modifier: Modifier::REVERSED.bits(),
+                        underline_color: 0,
+                        underline_style: UNDERLINE_NONE,
+                        overline: false,
+                        skip: false,
+                        hyperlink: None,
+                    },
+                    CellData {
+                        symbol: "🦀".into(),
+                        fg: color_to_u32(Color::Yellow),
+                        bg: color_to_u32(Color::Magenta),
+                        modifier: Modifier::empty().bits(),
+                        underline_color: 0,
+                        underline_style: UNDERLINE_NONE,
+                        overline: false,
+                        skip: false,
+                        hyperlink: None,
+                    },
+                ],
+                3,
+                2,
+            )
+            .with_cursor(CursorState {
                 x: 0,
                 y: 0,
                 visible: true,
                 shape: 6,
-            }),
-            hyperlinks: vec!["https://example.com".to_owned()],
-            graphics: Vec::new(),
-            debug_timing: None,
+            })
         };
-        let msg = ServerMessage::Frame(frame.clone());
+        let msg = ServerMessage::Frame(FrameUpdate::new(1, None, &frame));
         let encoded = bincode::serde::encode_to_vec(&msg, bincode::config::standard()).unwrap();
         let (decoded, _): (ServerMessage, _) =
             bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
         assert_eq!(msg, decoded);
         match decoded {
-            ServerMessage::Frame(frame) => {
-                assert_eq!(frame.cells[2].hyperlink, Some(0));
+            ServerMessage::Frame(update) => {
+                let frame = update.apply(None).unwrap();
+                assert_eq!(frame.cell(2, 0).hyperlink, Some(0));
                 assert_eq!(
-                    frame.cells[2].underline_color,
+                    frame.cell(2, 0).underline_color,
                     color_to_u32(Color::Rgb(1, 2, 3))
                 );
-                assert_eq!(frame.cells[2].underline_style, UNDERLINE_CURLY);
-                assert!(frame.cells[2].overline);
+                assert_eq!(frame.cell(2, 0).underline_style, UNDERLINE_CURLY);
+                assert!(frame.cell(2, 0).overline);
                 assert_eq!(frame.hyperlinks, vec!["https://example.com".to_owned()]);
             }
             other => panic!("expected frame, got {other:?}"),
@@ -1165,9 +1168,9 @@ mod tests {
         let cells: Vec<CellData> = (0..(width as usize) * (height as usize))
             .map(|i| CellData {
                 symbol: if i % 256 < 32 {
-                    " ".to_owned()
+                    " ".into()
                 } else {
-                    format!("{:03}", i % 1000)
+                    format!("{:03}", i % 1000).into()
                 },
                 fg: color_to_u32(Color::Rgb((i % 256) as u8, ((i / 256) % 256) as u8, 128)),
                 bg: color_to_u32(Color::Indexed((i % 256) as u8)),
@@ -1180,21 +1183,13 @@ mod tests {
             })
             .collect();
 
-        let frame = FrameData {
-            cells,
-            width,
-            height,
-            cursor: Some(CursorState {
-                x: 10,
-                y: 5,
-                visible: true,
-                shape: 0,
-            }),
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
-        let msg = ServerMessage::Frame(frame);
+        let frame = FrameData::from_cells(cells, width, height).with_cursor(CursorState {
+            x: 10,
+            y: 5,
+            visible: true,
+            shape: 0,
+        });
+        let msg = ServerMessage::Frame(FrameUpdate::new(1, None, &frame));
 
         let mut buf = Vec::new();
         write_message(&mut buf, &msg).unwrap();
@@ -1479,28 +1474,28 @@ mod tests {
         // Verify frame dimensions.
         assert_eq!(frame.width, 5);
         assert_eq!(frame.height, 3);
-        assert_eq!(frame.cells.len(), 15);
+        assert_eq!(frame.cells().count(), 15);
         assert_eq!(frame.cursor, Some(cursor));
 
         // Verify specific cells survived the conversion.
-        assert_eq!(frame.cells[0].symbol, "H");
-        assert_eq!(frame.cells[0].fg, color_to_u32(Color::Red));
-        assert_eq!(frame.cells[0].modifier, Modifier::BOLD.bits());
+        assert_eq!(frame.cell(0, 0).symbol, "H");
+        assert_eq!(frame.cell(0, 0).fg, color_to_u32(Color::Red));
+        assert_eq!(frame.cell(0, 0).modifier, Modifier::BOLD.bits());
 
-        assert_eq!(frame.cells[1].symbol, "i");
-        assert_eq!(frame.cells[1].fg, color_to_u32(Color::Green));
-        assert_eq!(frame.cells[1].modifier, Modifier::ITALIC.bits());
+        assert_eq!(frame.cell(1, 0).symbol, "i");
+        assert_eq!(frame.cell(1, 0).fg, color_to_u32(Color::Green));
+        assert_eq!(frame.cell(1, 0).modifier, Modifier::ITALIC.bits());
 
-        assert_eq!(frame.cells[2].symbol, "!");
-        assert_eq!(frame.cells[2].fg, color_to_u32(Color::Rgb(255, 128, 0)));
-        assert_eq!(frame.cells[2].bg, color_to_u32(Color::Indexed(220)));
+        assert_eq!(frame.cell(2, 0).symbol, "!");
+        assert_eq!(frame.cell(2, 0).fg, color_to_u32(Color::Rgb(255, 128, 0)));
+        assert_eq!(frame.cell(2, 0).bg, color_to_u32(Color::Indexed(220)));
 
         let with_links = FrameData::from_ratatui_buffer_with_hyperlinks(
             &buffer,
             None,
             &[((1, 0), "i".to_owned(), "https://example.com".to_owned())],
         );
-        assert_eq!(with_links.cells[1].hyperlink, Some(0));
+        assert_eq!(with_links.cell(1, 0).hyperlink, Some(0));
         assert_eq!(
             with_links.hyperlinks,
             vec!["https://example.com".to_owned()]
@@ -1520,14 +1515,17 @@ mod tests {
             )],
         );
         assert_eq!(
-            with_decorations.cells[2].underline_color,
+            with_decorations.cell(2, 0).underline_color,
             color_to_u32(Color::Rgb(1, 2, 3))
         );
-        assert_eq!(with_decorations.cells[2].underline_style, UNDERLINE_DASHED);
-        assert!(with_decorations.cells[2].overline);
+        assert_eq!(
+            with_decorations.cell(2, 0).underline_style,
+            UNDERLINE_DASHED
+        );
+        assert!(with_decorations.cell(2, 0).overline);
 
         // Convert back to ratatui buffer and compare.
-        let restored = frame.to_ratatui_buffer().expect("should reconstruct");
+        let restored = frame.to_ratatui_buffer();
         assert_eq!(restored.area, area);
         assert_eq!(restored.cell((0, 0)).unwrap().symbol(), "H");
         assert_eq!(restored.cell((0, 0)).unwrap().fg, Color::Red);
@@ -1535,33 +1533,6 @@ mod tests {
         assert_eq!(restored.cell((1, 0)).unwrap().symbol(), "i");
         assert_eq!(restored.cell((2, 0)).unwrap().symbol(), "!");
         assert_eq!(restored.cell((2, 0)).unwrap().fg, Color::Rgb(255, 128, 0));
-    }
-
-    #[test]
-    fn frame_data_rejects_mismatched_cell_count() {
-        let frame = FrameData {
-            cells: vec![
-                CellData {
-                    symbol: "X".into(),
-                    fg: 0,
-                    bg: 0,
-                    modifier: 0,
-                    underline_color: 0,
-                    underline_style: UNDERLINE_NONE,
-                    overline: false,
-                    skip: false,
-                    hyperlink: None,
-                };
-                5
-            ], // 5 cells but 3×2 = 6 expected
-            width: 3,
-            height: 2,
-            cursor: None,
-            hyperlinks: Vec::new(),
-            graphics: Vec::new(),
-            debug_timing: None,
-        };
-        assert!(frame.to_ratatui_buffer().is_none());
     }
 
     // ---- Color conversion coverage ----

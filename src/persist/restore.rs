@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -11,6 +10,7 @@ use tracing::{error, warn};
 use crate::events::AppEvent;
 use crate::layout::{Node, PaneId, TileLayout};
 use crate::pane::PaneState;
+use crate::render_signal::RenderSignal;
 use crate::terminal::{TerminalId, TerminalRuntime, TerminalState};
 use crate::workspace::SessionUiState;
 
@@ -29,7 +29,7 @@ struct RestoreRuntimeContext<'a> {
     restore_processes: bool,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
-    render_dirty: Arc<AtomicBool>,
+    render_dirty: Arc<RenderSignal>,
 }
 
 type RestoredSession = (
@@ -69,7 +69,7 @@ pub fn restore(
     options: RestoreOptions<'_>,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
-    render_dirty: Arc<AtomicBool>,
+    render_dirty: Arc<RenderSignal>,
 ) -> RestoredSession {
     let mut imported_panes = HashMap::new();
     restore_with_imports(
@@ -98,7 +98,7 @@ pub fn restore_handoff(
     imports: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
-    render_dirty: Arc<AtomicBool>,
+    render_dirty: Arc<RenderSignal>,
 ) -> std::io::Result<RestoredSession> {
     restore_with_imports_strict(
         snapshot,
@@ -165,7 +165,7 @@ fn restore_with_imports_strict(
     imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
-    render_dirty: Arc<AtomicBool>,
+    render_dirty: Arc<RenderSignal>,
 ) -> std::io::Result<RestoredSession> {
     let (restored, failed_imports) = restore_with_imports_and_failures(
         snapshot,
@@ -205,7 +205,7 @@ fn restore_with_imports(
     imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
-    render_dirty: Arc<AtomicBool>,
+    render_dirty: Arc<RenderSignal>,
 ) -> RestoredSession {
     restore_with_imports_and_failures(
         snapshot,
@@ -234,7 +234,7 @@ fn restore_with_imports_and_failures(
     imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
-    render_dirty: Arc<AtomicBool>,
+    render_dirty: Arc<RenderSignal>,
 ) -> RestoreFailures<RestoredSession> {
     let mut session = None;
     let mut terminals = HashMap::new();
@@ -878,7 +878,7 @@ mod tests {
             test_restore_options(false),
             events,
             Arc::new(Notify::new()),
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(RenderSignal::default()),
         );
 
         let session = session.expect("restored session");
@@ -895,7 +895,7 @@ mod tests {
         let (snapshot, history) = snapshot_with_saved_pane_history();
         let (events, _events_rx) = mpsc::channel(8);
         let render_notify = Arc::new(Notify::new());
-        let render_dirty = Arc::new(AtomicBool::new(false));
+        let render_dirty = Arc::<RenderSignal>::default();
 
         let (_workspaces, _terminals, runtimes) = restore(
             &snapshot,
@@ -929,7 +929,7 @@ mod tests {
         let (snapshot, _history) = snapshot_with_saved_pane_history();
         let (events, _events_rx) = mpsc::channel(8);
         let render_notify = Arc::new(Notify::new());
-        let render_dirty = Arc::new(AtomicBool::new(false));
+        let render_dirty = Arc::<RenderSignal>::default();
 
         let (_workspaces, _terminals, runtimes) = restore(
             &snapshot,
@@ -965,7 +965,7 @@ mod tests {
         snapshot.tabs[0].panes.get_mut(&0).unwrap().launch_argv = Some(argv.clone());
         let (events, _events_rx) = mpsc::channel(8);
         let render_notify = Arc::new(Notify::new());
-        let render_dirty = Arc::new(AtomicBool::new(false));
+        let render_dirty = Arc::<RenderSignal>::default();
 
         let (_workspaces, terminals, runtimes) = restore(
             &snapshot,
@@ -1008,7 +1008,7 @@ mod tests {
         ]);
         let (events, _events_rx) = mpsc::channel(8);
         let render_notify = Arc::new(Notify::new());
-        let render_dirty = Arc::new(AtomicBool::new(false));
+        let render_dirty = Arc::<RenderSignal>::default();
 
         let (_workspaces, terminals, _runtimes) = restore(
             &snapshot,
@@ -1031,7 +1031,7 @@ mod tests {
             Some(vec!["/definitely/not/a/gmux-test-command".to_string()]);
         let (events, _events_rx) = mpsc::channel(8);
         let render_notify = Arc::new(Notify::new());
-        let render_dirty = Arc::new(AtomicBool::new(false));
+        let render_dirty = Arc::<RenderSignal>::default();
 
         let (_workspaces, terminals, runtimes) = restore(
             &snapshot,

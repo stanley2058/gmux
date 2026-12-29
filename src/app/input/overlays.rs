@@ -18,7 +18,34 @@ fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
     col >= rect.x && col < rect.x + rect.width && row >= rect.y && row < rect.y + rect.height
 }
 
+/// Everything that moving the mouse without a button can change on screen.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HoverState {
+    global_menu: usize,
+    context_menu: Option<usize>,
+    navigator: (usize, usize),
+    paste_buffers: super::paste_buffers::PasteBufferPicker,
+}
+
+impl AppState {
+    pub(crate) fn hover_state(&self) -> HoverState {
+        HoverState {
+            global_menu: self.global_menu.highlighted,
+            context_menu: self.context_menu.as_ref().map(|menu| menu.list.highlighted),
+            navigator: (self.navigator.selected, self.navigator.scroll),
+            paste_buffers: self.paste_buffer_picker,
+        }
+    }
+}
+
 impl App {
+    /// Handles a mouse event and returns whether the view may have changed.
+    pub(crate) fn handle_mouse_for_view(&mut self, mouse: MouseEvent) -> bool {
+        let hover = (mouse.kind == MouseEventKind::Moved).then(|| self.state.hover_state());
+        self.handle_mouse(mouse);
+        hover != Some(self.state.hover_state())
+    }
+
     pub(super) fn handle_overlay_mouse(&mut self, mouse: MouseEvent) -> bool {
         if self.state.mode == Mode::Navigator {
             match mouse.kind {

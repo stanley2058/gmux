@@ -99,13 +99,16 @@ impl App {
         if self.state.mode != Mode::Terminal {
             return;
         }
+        let Some(pane_id) = self.state.session().and_then(|ws| ws.focused_pane_id()) else {
+            return;
+        };
         self.send_to_synchronized_panes(|runtime| runtime.paste_payload(&text).into_bytes());
         if let Some(rt) = self
             .state
             .focused_runtime_in_session(&self.terminal_runtimes)
         {
             if rt.send_paste(text).await.is_ok() {
-                self.arm_input_render_bypass();
+                self.arm_input_render_bypass(pane_id);
             }
         }
     }

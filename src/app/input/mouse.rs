@@ -2059,6 +2059,32 @@ mod tests {
     }
 
     #[test]
+    fn mouse_moves_request_a_render_only_when_the_hovered_item_changes() {
+        fn route(app: &mut crate::app::App, column: u16, row: u16) -> bool {
+            let event = mouse(MouseEventKind::Moved, column, row);
+            app.route_client_events(vec![crate::raw_input::RawInputEvent::Mouse(event)], true)
+                .visual_change
+        }
+        let mut app = app_for_mouse_test();
+        app.state.mode = Mode::Terminal;
+        assert!(!route(&mut app, 40, 10));
+
+        app.state.context_menu = Some(ContextMenuState {
+            kind: ContextMenuKind::Tab {
+                session_idx: 0,
+                tab_idx: 0,
+            },
+            x: 2,
+            y: 2,
+            list: MenuListState::new(0),
+        });
+        app.state.mode = Mode::ContextMenu;
+        let menu = app.state.context_menu_rect().unwrap();
+        assert!(route(&mut app, menu.x + 2, menu.y + 2));
+        assert!(!route(&mut app, menu.x + 3, menu.y + 2));
+    }
+
+    #[test]
     fn hovering_context_menu_updates_highlight() {
         let mut app = app_for_mouse_test();
         app.state.context_menu = Some(ContextMenuState {

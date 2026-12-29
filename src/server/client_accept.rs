@@ -9,6 +9,7 @@ use tracing::{debug, warn};
 
 use crate::accept::AcceptLoop;
 use crate::server::client_transport::{self, ServerEvent};
+use crate::server::input_queue::InputSender;
 
 /// What a newly accepted client connection needs to talk to the main loop.
 #[derive(Clone)]
@@ -16,7 +17,7 @@ pub(crate) struct ClientAcceptContext {
     pub(crate) next_client_id: Arc<AtomicU64>,
     pub(crate) should_quit: Arc<AtomicBool>,
     pub(crate) server_event_tx: mpsc::Sender<ServerEvent>,
-    pub(crate) server_input_tx: mpsc::UnboundedSender<ServerEvent>,
+    pub(crate) server_input_tx: InputSender,
 }
 
 /// Accepts thin clients on its own thread, so a finished handshake wakes the
@@ -69,7 +70,7 @@ fn run_client_connection(stream: UnixStream, client_id: u64, context: &ClientAcc
             stream,
             client_id,
             &context.server_event_tx,
-            &context.server_input_tx,
+            &context.server_input_tx.for_client(),
             &context.should_quit,
         )
     }));
@@ -103,7 +104,7 @@ mod tests {
         let path = PathBuf::from(format!("/tmp/gc-{name}-{}-{nanos}", std::process::id()));
         let listener = UnixListener::bind(&path).unwrap();
         let (server_event_tx, server_event_rx) = mpsc::channel(4);
-        let (server_input_tx, _) = mpsc::unbounded_channel();
+        let (server_input_tx, _) = crate::server::input_queue::channel();
         let acceptor = ClientAcceptor::start(
             listener,
             ClientAcceptContext {

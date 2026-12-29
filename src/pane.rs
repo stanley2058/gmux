@@ -24,19 +24,22 @@ use crate::pty::actor::{
     PtyAppResponseTiming, PtyDebugTimings, PtyIoActor, PtyIoActorConfig, PtyIoActorHandle,
     PtyReadResult,
 };
+use crate::render_signal::RenderSignal;
 
 mod compression;
 mod foreground;
 mod input;
 mod kitty_keyboard;
 mod osc;
+mod render_hold;
 mod shutdown;
 mod state;
 mod terminal;
 
+use self::render_hold::HoldWatch;
 pub(crate) use self::shutdown::wait_for_pane_shutdowns;
+pub(crate) use self::terminal::{DrawnDetails, TerminalDirtyPatch, TerminalDirtyPatchOutcome};
 use self::terminal::{GhosttyPaneTerminal, PaneTerminal};
-pub(crate) use self::terminal::{TerminalDirtyPatch, TerminalDirtyPatchOutcome};
 pub use self::{
     state::PaneState,
     terminal::{InputState, ScrollMetrics, TerminalCursorState},
@@ -45,6 +48,72 @@ pub use self::{
 const PANE_TERM: &str = crate::config::DEFAULT_TERMINAL_TERM;
 const CHILD_WATCHER_STACK_BYTES: usize = 256 * 1024;
 const PANE_COLORTERM: &str = "truecolor";
+
+/// Asks the main loop to show one pane's new output.
+#[derive(Clone)]
+struct RenderRequester {
+    pane_id: PaneId,
+    signal: Arc<RenderSignal>,
+    notify: Arc<Notify>,
+}
+
+impl RenderRequester {
+    fn request(&self) {
+        if self.signal.request_pane(self.pane_id) {
+            self.notify.notify_one();
+        }
+    }
+}
+
+/// Handles output on the thread that reads the PTY.
+fn pty_read_handler(
+    pane_id: PaneId,
+    terminal: Arc<PaneTerminal>,
+    child_pid: Arc<AtomicU32>,
+    response_writer: mpsc::Sender<Bytes>,
+    events: mpsc::Sender<AppEvent>,
+    render: RenderRequester,
+) -> impl FnMut(&[u8]) -> PtyReadResult + Send + 'static {
+    let rt = tokio::runtime::Handle::current();
+    move |bytes| {
+        let shell_pid = child_pid.load(Ordering::Acquire);
+        let result = terminal.process_pty_bytes(pane_id, shell_pid, bytes, &response_writer);
+        if result.request_render {
+            render.request();
+        }
+        if let Some(delay) = result.render_delay {
+            let render = render.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(delay).await;
+                render.request();
+            });
+        }
+        if result.watch_render_hold {
+            let (render, terminal) = (render.clone(), terminal.clone());
+            rt.spawn(async move {
+                loop {
+                    match terminal.watch_render_hold() {
+                        HoldWatch::Wait(left) => tokio::time::sleep(left).await,
+                        HoldWatch::Expired => break render.request(),
+                        HoldWatch::Ended => break,
+                    }
+                }
+            });
+        }
+        for content in result.clipboard_writes {
+            if let Err(err) = events.try_send(AppEvent::ClipboardWrite { content }) {
+                warn!(
+                    pane = pane_id.raw(),
+                    err = %err,
+                    "failed to queue OSC 52 clipboard write"
+                );
+            }
+        }
+        PtyReadResult {
+            terminal_responses: result.terminal_responses,
+        }
+    }
+}
 
 fn normalized_pane_term(term: &str) -> &str {
     let trimmed = term.trim();
@@ -613,7 +682,7 @@ impl PaneRuntime {
         shell_config: PaneShellConfig<'_>,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
-        render_dirty: Arc<AtomicBool>,
+        render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
         Self::spawn_with_initial_history(
             pane_id,
@@ -641,7 +710,7 @@ impl PaneRuntime {
         initial_history_ansi: Option<&str>,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
-        render_dirty: Arc<AtomicBool>,
+        render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
         let mut cmd = pane_shell_command_builder(shell_config)?;
         cmd.cwd(cwd);
@@ -674,7 +743,7 @@ impl PaneRuntime {
         host_terminal_theme: crate::terminal_theme::TerminalTheme,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
-        render_dirty: Arc<AtomicBool>,
+        render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.arg("-c");
@@ -711,7 +780,7 @@ impl PaneRuntime {
         host_terminal_theme: crate::terminal_theme::TerminalTheme,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
-        render_dirty: Arc<AtomicBool>,
+        render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
         Self::spawn_argv_command_with_initial_history(
             pane_id,
@@ -739,7 +808,7 @@ impl PaneRuntime {
         initial_history_ansi: Option<&str>,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
-        render_dirty: Arc<AtomicBool>,
+        render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
         let Some((program, args)) = argv.split_first() else {
             return Err(std::io::Error::new(
@@ -778,7 +847,7 @@ impl PaneRuntime {
         host_terminal_theme: crate::terminal_theme::TerminalTheme,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
-        render_dirty: Arc<AtomicBool>,
+        render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
         let crate::handoff_runtime::ImportedHandoffRuntime {
             master_fd,
@@ -841,44 +910,19 @@ impl PaneRuntime {
         let pty_debug_timings = Arc::new(Mutex::new(PtyDebugTimings::default()));
 
         let io = {
-            let terminal = terminal.clone();
-            let response_writer = response_tx.clone();
-            let render_notify = render_notify.clone();
-            let render_dirty = render_dirty.clone();
-            let child_pid = child_pid.clone();
-            let read_events = events.clone();
             let rt = tokio::runtime::Handle::current();
-            let delay_rt = rt.clone();
-            let on_read = Box::new(move |bytes: &[u8]| {
-                let shell_pid = child_pid.load(Ordering::Acquire);
-                let result =
-                    terminal.process_pty_bytes(pane_id, shell_pid, bytes, &response_writer);
-                if result.request_render && !render_dirty.swap(true, Ordering::AcqRel) {
-                    render_notify.notify_one();
-                }
-                if let Some(delay) = result.render_delay {
-                    let render_notify = render_notify.clone();
-                    let render_dirty = render_dirty.clone();
-                    delay_rt.spawn(async move {
-                        tokio::time::sleep(delay).await;
-                        if !render_dirty.swap(true, Ordering::AcqRel) {
-                            render_notify.notify_one();
-                        }
-                    });
-                }
-                for content in result.clipboard_writes {
-                    if let Err(err) = read_events.try_send(AppEvent::ClipboardWrite { content }) {
-                        warn!(
-                            pane = pane_id.raw(),
-                            err = %err,
-                            "failed to queue OSC 52 clipboard write"
-                        );
-                    }
-                }
-                PtyReadResult {
-                    terminal_responses: result.terminal_responses,
-                }
-            });
+            let on_read = pty_read_handler(
+                pane_id,
+                terminal.clone(),
+                child_pid.clone(),
+                response_tx.clone(),
+                events.clone(),
+                RenderRequester {
+                    pane_id,
+                    signal: render_dirty,
+                    notify: render_notify,
+                },
+            );
             let exit_events = events.clone();
             let on_reader_exit = Box::new(move || {
                 let _ = rt.block_on(exit_events.send(AppEvent::PaneDied {
@@ -892,7 +936,7 @@ impl PaneRuntime {
                 master_fd,
                 initially_quiesced: true,
                 debug_timings: pty_debug_timings.clone(),
-                on_read,
+                on_read: Box::new(on_read),
                 on_reader_exit: Some(on_reader_exit),
             })?)
         };
@@ -924,7 +968,7 @@ impl PaneRuntime {
         host_terminal_theme: crate::terminal_theme::TerminalTheme,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
-        render_dirty: Arc<AtomicBool>,
+        render_dirty: Arc<RenderSignal>,
         cmd: CommandBuilder,
         spawn_error_message: &'static str,
         initial_state: SpawnInitialState<'_>,
@@ -948,6 +992,12 @@ impl PaneRuntime {
         terminal.start_idle_compression();
         let kitty_keyboard_flags = Arc::new(AtomicU16::new(0));
         let pty_debug_timings = Arc::new(Mutex::new(PtyDebugTimings::default()));
+
+        let render = RenderRequester {
+            pane_id,
+            signal: render_dirty,
+            notify: render_notify,
+        };
 
         let spawned = crate::pty::backend::spawn_with_portable_pty(rows, cols, cmd)
             .inspect_err(|err| error!(pane = pane_id.raw(), err = %err, "{spawn_error_message}"))?;
@@ -996,49 +1046,20 @@ impl PaneRuntime {
         }
 
         let io = {
-            let terminal = terminal.clone();
-            let response_writer = response_tx.clone();
-            let render_notify = render_notify.clone();
-            let render_dirty = render_dirty.clone();
-            let child_pid = child_pid.clone();
-            let events = events.clone();
-            let rt = tokio::runtime::Handle::current();
-            let on_read = Box::new(move |bytes: &[u8]| {
-                let shell_pid = child_pid.load(Ordering::Acquire);
-                let result =
-                    terminal.process_pty_bytes(pane_id, shell_pid, bytes, &response_writer);
-                if result.request_render && !render_dirty.swap(true, Ordering::AcqRel) {
-                    render_notify.notify_one();
-                }
-                if let Some(delay) = result.render_delay {
-                    let render_notify = render_notify.clone();
-                    let render_dirty = render_dirty.clone();
-                    rt.spawn(async move {
-                        tokio::time::sleep(delay).await;
-                        if !render_dirty.swap(true, Ordering::AcqRel) {
-                            render_notify.notify_one();
-                        }
-                    });
-                }
-                for content in result.clipboard_writes {
-                    if let Err(err) = events.try_send(AppEvent::ClipboardWrite { content }) {
-                        warn!(
-                            pane = pane_id.raw(),
-                            err = %err,
-                            "failed to send OSC 52 clipboard write"
-                        );
-                    }
-                }
-                PtyReadResult {
-                    terminal_responses: result.terminal_responses,
-                }
-            });
+            let on_read = pty_read_handler(
+                pane_id,
+                terminal.clone(),
+                child_pid.clone(),
+                response_tx.clone(),
+                events.clone(),
+                render.clone(),
+            );
             PaneRuntimeIo::Actor(PtyIoActor::spawn(PtyIoActorConfig {
                 pane_id: pane_id.raw(),
                 master_fd: spawned.master_fd,
                 initially_quiesced: false,
                 debug_timings: pty_debug_timings.clone(),
-                on_read,
+                on_read: Box::new(on_read),
                 on_reader_exit: None,
             })?)
         };
@@ -1046,8 +1067,6 @@ impl PaneRuntime {
         let _ = (initial_state, events.clone());
         let theme_child_pid = child_pid.clone();
         let theme_terminal = terminal.clone();
-        let theme_render_dirty = render_dirty.clone();
-        let theme_render_notify = render_notify.clone();
         let detect_handle = tokio::spawn(async move {
             loop {
                 let delay = if theme_terminal.has_transient_default_color_override() {
@@ -1057,11 +1076,8 @@ impl PaneRuntime {
                 };
                 tokio::time::sleep(delay).await;
                 let pid = theme_child_pid.load(Ordering::Acquire);
-                if pid > 0
-                    && theme_terminal.maybe_restore_host_terminal_theme(pane_id, pid)
-                    && !theme_render_dirty.swap(true, Ordering::AcqRel)
-                {
-                    theme_render_notify.notify_one();
+                if pid > 0 && theme_terminal.maybe_restore_host_terminal_theme(pane_id, pid) {
+                    render.request();
                 }
             }
         })
@@ -1211,11 +1227,8 @@ impl PaneRuntime {
         self.terminal.visible_hyperlinks(area)
     }
 
-    pub(crate) fn visible_decorations(
-        &self,
-        area: Rect,
-    ) -> Vec<((u16, u16), crate::protocol::CellDecorations)> {
-        self.terminal.visible_decorations(area)
+    pub(crate) fn take_drawn_details(&self) -> DrawnDetails {
+        self.terminal.take_drawn_details()
     }
 
     pub fn kitty_image_placements_with_data_filter<F>(
@@ -1572,6 +1585,45 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_program_that_never_ends_its_frame_is_shown_after_a_timeout() {
+        let (tx, _rx) = mpsc::channel(4);
+        let terminal = crate::ghostty::Terminal::new(10, 2, 0).unwrap();
+        let terminal = Arc::new(PaneTerminal::new(
+            GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap(),
+        ));
+        let (events, _events_rx) = mpsc::channel(4);
+        let render = RenderRequester {
+            pane_id: PaneId::from_raw(1),
+            signal: Arc::default(),
+            notify: Arc::default(),
+        };
+        let mut read = pty_read_handler(
+            render.pane_id,
+            terminal.clone(),
+            Arc::default(),
+            tx,
+            events,
+            render.clone(),
+        );
+
+        terminal.collect_dirty_patch(10, 2);
+        read(b"\x1b[?2026hhalf");
+        assert!(!render.signal.is_pending());
+        tokio::time::timeout(std::time::Duration::from_secs(10), render.notify.notified())
+            .await
+            .expect("render request after the hold timed out");
+        assert!(render.signal.is_pending());
+        let TerminalDirtyPatchOutcome::Patch(patch) = terminal.collect_dirty_patch(10, 2) else {
+            panic!("the unfinished frame should be collected");
+        };
+        assert_eq!(patch.rows[0].1[0].symbol, "h");
+
+        render.signal.take();
+        read(b"more");
+        assert!(render.signal.is_pending());
+    }
+
     #[test]
     fn foreground_argv_selection_ignores_idle_shell() {
         let job = crate::platform::ForegroundJob {
@@ -1628,7 +1680,7 @@ mod tests {
             PaneShellConfig::new("/bin/sh", crate::config::ShellModeConfig::NonLogin),
             events.clone(),
             Arc::new(Notify::new()),
-            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
         )
         .unwrap();
         let shell_pid = runtime.child_pid().unwrap();
@@ -1672,7 +1724,7 @@ mod tests {
             PaneShellConfig::new("/bin/sh", crate::config::ShellModeConfig::NonLogin),
             events,
             Arc::new(Notify::new()),
-            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
         )
         .unwrap()
     }

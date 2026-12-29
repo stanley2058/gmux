@@ -264,7 +264,7 @@ fn read_pane(rng: &mut TestRng, pane: &GhosttyPaneTerminal, cols: u16, rows: u16
         3 => drop(pane.handoff_screens()),
         4 => {
             drop(pane.visible_hyperlinks(area));
-            drop(pane.visible_decorations(area));
+            drop(pane.take_drawn_details());
         }
         5 => drop(pane.kitty_image_placements_with_data_filter(|_| true)),
         6 => drop(pane.collect_dirty_patch(cols, rows)),

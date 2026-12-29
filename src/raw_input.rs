@@ -139,7 +139,7 @@ impl RawInputFramer {
     pub(crate) fn push_client_chunk(&mut self, data: &[u8]) -> Vec<RawInputEvent> {
         let mut events = self.push(data);
         if self.byte_framer.buffer == data
-            && ambiguous_prefix_key(data).is_some()
+            && is_key_and_prefix(data)
             && control_string(data).is_none()
         {
             events.extend(self.flush_timeout());
@@ -176,6 +176,10 @@ pub(crate) struct RawInputByteFramer {
     /// still have been split there.
     released_prefix: Option<&'static [u8]>,
     buffer: Vec<u8>,
+    /// Bytes of an unfinished bracketed paste already searched for its end.
+    paste_searched: usize,
+    /// Whether the unfinished paste grew too large and will be dropped.
+    paste_too_large: bool,
     discard_until: Option<ControlStringFamily>,
     discarded_tail_bytes: usize,
 }
@@ -227,9 +231,8 @@ impl RawInputByteFramer {
             return chunks;
         }
 
-        if self.buffer.starts_with(BRACKETED_PASTE_START)
-            && find_subsequence(&self.buffer, BRACKETED_PASTE_END).is_none()
-        {
+        // A finished paste was drained above.
+        if self.buffer.starts_with(BRACKETED_PASTE_START) {
             tracing::trace!(
                 len = self.buffer.len(),
                 "waiting for bracketed paste terminator"
@@ -325,6 +328,19 @@ impl RawInputByteFramer {
                 continue;
             }
 
+            if pending.starts_with(BRACKETED_PASTE_START) {
+                self.buffer.drain(..std::mem::take(&mut start));
+                let Some(end) = self.bracketed_paste_end() else {
+                    break;
+                };
+                let rest = self.buffer.split_off(end);
+                let paste = std::mem::replace(&mut self.buffer, rest);
+                if !std::mem::take(&mut self.paste_too_large) {
+                    chunks.push(paste);
+                }
+                continue;
+            }
+
             let Some((event, consumed)) = extract_one_event(pending) else {
                 break;
             };
@@ -341,6 +357,26 @@ impl RawInputByteFramer {
         self.buffer.drain(..start);
 
         chunks
+    }
+
+    /// Length of the bracketed paste at the start of the buffer, once complete.
+    /// Large pastes arrive in many pieces, so each byte is searched only once.
+    fn bracketed_paste_end(&mut self) -> Option<usize> {
+        let from = self
+            .paste_searched
+            .saturating_sub(BRACKETED_PASTE_END.len() - 1)
+            .max(BRACKETED_PASTE_START.len());
+        let end = find_subsequence(&self.buffer[from..], BRACKETED_PASTE_END);
+        self.paste_searched = if end.is_some() { 0 } else { self.buffer.len() };
+        if end.is_none() && self.buffer.len() > MAX_PASTE_BYTES {
+            tracing::warn!("dropping a bracketed paste that is too large or never ends");
+            self.paste_too_large = true;
+            // Keep the start, and what may be the beginning of the end.
+            let tail = self.buffer.len() - (BRACKETED_PASTE_END.len() - 1);
+            self.buffer.drain(BRACKETED_PASTE_START.len()..tail);
+            self.paste_searched = BRACKETED_PASTE_START.len();
+        }
+        end.map(|end| from + end + BRACKETED_PASTE_END.len())
     }
 
     /// Puts a released `ESC` or `ESC [` back if the rest of a mouse report follows it.
@@ -417,6 +453,17 @@ fn ambiguous_prefix_key(buffer: &[u8]) -> Option<TerminalKey> {
     parse_terminal_key_sequence(std::str::from_utf8(buffer).ok()?)
 }
 
+/// Whether `data` is a key such as Escape or Alt+[ that would turn into something
+/// else if more bytes were appended.
+pub(crate) fn is_key_and_prefix(data: &[u8]) -> bool {
+    extract_one_event(data).is_none() && ambiguous_prefix_key(data).is_some()
+}
+
+/// Pastes are held in memory until they are complete.
+#[cfg(not(test))]
+const MAX_PASTE_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(test)]
+const MAX_PASTE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DISCARDED_CONTROL_TAIL_BYTES: usize = 128;
 
 fn plausible_control_string_tail(family: ControlStringFamily, buffer: &[u8]) -> bool {
@@ -1369,6 +1416,36 @@ mod tests {
             panic!("expected paste");
         };
         assert_eq!(text, "hello");
+    }
+
+    #[test]
+    fn large_paste_in_many_pieces_is_framed_in_linear_time() {
+        let mut paste = b"\x1b[200~".to_vec();
+        paste.resize(5 * 1024 * 1024, b'x');
+        paste.extend_from_slice(b"\x1b[201~");
+        let mut framer = RawInputByteFramer::default();
+        let mut chunks = Vec::new();
+        // Pieces of 100 bytes also split the terminator. Searching everything
+        // for every piece would take minutes.
+        for piece in paste.chunks(100) {
+            chunks.extend(framer.push(piece));
+        }
+        chunks.extend(framer.push(b"y"));
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks[0] == paste);
+        assert_eq!(chunks[1], b"y");
+    }
+
+    #[test]
+    fn paste_that_never_ends_is_dropped_and_input_recovers() {
+        let mut framer = RawInputByteFramer::default();
+        assert!(framer.push(b"\x1b[200~").is_empty());
+        for _ in 0..40 {
+            assert!(framer.push(&vec![b'x'; 1024 * 1024]).is_empty());
+            assert!(framer.buffer.len() <= MAX_PASTE_BYTES);
+        }
+        assert_eq!(framer.push(b"\x1b[201~a"), [b"a".to_vec()]);
+        assert_eq!(framer.push(b"\x1b[200~b\x1b[201~").len(), 1);
     }
 
     #[test]

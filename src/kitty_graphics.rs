@@ -20,6 +20,10 @@ use crate::terminal::TerminalRuntimeRegistry;
 
 const KITTY_CHUNK_BYTES: usize = 3072;
 const HOST_IMAGE_ID_BASE: u32 = 10_000;
+/// Uploaded images the host may keep while none of them is on screen, so that
+/// scrolling back or switching tabs does not upload them again.
+const MAX_IDLE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_IDLE_IMAGES: usize = 256;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct HostCellSize {
@@ -377,6 +381,29 @@ fn encode_graphics_update(
         encode_delete_placement(bytes, host_id, host_placement_id);
         host_placements.remove(&(host_id, host_placement_id));
     }
+    delete_excess_idle_images(bytes, host_images, host_placements);
+}
+
+fn delete_excess_idle_images(
+    bytes: &mut Vec<u8>,
+    host_images: &mut HashMap<u32, ImageSignature>,
+    host_placements: &HashMap<(u32, u32), PlacementSignature>,
+) {
+    let shown: HashSet<u32> = host_placements.keys().map(|(id, _)| *id).collect();
+    let idle = host_images.iter().filter(|(id, _)| !shown.contains(id));
+    let (count, size) = idle.fold((0, 0usize), |(count, size), (_, image)| {
+        (count + 1, size.saturating_add(image.data_len))
+    });
+    if count <= MAX_IDLE_IMAGES && size <= MAX_IDLE_IMAGE_BYTES {
+        return;
+    }
+    host_images.retain(|id, _| {
+        let keep = shown.contains(id);
+        if !keep {
+            encode_delete_image(bytes, *id);
+        }
+        keep
+    });
 }
 
 pub(crate) fn clear_all_host_graphics() -> io::Result<()> {
@@ -815,6 +842,8 @@ fn encode_kitty_data(out: &mut Vec<u8>, control: &str, data: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::ghostty::KittyPlacementRenderInfo;
 
@@ -838,7 +867,7 @@ mod tests {
                 format: KittyImageFormat::Rgba,
                 data_len: 30 * 30 * 4,
                 data_fingerprint: 42,
-                data: vec![255; 30 * 30 * 4],
+                data: Arc::new(vec![255; 30 * 30 * 4]),
                 render: KittyPlacementRenderInfo {
                     pixel_width: 0,
                     pixel_height: 0,
@@ -1014,7 +1043,7 @@ mod tests {
         let mut placements = HashMap::new();
         let mut bytes = Vec::new();
         let mut placement = test_placement(0, 0);
-        placement.placement.data.clear();
+        placement.placement.data = Arc::default();
 
         encode_graphics_update(
             &mut bytes,
@@ -1044,7 +1073,7 @@ mod tests {
         let mut same_image_new_source_id = test_placement(0, 0);
         same_image_new_source_id.placement.image_id = 8;
         same_image_new_source_id.placement.placement_id = 4;
-        same_image_new_source_id.placement.data.clear();
+        same_image_new_source_id.placement.data = Arc::default();
         encode_graphics_update(
             &mut bytes,
             &[same_image_new_source_id],
@@ -1105,5 +1134,30 @@ mod tests {
         let delete = String::from_utf8_lossy(&bytes);
         assert!(delete.contains("a=d,d=i"));
         assert!(placements.is_empty());
+    }
+    #[test]
+    fn replaced_images_do_not_pile_up_in_the_host() {
+        let mut cache = HostGraphicsCache::default();
+        let (mut uploads, mut deletes) = (0, 0);
+        for frame in 0..200 {
+            let mut placement = test_placement(0, 0);
+            placement.placement.data_len = MAX_IDLE_IMAGE_BYTES / 8;
+            placement.placement.data_fingerprint = frame;
+            let mut bytes = Vec::new();
+            encode_graphics_update(
+                &mut bytes,
+                &[placement],
+                false,
+                &mut cache.images,
+                &mut cache.placements,
+            );
+            let bytes = String::from_utf8(bytes).unwrap();
+            uploads += bytes.matches("a=t").count();
+            deletes += bytes.matches("a=d,d=I").count();
+            assert_eq!(cache.placements.len(), 1);
+            assert_eq!(cache.images.len(), uploads - deletes);
+            assert!(cache.images.len() <= 9, "{} images", cache.images.len());
+        }
+        assert_eq!(uploads, 200);
     }
 }

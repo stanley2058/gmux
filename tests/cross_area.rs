@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde_json::{json, Value};
-use support::protocol::FrameData;
+use support::protocol::FrameUpdate;
 use support::{
     cleanup_test_base, decode_frame_payload, register_runtime_dir, register_spawned_gmux_pid,
     unregister_spawned_gmux_pid, TEST_PROTOCOL_VERSION,
@@ -542,15 +542,14 @@ fn is_timeout(err: &io::Error) -> bool {
     )
 }
 
-fn frame_contains_text(frame: &FrameData, needle: &str) -> bool {
-    if frame.cells.is_empty() {
+fn frame_contains_text(frame: &FrameUpdate, needle: &str) -> bool {
+    if frame.rows.is_empty() {
         return false;
     }
 
-    let width = frame.width.max(1) as usize;
     let mut text = String::new();
-    for row in frame.cells.chunks(width) {
-        for cell in row {
+    for row in &frame.rows {
+        for cell in row.cells.iter() {
             let _ = (
                 cell.fg,
                 cell.bg,
@@ -564,7 +563,7 @@ fn frame_contains_text(frame: &FrameData, needle: &str) -> bool {
         }
         text.push('\n');
     }
-    let _ = (frame.height, frame.graphics.len());
+    let _ = (frame.height, frame.graphics.len(), frame.images_shown);
     if let Some(cursor) = frame.cursor.as_ref() {
         let _ = (cursor.x, cursor.y, cursor.visible, cursor.shape);
     }
@@ -620,7 +619,7 @@ fn read_server_message_payload(
 fn wait_for_frame_matching(
     stream: &mut UnixStream,
     timeout: Duration,
-    predicate: impl Fn(&FrameData) -> bool,
+    predicate: impl Fn(&FrameUpdate) -> bool,
 ) -> io::Result<bool> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
