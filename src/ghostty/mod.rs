@@ -879,6 +879,7 @@ impl Terminal {
         })
     }
 
+    #[cfg(test)]
     pub fn screen_graphemes(&self, x: u16, y: u32) -> Result<Vec<u32>, Error> {
         let grid_ref = self.grid_ref(ghostty_screen_point(x, y))?;
         grid_ref_graphemes(&grid_ref)

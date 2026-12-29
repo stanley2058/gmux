@@ -1,17 +1,55 @@
 use bytes::Bytes;
 
 use crate::api::schema::{
-    EventData, EventEnvelope, EventKind, PaneDirection, PaneFocusParams, PaneInfo, PaneListParams,
-    PanePopupParams, PaneReadParams, PaneReadResult, PaneRenameParams, PaneResizeParams,
-    PaneSendInputParams, PaneSendKeysParams, PaneSendTextParams, PaneSplitParams, PaneTarget,
-    ReadFormat, ReadSource, ResponseResult,
+    EventData, EventEnvelope, EventKind, Method, PaneDirection, PaneFocusParams, PaneInfo,
+    PaneListParams, PanePopupParams, PaneReadParams, PaneReadResult, PaneRenameParams,
+    PaneResizeParams, PaneSendInputParams, PaneSendKeysParams, PaneSendTextParams, PaneSplitParams,
+    PaneTarget, ReadSource, ResponseResult,
 };
 use crate::app::{App, Mode};
 use crate::layout::{NavDirection, PaneId};
+use crate::pane::PaneHistorySource;
 use crate::workspace::{PopupDimension, PopupGeometry, PopupPosition};
 
 use super::super::api_helpers::{encode_api_keys, encode_api_text};
 use super::responses::{encode_error, encode_success};
+
+/// Reading this many rows takes well under a millisecond.
+const MAX_INLINE_READ_LINES: usize = 1000;
+const DEFAULT_READ_LINES: usize = 80;
+
+fn requested_lines(params: &PaneReadParams) -> usize {
+    params
+        .lines
+        .map_or(DEFAULT_READ_LINES, |lines| lines as usize)
+}
+
+struct PaneRead {
+    tab_id: String,
+    source: PaneHistorySource,
+}
+
+impl PaneRead {
+    fn respond(self, id: String, params: PaneReadParams) -> String {
+        let lines = requested_lines(&params);
+        let truncated = params.source != ReadSource::Visible && self.source.total_rows() > lines;
+        let text = self.source.read_pane(params.source, params.format, lines);
+        encode_success(
+            id,
+            ResponseResult::PaneRead {
+                read: PaneReadResult {
+                    pane_id: params.pane_id,
+                    tab_id: self.tab_id,
+                    source: params.source,
+                    format: params.format,
+                    text,
+                    revision: 0,
+                    truncated,
+                },
+            },
+        )
+    }
+}
 
 impl App {
     pub(super) fn handle_pane_split(&mut self, id: String, params: PaneSplitParams) -> String {
@@ -295,41 +333,49 @@ impl App {
     }
 
     pub(super) fn handle_pane_read(&mut self, id: String, params: PaneReadParams) -> String {
-        let Some((ws_idx, tab_idx, pane_id)) = self.canonicalize_pane_target(&params.pane_id)
-        else {
-            return pane_not_found(id, &params.pane_id);
-        };
-        let Some(pane) = self.lookup_runtime(ws_idx, pane_id) else {
-            return pane_not_found(id, &params.pane_id);
-        };
-        let requested_lines = params.lines.unwrap_or(80).min(1000) as usize;
-        let text = match params.format {
-            ReadFormat::Text => match params.source {
-                ReadSource::Visible => pane.visible_text(),
-                ReadSource::Recent => pane.recent_text(requested_lines),
-                ReadSource::RecentUnwrapped => pane.recent_unwrapped_text(requested_lines),
-            },
-            ReadFormat::Ansi => match params.source {
-                ReadSource::Visible => pane.visible_ansi(),
-                ReadSource::Recent => pane.recent_ansi(requested_lines),
-                ReadSource::RecentUnwrapped => pane.recent_unwrapped_ansi(requested_lines),
-            },
-        };
+        match self.pane_read(&params) {
+            Some(read) => read.respond(id, params),
+            None => pane_not_found(id, &params.pane_id),
+        }
+    }
 
-        encode_success(
-            id,
-            ResponseResult::PaneRead {
-                read: PaneReadResult {
-                    pane_id: params.pane_id,
-                    tab_id: self.public_tab_id(ws_idx, tab_idx).unwrap(),
-                    source: params.source,
-                    format: params.format,
-                    text,
-                    revision: 0,
-                    truncated: false,
-                },
-            },
-        )
+    fn pane_read(&mut self, params: &PaneReadParams) -> Option<PaneRead> {
+        let (ws_idx, tab_idx, pane_id) = self.canonicalize_pane_target(&params.pane_id)?;
+        Some(PaneRead {
+            tab_id: self.public_tab_id(ws_idx, tab_idx)?,
+            source: self.lookup_runtime(ws_idx, pane_id)?.history_source(),
+        })
+    }
+
+    /// Answer a request to read a lot of scrollback on a thread. Gives back any
+    /// other request.
+    pub(crate) fn offload_large_pane_read(
+        &mut self,
+        msg: crate::api::ApiRequestMessage,
+    ) -> Option<crate::api::ApiRequestMessage> {
+        let Method::PaneRead(params) = &msg.request.method else {
+            return Some(msg);
+        };
+        if params.source == ReadSource::Visible || requested_lines(params) <= MAX_INLINE_READ_LINES
+        {
+            return Some(msg);
+        }
+        let Some(read) = self
+            .pane_read(params)
+            .filter(|read| read.source.total_rows() > MAX_INLINE_READ_LINES)
+        else {
+            return Some(msg);
+        };
+        let params = params.clone();
+        let spawned = std::thread::Builder::new()
+            .name("gmux-pane-read".into())
+            .spawn(move || {
+                let _ = msg.respond_to.send(read.respond(msg.request.id, params));
+            });
+        if let Err(err) = spawned {
+            tracing::warn!(err = %err, "failed to start pane read thread");
+        }
+        None
     }
 
     pub(super) fn handle_pane_send_text(
@@ -565,6 +611,59 @@ mod tests {
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(success.id, "req");
         assert!(app.state.sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pane_read_returns_the_whole_scrollback_and_reports_truncation() {
+        let mut app = app_with_session();
+        let pane_id = app.state.sessions[0].tabs[0].root_pane;
+        let terminal_id = app.state.sessions[0].terminal_id(pane_id).cloned().unwrap();
+        let bytes: String = (1..=4000).map(|line| format!("line {line}\r\n")).collect();
+        app.terminal_runtimes.insert(
+            terminal_id,
+            crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
+                80,
+                24,
+                50_000_000,
+                bytes.as_bytes(),
+            ),
+        );
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+        let mut read = |lines| {
+            let (respond_to, response) = std::sync::mpsc::channel();
+            app.handle_api_request_message(crate::api::ApiRequestMessage {
+                request: crate::api::schema::Request {
+                    id: "req".into(),
+                    method: Method::PaneRead(PaneReadParams {
+                        pane_id: public_pane_id.clone(),
+                        source: ReadSource::Recent,
+                        lines,
+                        format: Default::default(),
+                        strip_ansi: true,
+                    }),
+                },
+                respond_to,
+                response_written: None,
+            });
+            let response = response
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .unwrap();
+            let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+            assert_eq!(success.id, "req");
+            let ResponseResult::PaneRead { read } = success.result else {
+                panic!("expected pane read response");
+            };
+            (read.text, read.truncated)
+        };
+
+        let whole: String = (1..=4000).map(|line| format!("line {line}\n")).collect();
+        assert_eq!(read(Some(u32::MAX)), (whole, false));
+        // The last row of the pane is the blank one with the cursor.
+        assert_eq!(read(Some(2)), ("line 4000\n".into(), true));
+        let (text, truncated) = read(Some(3001));
+        assert_eq!(text.lines().count(), 3000);
+        assert!(truncated);
+        assert!(read(None).1);
     }
 
     #[test]

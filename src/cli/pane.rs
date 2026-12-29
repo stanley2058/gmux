@@ -100,11 +100,11 @@ fn pane_rename(args: &[String]) -> std::io::Result<i32> {
 
 fn pane_read(args: &[String]) -> std::io::Result<i32> {
     if super::is_help_request(args) {
-        eprintln!("usage: gmux pane read <pane_id> [--source visible|recent|recent-unwrapped] [--lines N] [--format text|ansi] [--ansi] [--raw]");
+        eprintln!("usage: gmux pane read <pane_id> [--source visible|recent|recent-unwrapped] [--lines N|-] [--format text|ansi] [--ansi] [--raw]");
         return Ok(0);
     }
     let Some(raw_pane_id) = args.first() else {
-        eprintln!("usage: gmux pane read <pane_id> [--source visible|recent|recent-unwrapped] [--lines N] [--format text|ansi] [--ansi] [--raw]");
+        eprintln!("usage: gmux pane read <pane_id> [--source visible|recent|recent-unwrapped] [--lines N|-] [--format text|ansi] [--ansi] [--raw]");
         return Ok(2);
     };
 
@@ -130,7 +130,10 @@ fn pane_read(args: &[String]) -> std::io::Result<i32> {
                     eprintln!("missing value for --lines");
                     return Ok(2);
                 };
-                lines = Some(super::parse_u32_flag("--lines", value)?);
+                lines = Some(match value.as_str() {
+                    "-" => u32::MAX,
+                    _ => super::parse_u32_flag("--lines", value)?,
+                });
                 index += 2;
             }
             "--format" => {
@@ -438,7 +441,7 @@ fn print_pane_help() {
     eprintln!("  gmux pane list");
     eprintln!("  gmux pane get <pane_id>");
     eprintln!("  gmux pane rename <pane_id> <label>|--clear");
-    eprintln!("  gmux pane read <pane_id> [--source visible|recent|recent-unwrapped] [--lines N] [--format text|ansi] [--ansi] [--raw]");
+    eprintln!("  gmux pane read <pane_id> [--source visible|recent|recent-unwrapped] [--lines N|-] [--format text|ansi] [--ansi] [--raw]");
     eprintln!(
         "  gmux pane split <pane_id> --direction right|down [--cwd PATH] [--focus] [--no-focus] [command ...]"
     );

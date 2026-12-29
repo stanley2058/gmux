@@ -454,6 +454,7 @@ pub struct PaneReadResult {
     pub format: ReadFormat,
     pub text: String,
     pub revision: u64,
+    /// Whether the scrollback has older lines than the ones asked for.
     pub truncated: bool,
 }
 

@@ -130,7 +130,7 @@ pub(crate) const PUBLIC_COMMANDS: &[PublicCommandSpec] = &[
     PublicCommandSpec::new(&["pane", "get"], "gmux pane get <pane_id>"),
     PublicCommandSpec::new(
         &["pane", "read"],
-        "gmux pane read <pane_id> [--source visible|recent|recent-unwrapped] [--lines N] [--format text|ansi] [--ansi] [--raw]",
+        "gmux pane read <pane_id> [--source visible|recent|recent-unwrapped] [--lines N|-] [--format text|ansi] [--ansi] [--raw]",
     ),
     PublicCommandSpec::new(&["pane", "rename"], "gmux pane rename <pane_id> <label>|--clear"),
     PublicCommandSpec::new(
@@ -164,7 +164,7 @@ pub(crate) const PUBLIC_COMMANDS: &[PublicCommandSpec] = &[
     PublicCommandSpec::new(&["kill-tab"], "gmux kill-tab [-t tab]"),
     PublicCommandSpec::new(
         &["capture-pane"],
-        "gmux capture-pane [-t pane] [-S lines] [-e|--ansi] [--raw] [--source visible|recent|recent-unwrapped] [--format text|ansi]",
+        "gmux capture-pane [-t pane] [-S lines|-] [-e|--ansi] [--raw] [--source visible|recent|recent-unwrapped] [--format text|ansi]",
     ),
     PublicCommandSpec::new(&["select-pane"], "gmux select-pane [-L|-R|-U|-D|-t pane]"),
     PublicCommandSpec::new(&["resize-pane"], "gmux resize-pane [-L|-R|-U|-D [N]] [--amount N]"),

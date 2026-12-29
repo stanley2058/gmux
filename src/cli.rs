@@ -350,7 +350,7 @@ fn capture_pane_alias(args: &[String]) -> std::io::Result<i32> {
         Some("help" | "--help" | "-h")
     ) {
         eprintln!(
-            "usage: gmux capture-pane [-t pane] [-S lines] [-e|--ansi] [--raw] [--source visible|recent|recent-unwrapped] [--format text|ansi]"
+            "usage: gmux capture-pane [-t pane] [-S lines|-] [-e|--ansi] [--raw] [--source visible|recent|recent-unwrapped] [--format text|ansi]"
         );
         return Ok(0);
     }

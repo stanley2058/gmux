@@ -376,7 +376,7 @@ fn main() -> io::Result<()> {
         println!("       gmux select-tab [-t tab]");
         println!("       gmux rename-tab [-t tab] <name>");
         println!("       gmux kill-tab [-t tab]");
-        println!("       gmux capture-pane [-t pane] [-S lines] [-e|--ansi] [--raw]");
+        println!("       gmux capture-pane [-t pane] [-S lines|-] [-e|--ansi] [--raw]");
         println!("       gmux select-pane [-L|-R|-U|-D|-t pane]");
         println!("       gmux resize-pane [-L|-R|-U|-D [N]]");
         println!("       gmux send-text [-t pane] <text>");

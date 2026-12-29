@@ -40,6 +40,9 @@ impl App {
         &mut self,
         msg: crate::api::ApiRequestMessage,
     ) -> bool {
+        let Some(msg) = self.offload_large_pane_read(msg) else {
+            return false;
+        };
         let previous_mode = self.state.mode;
         let mut changed = crate::api::request_changes_ui(&msg.request);
         let skip_default_session = matches!(

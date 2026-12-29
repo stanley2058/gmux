@@ -2414,6 +2414,10 @@ impl HeadlessServer {
             return true;
         }
 
+        let Some(msg) = self.app.offload_large_pane_read(msg) else {
+            return false;
+        };
+
         let mut changed = api::request_changes_ui(&msg.request);
         let skip_default_session = matches!(
             &msg.request.method,

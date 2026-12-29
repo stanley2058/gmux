@@ -9,7 +9,7 @@ use ratatui::{layout::Rect, Frame};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::{debug, error};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::layout::PaneId;
 use crate::protocol::{self, CellData};
@@ -1660,13 +1660,48 @@ fn ghostty_recent_text(
     if total_rows == 0 || cols == 0 {
         return Ok(String::new());
     }
-    let start = total_rows.saturating_sub(lines);
-    let mut rows = Vec::with_capacity(total_rows.saturating_sub(start));
-    for y in start..total_rows {
-        rows.push(ghostty_screen_row(core, cols, y as u32)?);
+    let start = total_rows.saturating_sub(lines) as u32;
+    let text = core.terminal.read_text_rows(start, total_rows as u32 - 1)?;
+    let mut recent = String::with_capacity(text.len() + 1);
+    let mut end = 0;
+    for line in text.split('\n') {
+        push_line_without_image_placeholders(line, &mut recent);
+        recent.truncate(
+            recent
+                .trim_end_matches(|ch: char| ch != '\n' && ch.is_whitespace())
+                .len(),
+        );
+        if !recent.ends_with('\n') && !recent.is_empty() {
+            end = recent.len();
+        }
+        recent.push('\n');
     }
-    trim_trailing_blank_rows(&mut rows);
-    Ok(recent_text_from_rows(&rows, lines))
+    // Drop blank rows at the end.
+    recent.truncate(end);
+    if !recent.is_empty() {
+        recent.push('\n');
+    }
+    Ok(recent)
+}
+
+/// A placeholder cell of a kitty image is a private character with diacritics
+/// that name the part of the image. It reads as a blank.
+fn push_line_without_image_placeholders(line: &str, out: &mut String) {
+    let placeholder = char::from_u32(crate::ghostty::KITTY_UNICODE_PLACEHOLDER);
+    if !line.chars().any(|ch| Some(ch) == placeholder) {
+        out.push_str(line);
+        return;
+    }
+    let mut in_placeholder = false;
+    for ch in line.chars() {
+        if Some(ch) == placeholder {
+            in_placeholder = true;
+            out.push(' ');
+        } else if !(in_placeholder && ch.width() == Some(0)) {
+            in_placeholder = false;
+            out.push(ch);
+        }
+    }
 }
 
 fn ghostty_recent_text_unwrapped(
@@ -1730,35 +1765,15 @@ fn ghostty_extract_selection(
     )
 }
 
-fn ghostty_screen_row(
-    core: &GhosttyPaneCore,
-    cols: u16,
-    y: u32,
-) -> Result<String, crate::ghostty::Error> {
-    let mut line = String::new();
-    for x in 0..cols {
-        let graphemes = core.terminal.screen_graphemes(x, y)?;
-        if graphemes.is_empty()
-            || graphemes.first().copied() == Some(crate::ghostty::KITTY_UNICODE_PLACEHOLDER)
-        {
-            line.push(' ');
-        } else {
-            for codepoint in graphemes {
-                if let Some(ch) = char::from_u32(codepoint) {
-                    line.push(ch);
-                }
-            }
-        }
-    }
-    Ok(line.trim_end().to_string())
-}
-
 fn ghostty_line_from_cells(
     cells: &mut crate::ghostty::RowCellIter<'_>,
 ) -> Result<String, crate::ghostty::Error> {
     let mut line = String::new();
     while cells.next() {
-        line.push_str(&ghostty_cell_symbol(cells)?);
+        // The wide character before it already covers this cell.
+        if cells.basic_data()?.wide != crate::ghostty::CellWide::SpacerTail {
+            line.push_str(&ghostty_cell_symbol(cells)?);
+        }
     }
     Ok(line.trim_end().to_string())
 }
@@ -2089,16 +2104,6 @@ fn lines_to_text(lines: Vec<String>) -> String {
 pub(super) fn trim_trailing_blank_rows(rows: &mut Vec<String>) {
     while rows.last().is_some_and(|row| row.trim().is_empty()) {
         rows.pop();
-    }
-}
-
-fn recent_text_from_rows(rows: &[String], lines: usize) -> String {
-    let start = rows.len().saturating_sub(lines);
-    let text = rows[start..].join("\n");
-    if text.is_empty() {
-        text
-    } else {
-        format!("{text}\n")
     }
 }
 
@@ -4341,5 +4346,26 @@ mod tests {
         assert_ne!(pane.compress_slice(&mut activity), CompressionSlice::Busy);
         pane.process_pty_bytes(PaneId::from_raw(1), 0, output.as_bytes(), &tx);
         assert_eq!(pane.compress_slice(&mut activity), CompressionSlice::Busy);
+    }
+
+    #[test]
+    fn plain_text_reads_skip_wide_character_spacer_cells() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut terminal = crate::ghostty::Terminal::new(40, 3, 0).unwrap();
+        terminal.write("日本語テスト ABC 123\r\n".as_bytes());
+        let pane = GhosttyPaneTerminal::new(terminal, tx).unwrap();
+        assert_eq!(pane.visible_text(), "日本語テスト ABC 123\n");
+        assert_eq!(pane.recent_text(3), "日本語テスト ABC 123\n");
+    }
+
+    #[test]
+    fn recent_text_keeps_blank_rows_and_combining_marks() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut terminal = crate::ghostty::Terminal::new(20, 8, 0).unwrap();
+        terminal.write("\r\n  e\u{301}x  \r\n\r\na\u{10eeee}\u{0305}\u{030d}b\r\n".as_bytes());
+        let pane = GhosttyPaneTerminal::new(terminal, tx).unwrap();
+        assert_eq!(pane.recent_text(8), "\n  e\u{301}x\n\na b\n");
+        assert_eq!(pane.recent_text(7), "  e\u{301}x\n\na b\n");
+        assert_eq!(pane.recent_text(1), "");
     }
 }
