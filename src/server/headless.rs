@@ -1021,9 +1021,6 @@ impl HeadlessServer {
             Ok::<(), io::Error>(())
         })();
         if let Err(err) = duplicate_result {
-            for fd in fds {
-                let _ = unsafe { libc::close(fd) };
-            }
             crate::server::handoff::cleanup_failed_import_child(&mut import_child);
             self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
             return Err(err);
@@ -1039,19 +1036,15 @@ impl HeadlessServer {
         ) {
             Ok(stream) => stream,
             Err(err) => {
-                for fd in fds {
-                    let _ = unsafe { libc::close(fd) };
-                }
                 crate::server::handoff::cleanup_failed_import_child(&mut import_child);
                 self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
                 return Err(err);
             }
         };
 
-        let send_result = crate::server::handoff::send_fds_and_wait_restored(&mut stream, &fds);
-        for fd in fds {
-            let _ = unsafe { libc::close(fd) };
-        }
+        let raw_fds: Vec<_> = fds.iter().map(std::os::fd::AsRawFd::as_raw_fd).collect();
+        let send_result = crate::server::handoff::send_fds_and_wait_restored(&mut stream, &raw_fds);
+        drop(fds);
         if let Err(err) = send_result {
             crate::server::handoff::cleanup_failed_import_child(&mut import_child);
             self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);

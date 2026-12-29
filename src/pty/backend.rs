@@ -1,4 +1,4 @@
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
 
@@ -28,7 +28,6 @@ pub(crate) fn spawn_with_portable_pty(
         .as_raw_fd()
         .ok_or_else(|| std::io::Error::other("pty master fd is unavailable"))?;
     let actor_fd = fd::duplicate_cloexec_fd(master_fd)?;
-    let actor_fd = unsafe { OwnedFd::from_raw_fd(actor_fd) };
     let child = pair
         .slave
         .spawn_command(cmd)

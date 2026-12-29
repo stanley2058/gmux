@@ -38,12 +38,10 @@ pub(crate) fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-pub(crate) fn duplicate_cloexec_fd(fd: RawFd) -> std::io::Result<RawFd> {
-    let duplicated = duplicate_fd(fd)?;
-    if let Err(err) = set_cloexec(duplicated) {
-        let _ = unsafe { libc::close(duplicated) };
-        return Err(err);
-    }
+pub(crate) fn duplicate_cloexec_fd(fd: RawFd) -> std::io::Result<OwnedFd> {
+    // SAFETY: a new descriptor that nothing else owns.
+    let duplicated = unsafe { OwnedFd::from_raw_fd(duplicate_fd(fd)?) };
+    set_cloexec(duplicated.as_raw_fd())?;
     Ok(duplicated)
 }
 

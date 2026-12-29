@@ -21,7 +21,7 @@ impl TerminalRuntime {
     }
 
     #[cfg(unix)]
-    pub fn duplicate_handoff_fd(&self) -> std::io::Result<std::os::fd::RawFd> {
+    pub fn duplicate_handoff_fd(&self) -> std::io::Result<std::os::fd::OwnedFd> {
         self.0.duplicate_handoff_fd()
     }
 

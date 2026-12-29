@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     io::{Read, Write},
-    os::fd::{AsRawFd, OwnedFd, RawFd},
+    os::fd::{AsRawFd, OwnedFd},
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{mpsc as std_mpsc, Arc, Mutex},
     time::{Duration, Instant},
@@ -108,7 +108,7 @@ struct PendingWrite {
 
 enum PtyIoControlCommand {
     BeginHandoff(std_mpsc::Sender<std::io::Result<()>>),
-    DuplicateForHandoff(std_mpsc::Sender<std::io::Result<RawFd>>),
+    DuplicateForHandoff(std_mpsc::Sender<std::io::Result<OwnedFd>>),
     ForegroundProcessGroup(std_mpsc::Sender<Option<u32>>),
     RollbackHandoff(std_mpsc::Sender<std::io::Result<()>>),
     ReleaseAfterCommit(std_mpsc::Sender<std::io::Result<()>>),
@@ -237,7 +237,7 @@ impl PtyIoActorHandle {
         result
     }
 
-    pub(crate) fn duplicate_for_handoff(&self) -> std::io::Result<RawFd> {
+    pub(crate) fn duplicate_for_handoff(&self) -> std::io::Result<OwnedFd> {
         let (reply_tx, reply_rx) = std_mpsc::channel();
         self.control_tx
             .send(PtyIoControlCommand::DuplicateForHandoff(reply_tx))
@@ -1158,10 +1158,7 @@ mod tests {
         let duplicate = handle
             .duplicate_for_handoff()
             .expect("handoff duplicate created");
-        assert!(duplicate >= 0);
-        unsafe {
-            libc::close(duplicate);
-        }
+        drop(duplicate);
         handle.rollback_handoff().expect("rollback resumes actor");
 
         peer.write_all(b"still-live").expect("peer write");

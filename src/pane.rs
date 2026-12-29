@@ -305,7 +305,7 @@ impl PaneRuntimeIo {
     }
 
     #[cfg(unix)]
-    fn duplicate_handoff_fd(&self) -> std::io::Result<std::os::fd::RawFd> {
+    fn duplicate_handoff_fd(&self) -> std::io::Result<std::os::fd::OwnedFd> {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.duplicate_for_handoff(),
             #[cfg(test)]
@@ -618,7 +618,7 @@ impl PaneRuntime {
     }
 
     #[cfg(unix)]
-    pub fn duplicate_handoff_fd(&self) -> std::io::Result<std::os::fd::RawFd> {
+    pub fn duplicate_handoff_fd(&self) -> std::io::Result<std::os::fd::OwnedFd> {
         self.io.duplicate_handoff_fd()
     }
 
