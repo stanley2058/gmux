@@ -197,30 +197,50 @@ pub(crate) struct PinnedRows {
     layout: RowLayout,
 }
 
+pub(crate) struct RowSlice {
+    /// How many rows were dropped since the last call.
+    pub dropped: usize,
+    pub text: String,
+    pub is_last: bool,
+}
+
 /// The rows are no longer the ones that were pinned.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RowsReplaced;
 
 impl PinnedRows {
+    pub(crate) fn columns(&self) -> u16 {
+        self.layout.columns
+    }
+
     /// How many rows were dropped since the last call.
     pub(crate) fn dropped(&mut self) -> Result<usize, RowsReplaced> {
         let core = self.pane.ghostty.core.lock().map_err(|_| RowsReplaced)?;
         Self::count_dropped(&core, &mut self.newest, self.layout)
     }
 
-    /// The text of up to `count` rows from `first` on, one line per row, and how
-    /// many rows were dropped since the last call. `first` still counts them.
-    /// The text is `None` past the last row.
-    pub(crate) fn read(
-        &mut self,
-        first: usize,
-        count: usize,
-    ) -> Result<(usize, Option<String>), RowsReplaced> {
+    /// The text of up to `count` rows from `first` on, one line per row. Blank
+    /// rows at the end are left out. `first` still counts rows that were dropped
+    /// since the last call.
+    pub(crate) fn read(&mut self, first: usize, count: usize) -> Result<RowSlice, RowsReplaced> {
         self.pane.compression.touch();
         let core = self.pane.ghostty.core.lock().map_err(|_| RowsReplaced)?;
         let dropped = Self::count_dropped(&core, &mut self.newest, self.layout)?;
-        let text = ghostty_rows_text(&core, first.saturating_sub(dropped), count);
-        Ok((dropped, text))
+        let first = first.saturating_sub(dropped);
+        let total = core.terminal.total_rows().map_err(|_| RowsReplaced)?;
+        let end = total.min(first + count);
+        let text = if first < end {
+            core.terminal
+                .read_text_rows(first as u32, end as u32 - 1)
+                .map_err(|_| RowsReplaced)?
+        } else {
+            String::new()
+        };
+        Ok(RowSlice {
+            dropped,
+            text,
+            is_last: end == total || first >= end,
+        })
     }
 
     fn count_dropped(
@@ -1907,16 +1927,6 @@ fn ghostty_detection_text(core: &GhosttyPaneCore) -> Result<String, crate::ghost
         .map(|rows| usize::from(rows).max(1))
         .unwrap_or(DEFAULT_DETECTION_ROWS);
     ghostty_recent_text(core, lines)
-}
-
-fn ghostty_rows_text(core: &GhosttyPaneCore, first: usize, count: usize) -> Option<String> {
-    let end = core.terminal.total_rows().ok()?.min(first + count);
-    if first >= end {
-        return None;
-    }
-    core.terminal
-        .read_text_rows(first as u32, end as u32 - 1)
-        .ok()
 }
 
 fn ghostty_recent_text(

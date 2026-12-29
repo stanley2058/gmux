@@ -170,25 +170,20 @@ impl CopySearchScan {
         let Some(pinned) = &mut self.rows else {
             return false;
         };
-        let Ok((dropped, text)) = pinned.read(self.next_row, ROWS_PER_SLICE) else {
+        let Ok(slice) = pinned.read(self.next_row, ROWS_PER_SLICE) else {
             self.rows = None;
             self.matches.clear();
             self.next_row = 0;
             return true;
         };
-        self.forget_rows(dropped);
-        let Some(text) = text else {
-            return false;
-        };
-        let mut rows = 0;
-        for (offset, line) in text.split('\n').enumerate() {
-            rows += 1;
+        self.forget_rows(slice.dropped);
+        for (offset, line) in slice.text.split('\n').enumerate() {
             if !line.is_empty() {
                 self.scan_row(self.next_row + offset, line);
             }
         }
         self.next_row += ROWS_PER_SLICE;
-        rows >= ROWS_PER_SLICE
+        !slice.is_last
     }
 
     fn forget_rows(&mut self, dropped: usize) {
@@ -218,6 +213,11 @@ impl CopySearchScan {
     }
 
     fn scan_row(&mut self, row: usize, text: &str) {
+        // The pane may have another width than when the search began.
+        let width_now = self
+            .rows
+            .as_ref()
+            .map_or(self.key.width, PinnedRows::columns);
         for found in self.regex.find_iter(text) {
             let width = display_width(found.as_str());
             if width == 0 {
@@ -229,7 +229,7 @@ impl CopySearchScan {
                 start_col,
                 end_col: start_col
                     .saturating_add(width - 1)
-                    .min(self.key.width.saturating_sub(1)),
+                    .min(width_now.saturating_sub(1)),
             });
         }
     }
@@ -350,7 +350,7 @@ mod tests {
         scan: &CopySearchScan,
     ) -> Vec<String> {
         let mut rows = runtime.history_source().pin_rows().unwrap();
-        let mut text = |row: u32| rows.read(row as usize, 1).unwrap().1.unwrap();
+        let mut text = |row: u32| rows.read(row as usize, 1).unwrap().text;
         scan.matches.iter().map(|found| text(found.row)).collect()
     }
 
@@ -399,20 +399,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_scan_starts_again_when_the_width_changes() {
+    async fn blank_rows_do_not_end_a_scan() {
+        let blank = "\r\n".repeat(ROWS_PER_SLICE - 1);
         let runtime = crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
             40,
             5,
             1_000_000,
-            "a needle in a line of more than twenty columns\r\n"
+            format!("needle\r\n{blank}needle\r\n{blank}{blank}needle").as_bytes(),
+        );
+        let mut scan = slow_scan(&runtime);
+        assert!(scan.run_to_end());
+        assert_eq!(matched_rows(&runtime, &scan), ["needle"; 3]);
+    }
+
+    #[tokio::test]
+    async fn a_scan_starts_again_when_the_width_changes() {
+        let runtime = crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
+            20,
+            5,
+            1_000_000,
+            "a line of more than twenty columns has a needle\r\n"
                 .repeat(1000)
                 .as_bytes(),
         );
         let mut scan = slow_scan(&runtime);
         assert!(scan.scan_slice());
-        runtime.resize(5, 20, 0, 0);
+        runtime.resize(5, 60, 0, 0);
         assert!(scan.run_to_end());
         assert_eq!(scan.matches.len(), 1000);
+        assert!(scan
+            .matches
+            .iter()
+            .all(|found| (found.start_col, found.end_col) == (41, 46)));
         assert!(matched_rows(&runtime, &scan)
             .iter()
             .all(|row| row.contains("needle")));
