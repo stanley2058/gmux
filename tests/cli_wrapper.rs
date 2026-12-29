@@ -664,7 +664,7 @@ fn help_commands_exit_successfully() {
         &["resize-pane", "-h"],
         &["send-text", "-h"],
         &["send-keys", "-h"],
-        &["split-pane", "-h"],
+        &["split-pane", "--help"],
         &["kill-pane", "-h"],
         &["detach", "-h"],
     ];
@@ -2042,7 +2042,7 @@ fn closing_session_terminates_processes_inside_it() {
 }
 
 #[test]
-fn pane_numbers_stay_compact_after_close() {
+fn closed_pane_ids_are_not_reused() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -2078,7 +2078,29 @@ fn pane_numbers_stay_compact_after_close() {
         .iter()
         .map(|pane| pane["pane_id"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(pane_ids, vec!["p_1".to_string(), "p_2".to_string()]);
+    assert_eq!(pane_ids, vec!["p_1".to_string(), "p_3".to_string()]);
+
+    let close_again = run_cli(&socket_path, &["kill-pane", "-t", "p_2"]);
+    assert!(!close_again.status.success());
+
+    let split = run_cli(&socket_path, &["split-pane", "-h"]);
+    assert!(
+        split.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&split.stderr)
+    );
+    let panes = run_cli_json(&socket_path, &["pane", "list"]);
+    assert_eq!(panes["result"]["panes"].as_array().unwrap().len(), 3);
+
+    create_tab_api(&socket_path, Some(&base), None, true);
+    let killed = run_cli(&socket_path, &["kill-tab"]);
+    assert!(
+        killed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&killed.stderr)
+    );
+    let panes = run_cli_json(&socket_path, &["pane", "list"]);
+    assert_eq!(panes["result"]["panes"].as_array().unwrap().len(), 3);
 
     cleanup_spawned_gmux(gmux, base);
 }

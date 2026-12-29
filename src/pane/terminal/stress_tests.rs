@@ -261,7 +261,7 @@ fn read_pane(rng: &mut TestRng, pane: &GhosttyPaneTerminal, cols: u16, rows: u16
         0 => drop(pane.visible_ansi()),
         1 => drop(pane.recent_text(200)),
         2 => drop(pane.recent_unwrapped_ansi(200)),
-        3 => drop(pane.handoff_alternate_screen_ansi()),
+        3 => drop(pane.handoff_screens()),
         4 => {
             drop(pane.visible_hyperlinks(area));
             drop(pane.visible_decorations(area));

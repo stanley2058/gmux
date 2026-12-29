@@ -402,6 +402,7 @@ fn restore_tab(
                 crate::handoff_runtime::ImportedHandoffRuntime {
                     master_fd: imported.master_fd,
                     state: imported.state.with_pane_id(*id),
+                    screens: imported.screens,
                 },
                 runtime_context.scrollback_limit_bytes,
                 crate::terminal_theme::TerminalTheme::default(),

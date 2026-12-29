@@ -5,18 +5,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 #[cfg(test)]
 use std::fs;
 
+use crate::accept::AcceptLoop;
 use crate::api::schema::{
     ErrorBody, ErrorResponse, Method, Request, ResponseResult, ServerCapabilities, SuccessResponse,
 };
 use crate::api::subscriptions::ActiveSubscription;
 use crate::api::wait::wait_for_output;
 use crate::api::{request_changes_ui, socket_path, ApiRequestMessage, ApiRequestSender, EventHub};
-use crate::ipc::{remove_socket_file_if_owned, socket_file_identity, SocketFileIdentity};
+use crate::ipc::{remove_socket_file_if_owned, SocketFileIdentity};
 
 const SOCKET_PERMISSION_MODE: u32 = 0o600;
 pub(super) const CONNECTION_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -26,7 +27,7 @@ const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_INITIAL_REQUEST_BYTES: usize = 1024 * 1024;
 
 pub struct ServerHandle {
-    _thread: std::thread::JoinHandle<()>,
+    _accept_loop: AcceptLoop,
     path: PathBuf,
     identity: SocketFileIdentity,
     running: Arc<AtomicBool>,
@@ -67,63 +68,46 @@ pub fn start_server_with_capabilities(
     capabilities: Option<ServerCapabilities>,
 ) -> std::io::Result<ServerHandle> {
     let path = socket_path();
-    prepare_socket_path(&path)?;
-
-    let listener = UnixListener::bind(&path)?;
-    restrict_socket_permissions(&path)?;
-    let identity = socket_file_identity(&path)?;
+    let (listener, identity) = bind_api_socket(&path)?;
     info!(path = %path.display(), "api server listening");
 
     let running = Arc::new(AtomicBool::new(true));
-    let listener_running = Arc::clone(&running);
-    let thread = std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            match stream {
-                Ok(stream) => {
-                    let api_tx = api_tx.clone();
-                    let event_hub = event_hub.clone();
-                    let capabilities = capabilities.clone();
-                    let connection_running = Arc::clone(&listener_running);
-                    std::thread::spawn(move || {
-                        if let Err(err) = handle_connection(
-                            stream,
-                            &api_tx,
-                            &event_hub,
-                            &connection_running,
-                            capabilities,
-                        ) {
-                            warn!(err = %err, "api connection failed");
-                        }
-                    });
+    let connection_running = Arc::clone(&running);
+    let accept_loop = AcceptLoop::spawn("api", listener, move |stream| {
+        let api_tx = api_tx.clone();
+        let event_hub = event_hub.clone();
+        let capabilities = capabilities.clone();
+        let running = Arc::clone(&connection_running);
+        // Dropping the stream on failure closes this connection only.
+        let spawned = std::thread::Builder::new()
+            .name("gmux-api-conn".into())
+            .spawn(move || {
+                if let Err(err) =
+                    handle_connection(stream, &api_tx, &event_hub, &running, capabilities)
+                {
+                    warn!(err = %err, "api connection failed");
                 }
-                Err(err) => {
-                    error!(err = %err, "api listener accept failed");
-                    break;
-                }
-            }
+            });
+        if let Err(err) = spawned {
+            warn!(err = %err, "rejected api connection: failed to start thread");
         }
-        debug!("api server thread exiting");
-    });
+    })?;
 
     Ok(ServerHandle {
-        _thread: thread,
+        _accept_loop: accept_loop,
         path,
         identity,
         running,
     })
 }
 
-fn prepare_socket_path(path: &Path) -> std::io::Result<()> {
-    crate::ipc::prepare_socket_path(path, |path| {
+fn bind_api_socket(path: &Path) -> std::io::Result<(UnixListener, SocketFileIdentity)> {
+    crate::ipc::bind_socket(path, SOCKET_PERMISSION_MODE, |path| {
         format!(
             "gmux is already running (socket busy at {})",
             path.display()
         )
     })
-}
-
-fn restrict_socket_permissions(path: &Path) -> std::io::Result<()> {
-    crate::ipc::restrict_socket_permissions(path, SOCKET_PERMISSION_MODE)
 }
 
 fn handle_connection(
@@ -218,6 +202,7 @@ fn handle_connection(
             result
         }
         method_body => {
+            let (response_pending, response_written) = std::sync::mpsc::channel::<()>();
             let response = handle_request(
                 Request {
                     id: request_id.clone(),
@@ -225,8 +210,10 @@ fn handle_connection(
                 },
                 api_tx,
                 capabilities,
+                Some(response_written),
             );
             let result = write_text_line_allow_disconnect(&mut stream, &response);
+            drop(response_pending);
             match &result {
                 Ok(()) => crate::logging::api_request_completed(
                     &request_id,
@@ -247,6 +234,7 @@ fn handle_request(
     request: Request,
     api_tx: &ApiRequestSender,
     capabilities: Option<ServerCapabilities>,
+    response_written: Option<std::sync::mpsc::Receiver<()>>,
 ) -> String {
     match request.method {
         Method::Ping(_) => serde_json::to_string(&SuccessResponse {
@@ -261,7 +249,7 @@ fn handle_request(
             r#"{"id":"","error":{"code":"internal_error","message":"failed to encode response"}}"#
                 .to_string()
         }),
-        _ => dispatch_to_app(request, api_tx),
+        _ => dispatch_to_app(request, api_tx, None, response_written),
     }
 }
 
@@ -487,20 +475,26 @@ fn is_connection_closed_error(err: &std::io::Error) -> bool {
     )
 }
 
-fn dispatch_to_app(request: Request, api_tx: &ApiRequestSender) -> String {
-    dispatch_to_app_with_timeout(request, api_tx, None)
-}
-
 pub(super) fn dispatch_to_app_with_timeout(
     request: Request,
     api_tx: &ApiRequestSender,
     timeout: Option<Duration>,
+) -> String {
+    dispatch_to_app(request, api_tx, timeout, None)
+}
+
+fn dispatch_to_app(
+    request: Request,
+    api_tx: &ApiRequestSender,
+    timeout: Option<Duration>,
+    response_written: Option<std::sync::mpsc::Receiver<()>>,
 ) -> String {
     let request_id = request.id.clone();
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     if let Err(err) = api_tx.send(ApiRequestMessage {
         request,
         respond_to,
+        response_written,
     }) {
         return error_response_json(
             request_id,
@@ -637,7 +631,7 @@ mod tests {
         let path = dir.join("api.sock");
         let _listener = UnixListener::bind(&path).unwrap();
 
-        restrict_socket_permissions(&path).unwrap();
+        crate::ipc::restrict_socket_permissions(&path, SOCKET_PERMISSION_MODE).unwrap();
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, SOCKET_PERMISSION_MODE);
@@ -670,11 +664,48 @@ mod tests {
             },
             &tx,
             Some(ServerCapabilities { live_handoff: true }),
+            None,
         );
 
         let parsed: SuccessResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(parsed.id, "req_1");
         assert!(matches!(parsed.result, ResponseResult::Pong { .. }));
+    }
+
+    #[test]
+    fn dispatched_request_reports_when_its_response_was_written() {
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .write_all(b"{\"id\":\"req_write\",\"method\":\"tab.list\",\"params\":{}}\n")
+            .unwrap();
+        let connection = std::thread::spawn(move || {
+            handle_connection(
+                server,
+                &api_tx,
+                &EventHub::default(),
+                &Arc::new(AtomicBool::new(true)),
+                None,
+            )
+        });
+
+        let msg = api_rx.blocking_recv().unwrap();
+        let written = msg.response_written.unwrap();
+        assert_eq!(
+            written.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+        msg.respond_to.send("response".into()).unwrap();
+
+        assert_eq!(
+            written.recv_timeout(Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        client.set_nonblocking(true).unwrap();
+        let mut response = String::new();
+        BufReader::new(client).read_line(&mut response).unwrap();
+        assert_eq!(response, "response\n");
+        connection.join().unwrap().unwrap();
     }
 
     #[test]
@@ -686,7 +717,8 @@ mod tests {
         };
 
         let request_for_thread = request.clone();
-        let thread = std::thread::spawn(move || handle_request(request_for_thread, &tx, None));
+        let thread =
+            std::thread::spawn(move || handle_request(request_for_thread, &tx, None, None));
 
         let msg = rx.blocking_recv().unwrap();
         assert_eq!(msg.request.id, "req_2");

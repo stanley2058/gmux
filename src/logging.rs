@@ -1,13 +1,16 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tracing_subscriber::fmt::writer::MakeWriter;
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
-const DEFAULT_RETAINED_LOG_FILES: usize = 0;
+const DEFAULT_RETAINED_LOG_FILES: usize = 2;
+/// Logs can name working directories, commands and request contents.
+const LOG_FILE_MODE: u32 = 0o600;
 
 pub(crate) fn init_file_logging(file_name: &str) {
     let Ok(make_writer) = RotatingFileMakeWriter::new(
@@ -363,7 +366,6 @@ impl RotatingFileMakeWriter {
             retained_files,
             file: None,
             current_size: 0,
-            disabled: false,
         };
         state.open_current_file()?;
         Ok(Self {
@@ -387,50 +389,18 @@ struct RotatingFileGuard {
 }
 
 impl Write for RotatingFileGuard {
+    /// Never fails: a full disk or exhausted descriptors cost this message, and
+    /// the next one tries again.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let Ok(mut state) = self.state.lock() else {
-            return Ok(buf.len());
-        };
-        if state.disabled {
-            return Ok(buf.len());
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.append(buf).is_err() {
+            state.file = None;
         }
-        if state.rotate_if_needed(buf.len() as u64).is_err() {
-            state.disabled = true;
-            return Ok(buf.len());
-        }
-        if let Some(file) = state.file.as_mut() {
-            match file.write(buf) {
-                Ok(written) => {
-                    state.current_size = state.current_size.saturating_add(written as u64);
-                    Ok(written)
-                }
-                Err(_) => {
-                    state.disabled = true;
-                    Ok(buf.len())
-                }
-            }
-        } else {
-            Ok(buf.len())
-        }
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let Ok(mut state) = self.state.lock() else {
-            return Ok(());
-        };
-        if state.disabled {
-            return Ok(());
-        }
-        match state.file.as_mut() {
-            Some(file) => match file.flush() {
-                Ok(()) => Ok(()),
-                Err(_) => {
-                    state.disabled = true;
-                    Ok(())
-                }
-            },
-            None => Ok(()),
-        }
+        Ok(())
     }
 }
 
@@ -440,26 +410,51 @@ struct RotatingFileState {
     retained_files: usize,
     file: Option<File>,
     current_size: u64,
-    disabled: bool,
 }
 
 impl RotatingFileState {
+    fn append(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.rotate_if_needed(buf.len() as u64)?;
+        if let Some(file) = self.file.as_mut() {
+            file.write_all(buf)?;
+            self.current_size = self.current_size.saturating_add(buf.len() as u64);
+        }
+        Ok(())
+    }
+
     fn rotate_if_needed(&mut self, incoming_len: u64) -> io::Result<()> {
         if self.file.is_none() {
             self.open_current_file()?;
         }
-        if self.max_bytes == 0 || self.current_size.saturating_add(incoming_len) <= self.max_bytes {
+        if !self.is_full(incoming_len) {
             return Ok(());
+        }
+        // Clients share one log. If another process already rotated it, move to
+        // the new file instead of rotating that one away too.
+        if !self.path_is_current_file() {
+            self.open_current_file()?;
+            if !self.is_full(incoming_len) {
+                return Ok(());
+            }
         }
         self.rotate_files()?;
         self.open_current_file()
     }
 
+    fn is_full(&self, incoming_len: u64) -> bool {
+        self.max_bytes != 0 && self.current_size.saturating_add(incoming_len) > self.max_bytes
+    }
+
+    fn path_is_current_file(&self) -> bool {
+        let Some(Ok(open)) = self.file.as_ref().map(File::metadata) else {
+            return false;
+        };
+        fs::metadata(&self.path)
+            .is_ok_and(|named| (named.dev(), named.ino()) == (open.dev(), open.ino()))
+    }
+
     fn open_current_file(&mut self) -> io::Result<()> {
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
+        let file = open_private_append(&self.path)?;
         self.current_size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
         self.file = Some(file);
         Ok(())
@@ -502,7 +497,21 @@ impl RotatingFileState {
     }
 }
 
-fn rotated_log_path(path: &Path, index: usize) -> PathBuf {
+/// Opens a file for appending that only its owner can read, tightening one left
+/// behind with wider permissions.
+pub(crate) fn open_private_append(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(LOG_FILE_MODE)
+        .open(path)?;
+    if file.metadata()?.permissions().mode() & 0o777 != LOG_FILE_MODE {
+        file.set_permissions(fs::Permissions::from_mode(LOG_FILE_MODE))?;
+    }
+    Ok(file)
+}
+
+pub(crate) fn rotated_log_path(path: &Path, index: usize) -> PathBuf {
     let suffix = format!(".{}", index);
     let file_name = path
         .file_name()
@@ -551,7 +560,6 @@ mod tests {
             retained_files: 2,
             file: None,
             current_size: 0,
-            disabled: false,
         };
         state.rotate_files().unwrap();
 
@@ -584,6 +592,89 @@ mod tests {
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "abc");
         assert!(!rotated_log_path(&path, 1).exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn default_rotation_keeps_the_two_previous_files() {
+        let path = temp_log_path("retain");
+        let dir = path.parent().unwrap().to_path_buf();
+        let writer =
+            RotatingFileMakeWriter::new(dir.clone(), "gmux.log", 4, DEFAULT_RETAINED_LOG_FILES)
+                .unwrap();
+        for message in [b"one1", b"two2", b"tri3", b"for4"] {
+            writer.make_writer().write_all(message).unwrap();
+        }
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "for4");
+        assert_eq!(
+            fs::read_to_string(rotated_log_path(&path, 1)).unwrap(),
+            "tri3"
+        );
+        assert_eq!(
+            fs::read_to_string(rotated_log_path(&path, 2)).unwrap(),
+            "two2"
+        );
+        assert!(!rotated_log_path(&path, 3).exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn log_files_are_private_even_when_they_already_exist() {
+        let path = temp_log_path("mode");
+        let dir = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let writer = RotatingFileMakeWriter::new(dir.clone(), "gmux.log", 4, 1).unwrap();
+        writer.make_writer().write_all(b"new").unwrap();
+
+        for file in [path.clone(), rotated_log_path(&path, 1)] {
+            let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", file.display());
+        }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn writers_sharing_a_log_do_not_rotate_each_others_new_file() {
+        let path = temp_log_path("shared");
+        let dir = path.parent().unwrap().to_path_buf();
+        let first = RotatingFileMakeWriter::new(dir.clone(), "gmux.log", 8, 2).unwrap();
+        let second = RotatingFileMakeWriter::new(dir.clone(), "gmux.log", 8, 2).unwrap();
+        first.make_writer().write_all(b"first111").unwrap();
+        second.make_writer().write_all(b"second22").unwrap();
+        first.make_writer().write_all(b"a").unwrap();
+        second.make_writer().write_all(b"b").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "ab");
+        assert_eq!(
+            fs::read_to_string(rotated_log_path(&path, 1)).unwrap(),
+            "first111second22"
+        );
+        assert!(!rotated_log_path(&path, 2).exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn logging_resumes_after_a_failed_rotation() {
+        let path = temp_log_path("resume");
+        let dir = path.parent().unwrap().to_path_buf();
+        let writer = RotatingFileMakeWriter::new(dir.clone(), "gmux.log", 4, 1).unwrap();
+        writer.make_writer().write_all(b"full").unwrap();
+        // A directory in the way makes the rotation fail.
+        let blocker = rotated_log_path(&path, 1);
+        fs::create_dir(&blocker).unwrap();
+        writer.make_writer().write_all(b"lost").unwrap();
+        fs::remove_dir(&blocker).unwrap();
+        writer.make_writer().write_all(b"back").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "back");
 
         let _ = fs::remove_dir_all(dir);
     }

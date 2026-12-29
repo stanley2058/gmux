@@ -115,12 +115,15 @@ fn spawn_named_session_server(
         })
         .unwrap();
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_gmux"));
-    cmd.arg("server");
+    cmd.args(["--session", session_name, "server"]);
     cmd.env("XDG_CONFIG_HOME", config_home);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
-    cmd.env("GMUX_SESSION", session_name);
-    cmd.env_remove("GMUX_SOCKET_PATH");
-    cmd.env_remove("GMUX_CLIENT_SOCKET_PATH");
+    // As inherited when the command runs inside a pane of another server.
+    cmd.env("GMUX_SOCKET_PATH", runtime_dir.join("outer.sock"));
+    cmd.env(
+        "GMUX_CLIENT_SOCKET_PATH",
+        runtime_dir.join("outer-client.sock"),
+    );
     cmd.env("SHELL", "/bin/sh");
 
     let child = pair.slave.spawn_command(cmd).unwrap();
@@ -279,6 +282,53 @@ fn wait_for_output(socket_path: &Path, pane_id: &str, needle: &str) {
     panic!(
         "pane output did not contain {needle:?}; last text was {last_text:?}; last response was {last_response}"
     );
+}
+
+fn recent_text(socket_path: &Path, pane_id: &str) -> String {
+    let response = request(
+        socket_path,
+        serde_json::json!({
+            "id": "test:pane:read-recent",
+            "method": "pane.read",
+            "params": {
+                "pane_id": pane_id,
+                "source": "recent",
+                "lines": 1000,
+                "format": "text",
+                "strip_ansi": true
+            }
+        }),
+    );
+    response["result"]["read"]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn create_tab(socket_path: &Path) -> String {
+    let created = request(
+        socket_path,
+        serde_json::json!({
+            "id": "test:tab:create",
+            "method": "tab.create",
+            "params": {"cwd": "/tmp", "focus": true}
+        }),
+    );
+    created["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn run_in_pane(socket_path: &Path, pane_id: &str, text: &str) {
+    assert_ok(request(
+        socket_path,
+        serde_json::json!({
+            "id": "test:pane:run",
+            "method": "pane.send_input",
+            "params": {"pane_id": pane_id, "text": text, "keys": ["Enter"]}
+        }),
+    ));
 }
 
 fn wait_for_file_contains(path: &Path, needle: &str, timeout: Duration) -> String {
@@ -1536,4 +1586,93 @@ fn live_handoff_import_failure_rolls_back_old_server_at(failure_point: &str) {
 #[test]
 fn live_handoff_after_restored_failure_rolls_back_old_server() {
     live_handoff_import_failure_rolls_back_old_server_at("after_restored");
+}
+
+#[test]
+fn live_handoff_keeps_complete_history_of_both_screens() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("gmux.sock");
+
+    let spawned = spawn_server(&config_home, &runtime_dir, &api_socket);
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    register_runtime_dir(&runtime_dir);
+
+    let history = "seq -f 'history-line-%g-with-some-more-text-to-fill-the-row' 1 700";
+    let shell_pane = create_tab(&api_socket);
+    run_in_pane(&api_socket, &shell_pane, history);
+    wait_for_output(&api_socket, &shell_pane, "history-line-700-");
+    let editor_pane = create_tab(&api_socket);
+    run_in_pane(
+        &api_socket,
+        &editor_pane,
+        &format!(
+            "{history}; printf '\\033[?1049h\\033[HEDI''TOR'; read line; printf '\\033[?1049l'"
+        ),
+    );
+    wait_for_output(&api_socket, &editor_pane, "EDITOR");
+
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({"id":"test:handoff","method":"server.live_handoff","params":{}}),
+    ));
+    drop(spawned);
+    wait_for_api(&api_socket, Duration::from_secs(10));
+
+    let shell_history = recent_text(&api_socket, &shell_pane);
+    assert!(shell_history.contains("history-line-1-"), "{shell_history}");
+    assert!(shell_history.contains("history-line-700-"));
+    wait_for_output(&api_socket, &editor_pane, "EDITOR");
+    run_in_pane(&api_socket, &editor_pane, "");
+    wait_for_output(&api_socket, &editor_pane, "history-line-700-");
+    let editor_history = recent_text(&api_socket, &editor_pane);
+    assert!(
+        editor_history.contains("history-line-1-"),
+        "{editor_history}"
+    );
+
+    let _ = request(
+        &api_socket,
+        serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
+    );
+    cleanup_test_base(&base);
+}
+
+#[test]
+fn live_handoff_moves_more_panes_than_fit_in_one_message() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("gmux.sock");
+
+    let spawned = spawn_server(&config_home, &runtime_dir, &api_socket);
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    register_runtime_dir(&runtime_dir);
+
+    let panes: Vec<String> = (0..70).map(|_| create_tab(&api_socket)).collect();
+    for (index, pane) in panes.iter().enumerate() {
+        run_in_pane(&api_socket, pane, &format!("pane={index}"));
+    }
+
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({"id":"test:handoff","method":"server.live_handoff","params":{}}),
+    ));
+    drop(spawned);
+    wait_for_api(&api_socket, Duration::from_secs(10));
+
+    // The variable proves that each descriptor still belongs to its own shell.
+    for (index, pane) in panes.iter().enumerate() {
+        run_in_pane(&api_socket, pane, "echo shell-$pane-kept");
+        wait_for_output(&api_socket, pane, &format!("shell-{index}-kept"));
+    }
+
+    let _ = request(
+        &api_socket,
+        serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
+    );
+    cleanup_test_base(&base);
 }

@@ -14,6 +14,7 @@
 
 mod debug_overlay;
 mod input;
+mod terminal_geometry;
 
 use std::collections::HashSet;
 use std::io::{self, Write as _};
@@ -360,6 +361,11 @@ fn setup_terminal_with_capabilities(
     })
 }
 
+/// `eprintln!` panics when the terminal is gone.
+fn report(message: impl std::fmt::Display) {
+    let _ = writeln!(io::stderr(), "gmux: {message}");
+}
+
 /// Guard that restores the terminal when dropped.
 struct TerminalGuard {
     reset_modify_other_keys: bool,
@@ -395,7 +401,9 @@ fn restore_terminal_state(reset_modify_other_keys: bool) {
         DisableBracketedPaste,
         DisableMouseCapture
     );
-    ratatui::restore();
+    // The non-`try` variant prints failures, and printing to a terminal that is
+    // gone panics.
+    let _ = ratatui::try_restore();
     let _ = write_terminal_restore_postlude(&mut io::stdout());
 }
 
@@ -500,6 +508,8 @@ fn do_handshake(
 enum ClientLoopEvent {
     /// Raw input bytes from stdin.
     StdinInput { data: Vec<u8>, received_at: Instant },
+    /// The terminal was closed. There is nothing left to draw on.
+    TerminalGone,
     /// Terminal resize detected.
     Resize(u16, u16, u32, u32),
     /// Server message received.
@@ -554,8 +564,18 @@ fn run_client_with_mode(
     let relaunch_after_handoff = crate::server::autodetect::take_handoff_relaunch_request();
 
     // Get the terminal geometry before handshake (before raw mode).
-    let (cols, rows, cell_width_px, cell_height_px) =
-        current_terminal_geometry(kitty_graphics_enabled);
+    let geometry = match terminal_geometry::initial(kitty_graphics_enabled) {
+        Ok(geometry) => geometry,
+        Err(err) => {
+            // An unreachable server is the more useful message.
+            match UnixStream::connect(&socket_path) {
+                Ok(_) => report(&err),
+                Err(err) => report(ClientError::ConnectionFailed(err)),
+            }
+            std::process::exit(1);
+        }
+    };
+    let (cols, rows, cell_width_px, cell_height_px) = geometry;
 
     // Connect and handshake before raw mode, so failed relaunch retries never
     // leave the terminal in application mode.
@@ -571,7 +591,7 @@ fn run_client_with_mode(
     ) {
         Ok(result) => result,
         Err(err) => {
-            eprintln!("gmux: {err}");
+            report(&err);
             std::process::exit(1);
         }
     };
@@ -582,10 +602,15 @@ fn run_client_with_mode(
             takeover,
         };
         if let Err(err) = write_to_server(&mut stream, &attach) {
-            eprintln!("gmux: failed to request terminal attach: {err}");
+            report(format_args!("failed to request terminal attach: {err}"));
             std::process::exit(1);
         }
     }
+
+    // Before the terminal changes, or a signal in between would leave it raw.
+    let should_quit = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(false));
+    quit_on_termination_signals(should_quit.clone(), finished.clone());
 
     // Now set up the terminal. This must happen AFTER the handshake succeeds,
     // so we don't leave the terminal in raw mode if the server rejects us.
@@ -596,7 +621,7 @@ fn run_client_with_mode(
         setup_terminal(false)
     }
     .map_err(|err| {
-        eprintln!("gmux: failed to set up terminal: {err}");
+        report(format_args!("failed to set up terminal: {err}"));
         err
     })?;
 
@@ -614,19 +639,10 @@ fn run_client_with_mode(
         .build()
         .map_err(io::Error::other)?;
 
-    let should_quit = Arc::new(AtomicBool::new(false));
-
-    // Install Ctrl+C handler.
-    let quit_flag = should_quit.clone();
-    let _ = ctrlc::set_handler(move || {
-        quit_flag.store(true, Ordering::Release);
-    });
-
     let result = rt.block_on(async {
         run_client_loop(
             stream,
-            cols,
-            rows,
+            geometry,
             should_quit,
             mouse_scroll_lines,
             redraw_on_focus_gained,
@@ -640,27 +656,28 @@ fn run_client_with_mode(
 
     // Restore the terminal before printing any final status message.
     drop(_guard);
+    finished.store(true, Ordering::Release);
 
     if let Err(ClientError::RelaunchAfterHandoff) = result {
-        eprintln!("gmux: relaunching after live handoff...");
+        report(format_args!("relaunching after live handoff..."));
         rt.shutdown_timeout(Duration::from_millis(100));
         crate::logging::shutdown("client");
         let err = relaunch_current_process();
-        eprintln!("gmux: failed to relaunch after live handoff: {err}");
+        report(format_args!("failed to relaunch after live handoff: {err}"));
         std::process::exit(1);
     }
 
     if let Err(ClientError::SwitchSession { name }) = result {
-        eprintln!("gmux: switching to session {name}...");
+        report(format_args!("switching to session {name}..."));
         rt.shutdown_timeout(Duration::from_millis(100));
         crate::logging::shutdown("client");
         let err = relaunch_session(&name);
-        eprintln!("gmux: failed to switch to session {name}: {err}");
+        report(format_args!("failed to switch to session {name}: {err}"));
         std::process::exit(1);
     }
 
     if let Err(err) = result {
-        eprintln!("gmux: {err}");
+        report(&err);
         rt.shutdown_timeout(Duration::from_millis(100));
         crate::logging::shutdown("client");
 
@@ -674,6 +691,28 @@ fn run_client_with_mode(
     rt.shutdown_timeout(Duration::from_millis(100));
     crate::logging::shutdown("client");
     Ok(())
+}
+
+/// Time to leave the main loop and restore the terminal after a signal.
+const SIGNALED_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn quit_on_termination_signals(should_quit: Arc<AtomicBool>, finished: Arc<AtomicBool>) {
+    // The handler runs on its own thread, so it may block.
+    let result = ctrlc::set_handler(move || {
+        should_quit.store(true, Ordering::Release);
+        std::thread::sleep(SIGNALED_EXIT_TIMEOUT);
+        if finished.load(Ordering::Acquire) {
+            return;
+        }
+        // The main loop is stuck writing to a terminal that reads nothing.
+        warn!("client did not exit after a signal, forcing it");
+        let _ = crossterm::terminal::disable_raw_mode();
+        // SAFETY: a normal exit would flush stdout and block as well.
+        unsafe { libc::_exit(1) };
+    });
+    if let Err(err) = result {
+        warn!(err = %err, "failed to handle termination signals");
+    }
 }
 
 fn connect_and_handshake(
@@ -772,8 +811,7 @@ fn relaunch_session(name: &str) -> io::Error {
 /// - main loop: coordinates input, output, and server communication
 async fn run_client_loop(
     stream: UnixStream,
-    cols: u16,
-    rows: u16,
+    geometry: terminal_geometry::Geometry,
     should_quit: Arc<AtomicBool>,
     mouse_scroll_lines: usize,
     redraw_on_focus_gained: bool,
@@ -785,7 +823,7 @@ async fn run_client_loop(
     let mut state = ClientState {
         blit_encoder: render_ansi::BlitEncoder::new(),
         mouse_capture_active,
-        reported_size: (cols, rows),
+        reported_size: (geometry.0, geometry.1),
         kitty_graphics_enabled,
         attach_escape,
         mouse_scroll_lines,
@@ -814,7 +852,7 @@ async fn run_client_loop(
     let resize_quit = should_quit.clone();
     let resize_tx = event_tx.clone();
     std::thread::spawn(move || {
-        resize_poll_loop(resize_tx, cols, rows, kitty_graphics_enabled, &resize_quit);
+        terminal_geometry::watch(resize_tx, geometry, kitty_graphics_enabled, &resize_quit);
     });
 
     // Spawn the server reader thread (blocking reads from the socket).
@@ -952,6 +990,7 @@ async fn run_client_loop(
             }
             ClientLoopEvent::Resize(new_cols, new_rows, cell_width_px, cell_height_px) => {
                 state.reported_size = (new_cols, new_rows);
+                state.request_full_redraw();
                 let msg = ClientMessage::Resize {
                     cols: new_cols,
                     rows: new_rows,
@@ -1071,6 +1110,10 @@ async fn run_client_loop(
                     debug!("received unexpected Welcome in main loop");
                 }
             },
+            ClientLoopEvent::TerminalGone => {
+                info!("terminal is gone, detaching");
+                break;
+            }
             ClientLoopEvent::ServerDisconnected => {
                 return Err(ClientError::ConnectionLost(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -1083,7 +1126,7 @@ async fn run_client_loop(
         }
     }
 
-    // Clean exit (Ctrl+C). Send Detach before closing.
+    // Clean exit (signal or lost terminal). Send Detach before closing.
     let detach = ClientMessage::Detach;
     let _ = write_to_server(&mut write_stream, &detach);
     let _ = io::stdout().flush();
@@ -1334,62 +1377,6 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
-}
-
-// ---------------------------------------------------------------------------
-// Resize polling
-// ---------------------------------------------------------------------------
-
-fn current_terminal_geometry(kitty_graphics_enabled: bool) -> (u16, u16, u32, u32) {
-    let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-    if !kitty_graphics_enabled {
-        return (cols, rows, 0, 0);
-    }
-    let Ok(size) = crossterm::terminal::window_size() else {
-        return (cols, rows, 8, 16);
-    };
-    if size.columns == 0 || size.rows == 0 || size.width == 0 || size.height == 0 {
-        return (cols, rows, 8, 16);
-    }
-    (
-        cols,
-        rows,
-        (size.width as u32 / size.columns as u32).max(1),
-        (size.height as u32 / size.rows as u32).max(1),
-    )
-}
-
-/// Polls the terminal size and sends resize events when it changes.
-fn resize_poll_loop(
-    resize_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
-    initial_cols: u16,
-    initial_rows: u16,
-    kitty_graphics_enabled: bool,
-    should_quit: &Arc<AtomicBool>,
-) {
-    let (_, _, initial_cell_width, initial_cell_height) =
-        current_terminal_geometry(kitty_graphics_enabled);
-    let mut last_size = (
-        initial_cols,
-        initial_rows,
-        initial_cell_width,
-        initial_cell_height,
-    );
-    while !should_quit.load(Ordering::Acquire) {
-        std::thread::sleep(Duration::from_millis(100));
-        let new_size = current_terminal_geometry(kitty_graphics_enabled);
-        if new_size != last_size {
-            last_size = new_size;
-            if resize_tx
-                .blocking_send(ClientLoopEvent::Resize(
-                    new_size.0, new_size.1, new_size.2, new_size.3,
-                ))
-                .is_err()
-            {
-                break; // Main loop gone.
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
