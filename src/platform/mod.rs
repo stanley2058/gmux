@@ -86,6 +86,11 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;
 
+// Unsupported platforms never raise the limit, so only the restore hook is used.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+mod nofile;
+pub use nofile::restore_nofile_limit_on_exec;
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]

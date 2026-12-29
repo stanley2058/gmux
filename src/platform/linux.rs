@@ -10,7 +10,48 @@ use super::{
     LimitedRead, Signal,
 };
 
-pub fn raise_server_nofile_limit() {}
+/// Covers thousands of panes, while anything that sizes a table from the limit
+/// stays cheap.
+const SERVER_NOFILE_LIMIT_TARGET: libc::rlim_t = 65_536;
+
+pub fn raise_server_nofile_limit() {
+    super::nofile::raise_server_limit(SERVER_NOFILE_LIMIT_TARGET);
+}
+
+/// Gives a pane child the soft limit the server was started with. The PTY
+/// library has no pre-exec hook, so this runs right after the spawn.
+pub fn restore_child_nofile_limit(pid: u32) {
+    let Some(soft) = super::nofile::original_soft_limit() else {
+        return;
+    };
+    if let Err(err) = set_process_soft_nofile_limit(pid, soft) {
+        tracing::warn!(pid, err = %err, "failed to restore child file descriptor limit");
+    }
+}
+
+fn set_process_soft_nofile_limit(pid: u32, soft: libc::rlim_t) -> std::io::Result<()> {
+    let pid = libc::pid_t::try_from(pid).map_err(std::io::Error::other)?;
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    // SAFETY: `limit` is a valid out pointer, and is only read after success.
+    let mut limit = unsafe {
+        if libc::prlimit(
+            pid,
+            libc::RLIMIT_NOFILE,
+            std::ptr::null(),
+            limit.as_mut_ptr(),
+        ) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        limit.assume_init()
+    };
+    limit.rlim_cur = soft.min(limit.rlim_max);
+    // SAFETY: `limit` is initialized and the old limit is not requested.
+    if unsafe { libc::prlimit(pid, libc::RLIMIT_NOFILE, &limit, std::ptr::null_mut()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 /// Collect the foreground terminal job for a given child PID.
 pub fn foreground_job(child_pid: u32) -> Option<ForegroundJob> {
@@ -169,12 +210,14 @@ pub fn write_clipboard(bytes: &[u8]) -> bool {
 }
 
 pub fn open_url(url: &str) -> std::io::Result<()> {
-    Command::new("xdg-open")
+    let mut command = Command::new("xdg-open");
+    command
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    super::restore_nofile_limit_on_exec(&mut command);
+    command.spawn()?;
     Ok(())
 }
 
@@ -360,6 +403,22 @@ mod tests {
 
     fn env_lock() -> &'static Mutex<()> {
         crate::test_support::env_lock()
+    }
+
+    #[test]
+    fn running_child_gets_the_requested_soft_nofile_limit() {
+        let mut child = Command::new("sh")
+            .args(["-c", "read _; ulimit -Sn"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        set_process_soft_nofile_limit(child.id(), 123).unwrap();
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "123");
     }
 
     #[test]

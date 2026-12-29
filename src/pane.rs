@@ -1139,6 +1139,7 @@ impl PaneRuntime {
             let rt = tokio::runtime::Handle::current();
             let mut child = spawned.child;
             if let Some(pid) = child.process_id() {
+                crate::platform::restore_child_nofile_limit(pid);
                 child_pid.store(pid, Ordering::Release);
                 crate::logging::pane_spawned(pane_id.raw(), pid);
             }

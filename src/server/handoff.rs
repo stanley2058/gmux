@@ -85,6 +85,7 @@ pub(crate) fn spawn_handoff_import(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    crate::platform::restore_nofile_limit_on_exec(&mut command);
     command.spawn().map_err(|err| {
         io::Error::new(
             err.kind(),
