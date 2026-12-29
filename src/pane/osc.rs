@@ -123,8 +123,20 @@ fn foreground_job_is_shell(job: &crate::platform::ForegroundJob, shell_pid: u32)
 }
 
 pub(super) fn current_transient_default_color_owner(shell_pid: u32) -> Option<u32> {
+    crate::platform::foreground_process_group_id(shell_pid).filter(|pgid| *pgid != shell_pid)
+}
+
+/// The group leader answers this for a shell or for Droid itself. The remaining
+/// members only matter when a wrapper leads the group.
+pub(super) fn foreground_job_for_scrollback_clear(
+    shell_pid: u32,
+) -> Option<crate::platform::ForegroundJob> {
     let job = crate::platform::foreground_job(shell_pid)?;
-    (!foreground_job_is_shell(&job, shell_pid)).then_some(job.process_group_id)
+    if foreground_job_is_shell(&job, shell_pid) || foreground_job_uses_droid_scrollback_compat(&job)
+    {
+        return Some(job);
+    }
+    crate::platform::foreground_job_members(shell_pid)
 }
 
 fn foreground_job_uses_droid_scrollback_compat(job: &crate::platform::ForegroundJob) -> bool {

@@ -1,6 +1,7 @@
 //! Callbacks the terminal invokes while it parses program output.
 
 use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
 use super::{ffi, Error, GhosttyResultExt, Terminal};
@@ -75,9 +76,15 @@ pub(super) struct CallbackState {
 impl CallbackState {
     fn emit(&mut self, effect: TerminalEffect) {
         if let Some(callback) = self.effect.as_mut() {
-            callback(effect);
+            contain_panic(|| callback(effect));
         }
     }
+}
+
+/// Unwinding out of an `extern "C"` function aborts the process, so every
+/// registered callback runs through this.
+fn contain_panic<T>(callback: impl FnOnce() -> T) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(callback)).ok()
 }
 
 /// # Safety
@@ -109,7 +116,7 @@ unsafe extern "C" fn write_pty_trampoline(
         return;
     };
     if let Some(callback) = state.write_pty.as_mut() {
-        callback(borrowed_bytes(&ffi::GhosttyString { ptr: data, len }));
+        contain_panic(|| callback(borrowed_bytes(&ffi::GhosttyString { ptr: data, len })));
     }
 }
 
@@ -173,7 +180,7 @@ unsafe extern "C" fn clipboard_write_trampoline(
     };
     let result = match (state.clipboard_write.as_mut(), clipboard_text(request)) {
         (Some(callback), Some(text)) => {
-            if callback(text) {
+            if contain_panic(|| callback(text)).unwrap_or(false) {
                 ffi::GhosttyClipboardWriteResult_GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS
             } else {
                 ffi::GhosttyClipboardWriteResult_GHOSTTY_CLIPBOARD_WRITE_RESULT_DENIED
@@ -449,5 +456,37 @@ mod tests {
             let replies = String::from_utf8(replies.lock().unwrap().clone()).unwrap();
             assert!(replies.contains(status), "{replies:?}");
         }
+    }
+
+    #[test]
+    fn panicking_callbacks_do_not_unwind_into_ghostty() {
+        let mut terminal = Terminal::new(20, 5, 0).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let effect_calls = calls.clone();
+        terminal
+            .set_effect_callback(move |effect| {
+                effect_calls.lock().unwrap().push(format!("{effect:?}"));
+                panic!("effect callback failure");
+            })
+            .unwrap();
+        let clipboard_calls = calls.clone();
+        terminal
+            .set_clipboard_write_callback(move |text| {
+                clipboard_calls
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(text).into_owned());
+                panic!("clipboard callback failure");
+            })
+            .unwrap();
+
+        terminal.write(b"\x07\x1b]9;note\x07\x1b]9;4;1;50\x07\x1b[?2026h\x1b]52;c;aGk=\x07after");
+
+        let calls = calls.lock().map(|calls| calls.len());
+        assert_eq!(calls.unwrap(), 5);
+        assert!(terminal
+            .read_text_screen((0, 0), (19, 0), false)
+            .unwrap()
+            .contains("after"));
     }
 }

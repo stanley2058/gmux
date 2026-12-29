@@ -6,13 +6,16 @@
 mod io;
 mod restore;
 mod snapshot;
+mod writer;
 
-pub use self::io::{clear, clear_history, load, load_history, save};
+pub(crate) use self::io::BACKUP_DIR_NAME;
+pub use self::io::{keep_partially_restored_session, load, load_history};
 pub use self::restore::restore;
 pub use self::restore::RestoreOptions;
 #[cfg(unix)]
 pub use self::restore::{handoff_pane_aliases, restore_handoff};
 pub use self::snapshot::{
-    capture, capture_history, DirectionSnapshot, LayoutSnapshot, SessionHistorySnapshot,
-    SessionSnapshot, TabSnapshot,
+    capture, capture_history, capture_unresolved, DirectionSnapshot, LayoutSnapshot,
+    SessionHistorySnapshot, SessionSnapshot, TabSnapshot,
 };
+pub use self::writer::{HistoryUpdate, SessionUpdate, SessionWriter};

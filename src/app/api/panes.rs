@@ -758,6 +758,7 @@ mod tests {
         assert_eq!(app.state.sessions[0].focused_pane_id(), Some(popup_pane));
 
         app.handle_internal_event(crate::events::AppEvent::PaneDied {
+            interrupted: false,
             pane_id: popup_pane,
         });
 

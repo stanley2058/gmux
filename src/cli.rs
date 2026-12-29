@@ -6,6 +6,7 @@ use crate::api::client::{ApiClient, ApiClientError};
 use crate::api::schema::{
     Method, OutputMatch, PaneDirection, PaneFocusParams, PaneListParams, PaneResizeParams,
     PaneSplitParams, PaneWaitForOutputParams, ReadFormat, ReadSource, Request, SplitDirection,
+    TabListParams,
 };
 
 mod completions;
@@ -215,7 +216,7 @@ fn list_tabs_alias(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn select_tab_alias(args: &[String]) -> std::io::Result<i32> {
-    let tab_id = match parse_tab_target_alias(args, "usage: gmux select-tab [-t tab]") {
+    let tab_id = match parse_tab_target_alias(args, "usage: gmux select-tab -t tab") {
         Ok(Some(tab_id)) => tab_id,
         Ok(None) => return Ok(0),
         Err(code) => return Ok(code),
@@ -228,14 +229,14 @@ fn rename_tab_alias(args: &[String]) -> std::io::Result<i32> {
         args.first().map(String::as_str),
         Some("help" | "--help" | "-h")
     ) {
-        eprintln!("usage: gmux rename-tab [-t tab] <name>");
+        eprintln!("usage: gmux rename-tab -t tab <name>");
         return Ok(0);
     }
     let mut target = None;
     let mut label_start = 0;
     if matches!(args.first().map(String::as_str), Some("-t" | "--target")) {
         let Some(value) = args.get(1) else {
-            eprintln!("usage: gmux rename-tab [-t tab] <name>");
+            eprintln!("usage: gmux rename-tab -t tab <name>");
             return Ok(2);
         };
         target = Some(normalize_session_tab_target(value));
@@ -253,11 +254,11 @@ fn rename_tab_alias(args: &[String]) -> std::io::Result<i32> {
         label_start = 1;
         normalize_session_tab_target(value)
     } else {
-        eprintln!("usage: gmux rename-tab [-t tab] <name>");
+        eprintln!("usage: gmux rename-tab -t tab <name>");
         return Ok(2);
     };
     if args.len() <= label_start {
-        eprintln!("usage: gmux rename-tab [-t tab] <name>");
+        eprintln!("usage: gmux rename-tab -t tab <name>");
         return Ok(2);
     }
     let mut tab_args = vec!["rename".to_string(), tab_id];
@@ -266,12 +267,43 @@ fn rename_tab_alias(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn kill_tab_alias(args: &[String]) -> std::io::Result<i32> {
-    let tab_id = match parse_tab_target_alias(args, "usage: gmux kill-tab [-t tab]") {
-        Ok(Some(tab_id)) => tab_id,
-        Ok(None) => return Ok(0),
-        Err(code) => return Ok(code),
+    let tab_id = if args.is_empty() {
+        match focused_tab_id()? {
+            Ok(tab_id) => tab_id,
+            Err(code) => return Ok(code),
+        }
+    } else {
+        match parse_tab_target_alias(args, "usage: gmux kill-tab [-t tab]") {
+            Ok(Some(tab_id)) => tab_id,
+            Ok(None) => return Ok(0),
+            Err(code) => return Ok(code),
+        }
     };
     tab::run_tab_command(&["close".to_string(), tab_id])
+}
+
+fn focused_tab_id() -> std::io::Result<Result<String, i32>> {
+    let response = send_request(&Request {
+        id: "cli:tab:focused".into(),
+        method: Method::TabList(TabListParams::default()),
+    })?;
+    if let Some(error) = response.get("error") {
+        eprintln!("{error}");
+        return Ok(Err(1));
+    }
+    let focused = response["result"]["tabs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|tab| tab["focused"].as_bool() == Some(true))
+        .and_then(|tab| tab["tab_id"].as_str());
+    match focused {
+        Some(tab_id) => Ok(Ok(tab_id.to_string())),
+        None => {
+            eprintln!("no focused tab; pass -t <tab>");
+            Ok(Err(1))
+        }
+    }
 }
 
 fn parse_tab_target_alias(args: &[String], usage: &str) -> Result<Option<String>, i32> {
@@ -668,10 +700,7 @@ fn pane_target_or_focused(target: Option<String>) -> std::io::Result<Result<Stri
 }
 
 fn split_pane_alias(args: &[String]) -> std::io::Result<i32> {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("help" | "--help" | "-h")
-    ) {
+    if matches!(args.first().map(String::as_str), Some("help" | "--help")) {
         eprintln!("usage: gmux split-pane [-t pane] [-h|-v|--direction right|down] [-c|--cwd PATH] [--focus|--no-focus] [command ...]");
         return Ok(0);
     }

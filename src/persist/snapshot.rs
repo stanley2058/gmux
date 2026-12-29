@@ -12,7 +12,7 @@ use crate::workspace::SessionUiState;
 pub(super) const SNAPSHOT_VERSION: u32 = 4;
 
 /// Serializable snapshot of the entire gmux session.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     /// Format version — used to detect incompatible changes.
     #[serde(default)]
@@ -67,7 +67,7 @@ struct LegacyWorkspaceSnapshot {
     root_pane: Option<u32>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TabSnapshot {
     #[serde(default)]
     pub custom_name: Option<String>,
@@ -80,7 +80,7 @@ pub struct TabSnapshot {
     pub root_pane: Option<u32>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PaneSnapshot {
     pub cwd: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,7 +96,7 @@ pub struct PaneHistorySnapshot {
 }
 
 /// Serializable BSP tree.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum LayoutSnapshot {
     Pane(u32),
     Split {
@@ -107,7 +107,7 @@ pub enum LayoutSnapshot {
     },
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DirectionSnapshot {
     Horizontal,
     Vertical,
@@ -252,73 +252,123 @@ fn first_pane_id_in_layout(layout: &LayoutSnapshot) -> Option<u32> {
     }
 }
 
-/// Capture the current app state into a serializable snapshot.
-pub fn capture(
-    session: Option<&SessionUiState>,
-    terminals: &std::collections::HashMap<
-        crate::terminal::TerminalId,
-        crate::terminal::TerminalState,
-    >,
-    terminal_runtimes: &TerminalRuntimeRegistry,
-    restore_processes: bool,
-) -> SessionSnapshot {
-    let Some(session_state) = session.map(|session_state| {
-        capture_session_state(
-            session_state,
-            terminals,
-            terminal_runtimes,
-            restore_processes,
-        )
-    }) else {
-        return SessionSnapshot {
-            version: SNAPSHOT_VERSION,
-            tabs: Vec::new(),
-            active_tab: 0,
-        };
-    };
-    let active_tab = session_state
-        .active_tab
-        .min(session_state.tabs.len().saturating_sub(1));
-    let tabs = flatten_session_state_tabs(std::slice::from_ref(&session_state));
-    SessionSnapshot {
-        version: SNAPSHOT_VERSION,
-        tabs,
-        active_tab,
+type Terminals = HashMap<crate::terminal::TerminalId, crate::terminal::TerminalState>;
+
+/// Session structure whose foreground command lines are still unread. Reading
+/// them can block on the target process, so that happens in `resolve`.
+pub struct SessionCapture {
+    snapshot: SessionSnapshot,
+    shells: Vec<PaneShell>,
+}
+
+struct PaneShell {
+    tab_idx: usize,
+    pane_id: u32,
+    pid: u32,
+}
+
+impl SessionCapture {
+    pub fn resolve(mut self) -> SessionSnapshot {
+        for shell in self.shells {
+            if let Some(pane) = self
+                .snapshot
+                .tabs
+                .get_mut(shell.tab_idx)
+                .and_then(|tab| tab.panes.get_mut(&shell.pane_id))
+            {
+                pane.launch_argv = crate::pane::foreground_process_argv(shell.pid);
+            }
+        }
+        self.snapshot
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_snapshot(snapshot: SessionSnapshot) -> Self {
+        Self {
+            snapshot,
+            shells: Vec::new(),
+        }
     }
 }
 
-fn capture_session_state(
-    ws: &SessionUiState,
-    terminals: &std::collections::HashMap<
-        crate::terminal::TerminalId,
-        crate::terminal::TerminalState,
-    >,
+/// Capture the current app state into a serializable snapshot.
+pub fn capture(
+    session: Option<&SessionUiState>,
+    terminals: &Terminals,
     terminal_runtimes: &TerminalRuntimeRegistry,
     restore_processes: bool,
-) -> SessionStateSnapshot {
-    SessionStateSnapshot {
-        id: Some(ws.id.clone()),
-        custom_name: ws.custom_name.clone(),
-        identity_cwd: ws
-            .resolved_identity_cwd_from(terminals, terminal_runtimes)
-            .unwrap_or_else(|| ws.identity_cwd.clone()),
-        tabs: ws
-            .tabs
-            .iter()
-            .map(|tab| capture_tab(tab, terminals, terminal_runtimes, restore_processes))
-            .collect(),
-        active_tab: ws.active_tab,
+) -> SessionSnapshot {
+    capture_unresolved(session, terminals, terminal_runtimes, restore_processes).resolve()
+}
+
+/// Capture without the parts that can block.
+pub fn capture_unresolved(
+    session: Option<&SessionUiState>,
+    terminals: &Terminals,
+    terminal_runtimes: &TerminalRuntimeRegistry,
+    restore_processes: bool,
+) -> SessionCapture {
+    let Some(session) = session else {
+        return SessionCapture {
+            snapshot: SessionSnapshot {
+                version: SNAPSHOT_VERSION,
+                tabs: Vec::new(),
+                active_tab: 0,
+            },
+            shells: Vec::new(),
+        };
+    };
+    let mut tabs: Vec<_> = session
+        .tabs
+        .iter()
+        .map(|tab| capture_tab(tab, terminals, terminal_runtimes))
+        .collect();
+    if let (Some(name), Some(first_tab)) = (session.custom_name.as_ref(), tabs.first_mut()) {
+        first_tab.custom_name.get_or_insert_with(|| name.clone());
     }
+    let shells = if restore_processes {
+        pane_shells(session, terminal_runtimes)
+    } else {
+        Vec::new()
+    };
+    SessionCapture {
+        snapshot: SessionSnapshot {
+            version: SNAPSHOT_VERSION,
+            active_tab: session.active_tab.min(tabs.len().saturating_sub(1)),
+            tabs,
+        },
+        shells,
+    }
+}
+
+fn pane_shells(
+    session: &SessionUiState,
+    terminal_runtimes: &TerminalRuntimeRegistry,
+) -> Vec<PaneShell> {
+    let mut shells = Vec::new();
+    for (tab_idx, tab) in session.tabs.iter().enumerate() {
+        for id in tab.tiled_pane_ids() {
+            let pid = tab
+                .panes
+                .get(&id)
+                .and_then(|pane| terminal_runtimes.get(&pane.attached_terminal_id))
+                .and_then(|runtime| runtime.child_pid());
+            if let Some(pid) = pid {
+                shells.push(PaneShell {
+                    tab_idx,
+                    pane_id: id.raw(),
+                    pid,
+                });
+            }
+        }
+    }
+    shells
 }
 
 fn capture_tab(
     tab: &crate::workspace::Tab,
-    terminals: &std::collections::HashMap<
-        crate::terminal::TerminalId,
-        crate::terminal::TerminalState,
-    >,
+    terminals: &Terminals,
     terminal_runtimes: &TerminalRuntimeRegistry,
-    restore_processes: bool,
 ) -> TabSnapshot {
     let mut panes = HashMap::new();
     for id in tab.tiled_pane_ids() {
@@ -330,15 +380,12 @@ fn capture_tab(
             .get(&id)
             .and_then(|pane| terminals.get(&pane.attached_terminal_id))
             .and_then(|terminal| terminal.manual_label.clone());
-        let launch_argv = restore_processes
-            .then(|| capture_pane_launch_argv(tab.panes.get(&id), terminal_runtimes))
-            .flatten();
         panes.insert(
             id.raw(),
             PaneSnapshot {
                 cwd,
                 label,
-                launch_argv,
+                launch_argv: None,
             },
         );
     }
@@ -352,56 +399,53 @@ fn capture_tab(
     }
 }
 
-fn capture_pane_launch_argv(
-    pane: Option<&crate::pane::PaneState>,
-    terminal_runtimes: &TerminalRuntimeRegistry,
-) -> Option<Vec<String>> {
-    let pane = pane?;
-    terminal_runtimes
-        .get(&pane.attached_terminal_id)
-        .and_then(|runtime| runtime.foreground_process_argv())
+/// Screens whose text is formatted later, by `resolve`.
+pub struct HistoryCapture {
+    tabs: Vec<Vec<(u32, crate::pane::PaneHistorySource)>>,
+}
+
+impl HistoryCapture {
+    pub fn resolve(self) -> SessionHistorySnapshot {
+        SessionHistorySnapshot {
+            version: SNAPSHOT_VERSION,
+            tabs: self
+                .tabs
+                .into_iter()
+                .map(|panes| TabHistorySnapshot {
+                    panes: panes
+                        .into_iter()
+                        .filter_map(|(id, source)| {
+                            let ansi = source.read()?;
+                            let lines = ansi.lines().count();
+                            Some((id, PaneHistorySnapshot { ansi, lines }))
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Capture pane screen history separately from the structural session snapshot.
 pub fn capture_history(
     session: Option<&SessionUiState>,
     terminal_runtimes: &TerminalRuntimeRegistry,
-) -> SessionHistorySnapshot {
-    let tabs = session
-        .into_iter()
-        .flat_map(|session_state| session_state.tabs.iter())
-        .map(|tab| TabHistorySnapshot {
-            panes: capture_tab_history(tab, terminal_runtimes),
-        })
-        .collect();
-    SessionHistorySnapshot {
-        version: SNAPSHOT_VERSION,
-        tabs,
+) -> HistoryCapture {
+    HistoryCapture {
+        tabs: session
+            .into_iter()
+            .flat_map(|session| session.tabs.iter())
+            .map(|tab| {
+                tab.panes
+                    .iter()
+                    .filter_map(|(id, pane)| {
+                        let runtime = terminal_runtimes.get(&pane.attached_terminal_id)?;
+                        Some((id.raw(), runtime.history_source()))
+                    })
+                    .collect()
+            })
+            .collect(),
     }
-}
-
-fn capture_tab_history(
-    tab: &crate::workspace::Tab,
-    terminal_runtimes: &TerminalRuntimeRegistry,
-) -> HashMap<u32, PaneHistorySnapshot> {
-    let mut panes = HashMap::new();
-    for (id, pane) in &tab.panes {
-        if let Some(history) = capture_pane_history(Some(pane), terminal_runtimes) {
-            panes.insert(id.raw(), history);
-        }
-    }
-    panes
-}
-
-fn capture_pane_history(
-    pane: Option<&crate::pane::PaneState>,
-    terminal_runtimes: &TerminalRuntimeRegistry,
-) -> Option<PaneHistorySnapshot> {
-    let ansi = terminal_runtimes
-        .get(&pane?.attached_terminal_id)?
-        .snapshot_history()?;
-    let lines = ansi.lines().count();
-    Some(PaneHistorySnapshot { ansi, lines })
 }
 
 pub(super) fn capture_node(node: &Node) -> LayoutSnapshot {
@@ -468,10 +512,27 @@ pub(super) fn parse_history_snapshot(content: &str) -> Result<SessionHistorySnap
     })
 }
 
-pub(super) fn snapshot_file_version(content: &str) -> Option<u32> {
-    serde_json::from_str::<RawSessionSnapshot>(content)
-        .ok()
-        .map(|raw| raw.version)
+#[cfg(test)]
+pub(super) fn test_snapshot(name: &str) -> SessionSnapshot {
+    SessionSnapshot {
+        version: SNAPSHOT_VERSION,
+        tabs: vec![TabSnapshot {
+            custom_name: Some(name.to_string()),
+            layout: LayoutSnapshot::Pane(1),
+            panes: HashMap::from([(
+                1,
+                PaneSnapshot {
+                    cwd: PathBuf::from("/tmp"),
+                    label: None,
+                    launch_argv: None,
+                },
+            )]),
+            zoomed: false,
+            focused: Some(1),
+            root_pane: Some(1),
+        }],
+        active_tab: 0,
+    }
 }
 
 #[cfg(test)]
@@ -542,7 +603,7 @@ mod tests {
         state: &AppState,
         terminal_runtimes: &TerminalRuntimeRegistry,
     ) -> SessionHistorySnapshot {
-        capture_history(state.session(), terminal_runtimes)
+        capture_history(state.session(), terminal_runtimes).resolve()
     }
 
     fn root_split_ratio(tab: &TabSnapshot) -> Option<f32> {
