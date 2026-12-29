@@ -159,8 +159,8 @@ pub(crate) const PUBLIC_COMMANDS: &[PublicCommandSpec] = &[
         &["new-tab"],
         "gmux new-tab [-n name] [-c cwd] [--label TEXT] [--focus|--no-focus] [command ...]",
     ),
-    PublicCommandSpec::new(&["select-tab"], "gmux select-tab [-t tab]"),
-    PublicCommandSpec::new(&["rename-tab"], "gmux rename-tab [-t tab] <name>"),
+    PublicCommandSpec::new(&["select-tab"], "gmux select-tab -t tab"),
+    PublicCommandSpec::new(&["rename-tab"], "gmux rename-tab -t tab <name>"),
     PublicCommandSpec::new(&["kill-tab"], "gmux kill-tab [-t tab]"),
     PublicCommandSpec::new(
         &["capture-pane"],

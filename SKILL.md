@@ -21,7 +21,7 @@ Use the installed `gmux` binary in `PATH`. Commands talk to the running gmux ser
 
 **Popups** are floating panes created over a target pane. Use them for transient tools such as `lazygit`, pagers, scratch shells, or quick commands.
 
-**Ids** are compact public ids for the current live session. Tab ids look like `1:1`; pane ids look like `1-1`. Re-read ids from `gmux tab list`, `gmux pane list`, or command JSON responses before targeting a pane or tab. Do not treat ids as durable after closing tabs or panes.
+**Ids** are compact public ids for the current live session. Tab ids look like `1:1`; pane ids look like `1-1`. Re-read ids from `gmux tab list`, `gmux pane list`, or command JSON responses before targeting a pane or tab. A closed pane's id is never reused while the session runs, but tab ids shift when tabs close or move.
 
 There are no public `workspace` commands and no public `wait agent-status` command in current gmux. Coordinate by reading panes and waiting for output.
 
