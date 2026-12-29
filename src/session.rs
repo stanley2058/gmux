@@ -214,31 +214,34 @@ pub fn stop_command_for(name: Option<&str>) -> String {
     }
 }
 
-pub fn restart_after_update_guidance(stop_command: &str, attach_command: Option<&str>) -> String {
-    let restart = match attach_command {
-        Some(command) => format!("Run `{stop_command}`, then run `{command}` again."),
-        None => format!("Run `{stop_command}`, then restart Gmux with the same socket override."),
-    };
+fn update_guidance(handoff_command: &str, stop_command: &str, restart: &str) -> String {
     format!(
-        "Stop the old server to use the new version.\nStopping exits pane processes.\n{restart}"
+        "Run `{handoff_command}` to move the running panes to the new version.\nIf that fails, run `{stop_command}`, which ends pane processes, then {restart}."
     )
 }
 
 pub fn active_restart_after_update_guidance() -> String {
+    const HANDOFF: &str = "server live-handoff";
     if !explicit_session_requested() {
         if let Ok(socket_path) = std::env::var(crate::api::SOCKET_PATH_ENV_VAR) {
-            return restart_after_update_guidance(
-                &format!(
-                    "{}={} gmux server stop",
-                    crate::api::SOCKET_PATH_ENV_VAR,
-                    socket_path
-                ),
-                None,
+            let gmux = format!("{}={socket_path} gmux", crate::api::SOCKET_PATH_ENV_VAR);
+            return update_guidance(
+                &format!("{gmux} {HANDOFF}"),
+                &format!("{gmux} server stop"),
+                "restart Gmux with the same socket override",
             );
         }
     }
 
-    restart_after_update_guidance(&local_stop_command(), Some(&local_attach_command()))
+    let handoff = match active_name() {
+        Some(name) => format!("gmux --session {name} {HANDOFF}"),
+        None => format!("gmux {HANDOFF}"),
+    };
+    update_guidance(
+        &handoff,
+        &local_stop_command(),
+        &format!("run `{}` again", local_attach_command()),
+    )
 }
 
 pub fn explicit_session_requested() -> bool {
@@ -1115,18 +1118,22 @@ mod tests {
     }
 
     #[test]
-    fn restart_after_update_guidance_names_stop_and_attach_commands() {
+    fn update_guidance_prefers_a_live_handoff_of_the_active_session() {
+        let _guard = crate::test_support::env_lock();
+        std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
+        std::env::set_var(SESSION_ENV_VAR, "work");
+        clear_explicit_session_for_test();
+
         assert_eq!(
-            restart_after_update_guidance(
-                "gmux session stop work",
-                Some("gmux session attach work")
-            ),
-            "Stop the old server to use the new version.\nStopping exits pane processes.\nRun `gmux session stop work`, then run `gmux session attach work` again."
+            active_restart_after_update_guidance(),
+            "Run `gmux --session work server live-handoff` to move the running panes to the new version.\nIf that fails, run `gmux session stop work`, which ends pane processes, then run `gmux session attach work` again."
         );
+
+        std::env::remove_var(SESSION_ENV_VAR);
     }
 
     #[test]
-    fn active_restart_after_update_guidance_respects_socket_override() {
+    fn update_guidance_respects_socket_override() {
         let _guard = crate::test_support::env_lock();
         std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, "/tmp/custom-gmux.sock");
         std::env::remove_var(SESSION_ENV_VAR);
@@ -1134,7 +1141,7 @@ mod tests {
 
         assert_eq!(
             active_restart_after_update_guidance(),
-            "Stop the old server to use the new version.\nStopping exits pane processes.\nRun `GMUX_SOCKET_PATH=/tmp/custom-gmux.sock gmux server stop`, then restart Gmux with the same socket override."
+            "Run `GMUX_SOCKET_PATH=/tmp/custom-gmux.sock gmux server live-handoff` to move the running panes to the new version.\nIf that fails, run `GMUX_SOCKET_PATH=/tmp/custom-gmux.sock gmux server stop`, which ends pane processes, then restart Gmux with the same socket override."
         );
 
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);

@@ -504,11 +504,11 @@ mod tests {
 
         let _ = handle.join();
         assert!(
-            message.contains("Stop the old server to use the new version"),
+            message.contains("Run `gmux --session work server live-handoff`"),
             "unexpected error: {message}"
         );
         assert!(
-            message.contains("Run `gmux session stop work`"),
+            message.contains("run `gmux session stop work`"),
             "unexpected error: {message}"
         );
         assert!(
